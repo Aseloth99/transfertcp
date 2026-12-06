@@ -2,6 +2,7 @@
 
 from sys import exit
 import sys
+import threading
 import time
 from os.path import exists, basename, isdir
 from PyQt6.QtWidgets import QApplication
@@ -64,6 +65,15 @@ def _stop_update_threads(app) -> None:
         install.wait(10000)  # exe değiştirme yarıda kalmasın
 
 
+class _TextDelivery:
+    """Sunucu iş parçacığından arayüze giden gelen metin; arayüz gösterince `ok` + `done` ile yanıtlar."""
+
+    def __init__(self, message):
+        self.message = message
+        self.ok = False
+        self.done = threading.Event()
+
+
 class Application(QObject):
     # Define signals for thread-safe GUI updates
     device_found_signal = pyqtSignal(object)  # Device
@@ -72,7 +82,8 @@ class Application(QObject):
     transfer_progress_signal = pyqtSignal(object)  # Transfer
     transfer_complete_signal = pyqtSignal(object)
     approval_requested = pyqtSignal(object)
-    text_received_signal = pyqtSignal(object)  # TextMessage (gelen metin)
+    text_received_signal = pyqtSignal(object)  # _TextDelivery (gelen metin + gösterildi mi)
+    TEXT_SHOW_WAIT = 5.0  # sunucu iş parçacığı arayüzün metni göstermesini en çok bu kadar bekler
     manual_probe_failed = pyqtSignal(str, int)  # ip, port
     manual_device_offline = pyqtSignal(object)  # Device — ulaşılamadı ama listede dursun
 
@@ -648,13 +659,26 @@ class Application(QObject):
         (hata olursa `TextSendError`, mesajı kullanıcıya dönük)."""
         return self.tcp_client.send_text(device.ip, device.port, device.name, text)
 
-    def _on_text_received_callback(self, message):
-        """Gelen metin - sunucu iş parçacığından; arayüze sinyalle geçer."""
-        self.text_received_signal.emit(message)
+    def _on_text_received_callback(self, message) -> bool:
+        """Gelen metin - sunucu iş parçacığından. Arayüz metni gösterene dek bekler ki gönderene giden onay doğru
+        olsun: gösterilemediyse False ("Alıcı cihaz metni gösteremedi"). Süre dolarsa True: metin kuyrukta, birazdan
+        görünür (arayüz o an meşgul)."""
+        delivery = _TextDelivery(message)
+        self.text_received_signal.emit(delivery)
+        if not delivery.done.wait(self.TEXT_SHOW_WAIT):
+            return True
+        return delivery.ok
 
-    def _handle_text_received_gui(self, message):
+    def _handle_text_received_gui(self, delivery):
         """Gelen metin (ana iş parçacığı): geçmişe yazılır, kendi penceresinde açılır. Pencere önde değilse sistem
-        bildirimi de gelir; bildirimde metnin kendisi yazmaz (bildirim geçmişinde parola/bağlantı kalmasın)."""
+        bildirimi de gelir; bildirimde metnin kendisi yazmaz (bildirim geçmişinde parola/bağlantı kalmasın).
+        Sonuç `delivery.ok` ile sunucu iş parçacığına döner (gönderenin "gönderildi" onayı buna bağlı)."""
+        try:
+            delivery.ok = self._show_incoming_text(delivery.message)
+        finally:
+            delivery.done.set()
+
+    def _show_incoming_text(self, message) -> bool:
         lang = get_active_language(self.config)
         try:
             self.database.add_text_message(message)
@@ -669,8 +693,10 @@ class Application(QObject):
         try:
             if not self.window.show_received_text(message):
                 self.window.show_status_message(t("text_received_toast", lang).format(name=message.device_name), 5000)
+            return True
         except Exception as view_error:
             self.logger.exception(f"Gelen metin gösterilemedi: {view_error}")
+            return False
 
     def _on_file_received_callback(self, transfer: Transfer):
         """Handle file received - from server thread"""

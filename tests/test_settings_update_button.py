@@ -81,6 +81,27 @@ class SettingsUpdateButtonTest(unittest.TestCase):
         self.assertEqual(dialog.update_open_btn.toolTip(), t("update_pill_tip", "tr").format(version=version))
         self.assertEqual(dialog.update_open_btn.property("class"), "primary")
 
+    def test_button_appearing_while_open_does_not_touch_check_now(self):
+        """Pencere açıkken (denetim bitince) beliren düğme için yer önceden ayrılır: boşluk ezilip iki düğme
+        birbirine değmez ("Kontrol Et" de soldaki kutunun alt düğmesiyle hizalı kalır)."""
+        dialog = self._dialog()
+        dialog.show()
+        QApplication.processEvents()
+        size_before = dialog.size()
+        dialog.show_pending_update("1.0.9")
+        QApplication.processEvents()
+        for index in range(dialog.stack.count()):
+            dialog.stack.setCurrentIndex(index)
+            QApplication.processEvents()
+            if dialog.update_open_btn.isVisible():
+                break
+        top, check = dialog.update_open_btn, dialog.check_update_btn
+        gap = check.mapTo(dialog, check.rect().topLeft()).y() - top.mapTo(dialog, top.rect().bottomLeft()).y() - 1
+        self.assertGreaterEqual(gap, check.parentWidget().layout().spacing())
+        self.assertGreaterEqual(top.height(), top.minimumHeight())
+        self.assertEqual(dialog.size(), size_before, "pencere açıkken boyut değişmez")
+        dialog.close()
+
     def test_title_bar_has_no_update_pill(self):
         """Başlıkta yazılı hap yok; yalnızca pencere düğmesi boyutunda, yazısız ↑ simgesi."""
         self.window.set_update_available("1.2.3")

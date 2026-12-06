@@ -1040,7 +1040,8 @@ class TCPServer:
         delivered = True
         if self.on_text_received:
             try:
-                self.on_text_received(message)
+                # Arayüz metni gösteremediyse False döner: gönderen "gönderildi" yerine hatayı görür
+                delivered = self.on_text_received(message) is not False
             except Exception as callback_error:
                 delivered = False
                 self.logger.error(f"Metin arayüze iletilemedi: {callback_error}")

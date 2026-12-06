@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import support  # noqa: E402  (ilk import: sandbox)
 from support import FakeReceiver, Loopback, RawPeer, fresh_dir, wait_until  # noqa: E402
 
-from PyQt6.QtCore import QMimeData, QPointF, Qt, QUrl  # noqa: E402
+from PyQt6.QtCore import QEvent, QMimeData, QPointF, Qt, QUrl  # noqa: E402
 from PyQt6.QtGui import QDropEvent  # noqa: E402
 from PyQt6.QtTest import QTest  # noqa: E402
 from PyQt6.QtWidgets import QApplication  # noqa: E402
@@ -406,6 +406,24 @@ class MainWindowTextTest(unittest.TestCase):
         self.addCleanup(lambda: [view.close() for view in win._text_views])
         self.assertEqual(opened, [True] * win.MAX_OPEN_TEXT_VIEWS + [False] * (7 - win.MAX_OPEN_TEXT_VIEWS))
 
+    def test_a_second_text_still_opens_after_the_first_window_closed(self) -> None:
+        """Kapanan pencere silinir (WA_DeleteOnClose); listedeki ölü sarmalayıcı yüzünden sonraki her metin sessizce
+        düşüyordu (gönderen yine "gönderildi" görüyordu)."""
+        from src.gui.text_dialogs import TextViewDialog
+
+        win = self._window()
+        self.assertTrue(win.show_received_text(_message("birinci", mid="a1")))
+        first = [w for w in QApplication.topLevelWidgets() if isinstance(w, TextViewDialog) and w.isVisible()]
+        self.assertEqual(len(first), 1)
+        first[0].copy_and_close()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        QApplication.processEvents()
+        self.assertTrue(win.show_received_text(_message("ikinci", mid="a2")))
+        shown = [w.message.text for w in QApplication.topLevelWidgets()
+                 if isinstance(w, TextViewDialog) and w.isVisible()]
+        self.addCleanup(lambda: [view.close() for view in win._text_views])
+        self.assertEqual(shown, ["ikinci"])
+
     def test_dropping_text_or_a_web_link_opens_send_text(self) -> None:
         win = self._window()
         self._select_device(win)
@@ -431,6 +449,48 @@ class MainWindowTextTest(unittest.TestCase):
         drop(local)
         self.assertEqual(got_text, ["sürüklenen yazı", "https://macik.com.tr/x"])
         self.assertEqual(got_files, [["C:/yok/a.txt"]])
+
+
+class ReceiveAckTest(unittest.TestCase):
+    """Gönderene giden onay, alıcının metni gerçekten gösterip göstermediğine bağlıdır."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = support.qt_app()
+
+    def test_receiver_that_cannot_show_reports_it_to_the_sender(self) -> None:
+        with Loopback().start() as lb:
+            lb.server.on_text_received = lambda _message: False
+            with self.assertRaises(TextSendError) as caught:
+                lb.client.send_text("127.0.0.1", lb.server.port, "LoopbackPeer", "x")
+        self.assertEqual(str(caught.exception), "Alıcı cihaz hatası: Alıcı cihaz metni gösteremedi.")
+
+    def _app(self, window):
+        import types
+
+        from src.app import Application
+
+        fake = types.SimpleNamespace(
+            config=support.FakeConfig(notifications_enabled=False, language="tr"),
+            database=mock.Mock(), window=window, logger=mock.Mock(), TEXT_SHOW_WAIT=0.2)
+        fake._show_incoming_text = lambda message: Application._show_incoming_text(fake, message)
+        return fake, Application
+
+    def test_gui_result_reaches_the_server_thread(self) -> None:
+        window = mock.Mock()
+        window.show_received_text.return_value = True
+        fake, Application = self._app(window)
+        fake.text_received_signal = mock.Mock()
+        fake.text_received_signal.emit = lambda delivery: Application._handle_text_received_gui(fake, delivery)
+        self.assertTrue(Application._on_text_received_callback(fake, _message()))
+        window.show_received_text.side_effect = RuntimeError("gösterilemedi")
+        self.assertFalse(Application._on_text_received_callback(fake, _message()))
+        fake.logger.exception.assert_called_once()
+
+    def test_a_busy_interface_does_not_fail_the_sender(self) -> None:
+        fake, Application = self._app(mock.Mock())
+        fake.text_received_signal = mock.Mock()  # arayüz henüz işlemedi (kuyrukta)
+        self.assertTrue(Application._on_text_received_callback(fake, _message()))
 
 
 class HistoryTextRowTest(unittest.TestCase):

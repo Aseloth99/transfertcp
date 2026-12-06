@@ -219,15 +219,25 @@ class SettingsDialog(ChromeDialog):
             widget.ensurePolished()
         max_w, max_h = self._MIN_W, 0
         current = self.stack.currentIndex()
-        for i in range(self.stack.count()):
-            self.stack.setCurrentIndex(i)
-            page = self.stack.widget(i)
-            if page is None:
-                continue
-            page.adjustSize()
-            hint = page.sizeHint()
-            max_w = max(max_w, hint.width())
-            max_h = max(max_h, hint.height())
+        # Güncelleme satırı pencere açıkken "↑ Güncelle · vX" düğmesine dönüşebilir: en uzun hâliyle ölçülür. Yoksa
+        # sabit boyutlu pencerede yer kalmıyor, Qt aradaki boşluğu ezip iki düğmeyi birbirine değdiriyordu.
+        button_was_hidden = self.update_open_btn.isHidden()
+        status_was_hidden = self.update_status.isHidden()
+        self.update_open_btn.setVisible(True)
+        self.update_status.setVisible(False)
+        try:
+            for i in range(self.stack.count()):
+                self.stack.setCurrentIndex(i)
+                page = self.stack.widget(i)
+                if page is None:
+                    continue
+                page.adjustSize()
+                hint = page.sizeHint()
+                max_w = max(max_w, hint.width())
+                max_h = max(max_h, hint.height())
+        finally:
+            self.update_open_btn.setVisible(not button_was_hidden)
+            self.update_status.setVisible(not status_was_hidden)
         self.stack.setCurrentIndex(current)
 
         margins = self.body.layout().contentsMargins()
@@ -554,6 +564,7 @@ class SettingsDialog(ChromeDialog):
         self.update_open_btn.setVisible(False)
         update_inner.addWidget(self.auto_update_check)
         update_inner.addWidget(self.auto_update_install)
+        update_inner.addStretch(1)  # düğmeye ayrılan yer boşken boşluk üstte kalır; "Kontrol Et" altta hizalı durur
         update_inner.addWidget(self.update_status)
         update_inner.addWidget(self.update_open_btn)
         update_inner.addWidget(self.check_update_btn)

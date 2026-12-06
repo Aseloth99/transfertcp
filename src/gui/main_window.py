@@ -1599,7 +1599,10 @@ class MainWindow(QMainWindow):
     def show_received_text(self, message) -> bool:
         """Gelen metni kendi penceresinde gösterir (pencere tepsideyken de görünür). Açık pencere sayısı sınırdaysa
         yalnızca durum satırı söyler; metin her durumda geçmiştedir. Pencere açıldıysa True."""
-        views = [view for view in getattr(self, "_text_views", []) if view.isVisible()]
+        from PyQt6 import sip
+
+        # Kapanan pencere silinir (WA_DeleteOnClose): ölü sarmalayıcıya dokunmak her sonraki metni düşürüyordu
+        views = [view for view in getattr(self, "_text_views", []) if not sip.isdeleted(view) and view.isVisible()]
         self._text_views = views
         if len(views) >= self.MAX_OPEN_TEXT_VIEWS:
             return False
@@ -1620,6 +1623,7 @@ class MainWindow(QMainWindow):
             view.show()
             view.raise_()
             view.activateWindow()
+            QApplication.alert(view)  # Windows öne almaya izin vermezse görev çubuğu düğmesi yanıp söner
         return view
 
     def _on_ip_copied(self, ip: str):
