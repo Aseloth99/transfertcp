@@ -173,6 +173,7 @@ class DeviceListWidget(QWidget):
     refresh_requested = pyqtSignal()  # New signal for refresh
     manual_device_requested = pyqtSignal(str, str, int)  # ip, görünen ad, port — yayınsız ağlar için
     device_remove_requested = pyqtSignal(object, bool)  # Device, kaldırılırken seçili miydi ("Geri Al" seçimi de geri getirir)
+    text_send_requested = pyqtSignal(Device)  # sağ tık "Metin Gönder"
     ip_copied = pyqtSignal(str)  # IP panoya kopyalandı (pencere "Kopyalandı" bildirimi gösterir)
     
     def __init__(self, parent=None):
@@ -544,6 +545,11 @@ class DeviceListWidget(QWidget):
         # Send file action
         send_action = menu.addAction(menu_icon("send"), t("context_send_file", self.lang))
         send_action.triggered.connect(lambda: self.device_double_clicked.emit(device))
+
+        # Metin gönder (konuşma balonu): yalnızca çevrimiçi cihaza
+        text_action = menu.addAction(menu_icon("message"), t("send_text", self.lang))
+        text_action.setEnabled(bool(device.is_online))
+        text_action.triggered.connect(lambda: self.text_send_requested.emit(device))
         
         menu.addSeparator()
         

@@ -84,7 +84,8 @@ class DropZone(QFrame):
     """Drag and drop zone for files"""
     
     files_dropped = pyqtSignal(list)  # list of file paths
-    
+    text_dropped = pyqtSignal(str)  # sürüklenen yazı ya da tarayıcıdan bağlantı: "Metin Gönder" dolu açılır
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setAcceptDrops(False)  # hedef cihaz hazır olunca açılır (set_target)
@@ -128,8 +129,14 @@ class DropZone(QFrame):
         self.select_folder_btn.setMaximumWidth(120)
         self.select_folder_btn.setProperty("class", "primary")
         
+        self.send_text_btn = QPushButton(t("send_text", "tr"))
+        self.send_text_btn.setMinimumWidth(100)
+        self.send_text_btn.setMaximumWidth(140)  # "Metin Gönder" diğer ikisinden uzun
+        self.send_text_btn.setProperty("class", "primary")
+
         buttons_layout.addWidget(self.select_btn)
         buttons_layout.addWidget(self.select_folder_btn)
+        buttons_layout.addWidget(self.send_text_btn)
         
         # Hedef cihaz satiri: dosyalarin kime gidecegi (ya da neden gonderilemeyecegi) birakma alaninda yazar
         self.target_label = QLabel("")
@@ -175,9 +182,10 @@ class DropZone(QFrame):
         self.ready = ready
         self.select_btn.setEnabled(ready)
         self.select_folder_btn.setEnabled(ready)
+        self.send_text_btn.setEnabled(ready)
         # Gönderilemiyorsa diyalog açılmaz: düğmeler pasif, nedeni ipucunda ve hedef satırında yazar
         hint = "" if ready else text
-        for widget in (self.select_btn, self.select_folder_btn, self):
+        for widget in (self.select_btn, self.select_folder_btn, self.send_text_btn, self):
             widget.setToolTip(hint)
         self.setAcceptDrops(ready)
         if self.property("target") != state:
@@ -189,11 +197,13 @@ class DropZone(QFrame):
         self.text_label.setText(t("drop_zone_text", lang).replace("\n", " "))  # tek satir: dusey alan butonlara kalsin
         self.select_btn.setText(t("select_file", lang))
         self.select_folder_btn.setText(t("select_folder", lang))
+        self.send_text_btn.setText(t("send_text", lang))
         self.set_target(self._target, lang)
     
     def dragEnterEvent(self, event: QDragEnterEvent):
         """Handle drag enter"""
-        if event.mimeData().hasUrls():
+        mime = event.mimeData()
+        if mime.hasUrls() or mime.hasText():
             event.acceptProposedAction()
             self.setProperty("dragOver", True)
             self.style().unpolish(self)
@@ -212,14 +222,20 @@ class DropZone(QFrame):
         self.style().polish(self)
     
     def dropEvent(self, event: QDropEvent):
-        """Handle drop"""
-        files = []
-        for url in event.mimeData().urls():
-            files.append(url.toLocalFile())
-        
+        """Dosya/klasör bırakılırsa gönderilir; yalnızca yazı ya da bir web bağlantısı bırakılırsa (tarayıcıdan)
+        "Metin Gönder" o metinle dolu açılır."""
+        mime = event.mimeData()
+        urls = mime.urls() if mime.hasUrls() else []
+        files = [url.toLocalFile() for url in urls if url.isLocalFile() and url.toLocalFile()]
         if files:
             self.files_dropped.emit(files)
-        
+        else:
+            text = mime.text().strip() if mime.hasText() else ""
+            if not text and urls:
+                text = "\n".join(url.toString() for url in urls)
+            if text:
+                self.text_dropped.emit(text)
+
         event.acceptProposedAction()
         self.dragLeaveEvent(event)
 
@@ -505,6 +521,7 @@ class MainWindow(QMainWindow):
         self.device_list.manual_device_requested.connect(self.manual_device_requested.emit)
         self.device_list.device_remove_requested.connect(self._on_device_removed)
         self.device_list.ip_copied.connect(self._on_ip_copied)
+        self.device_list.text_send_requested.connect(self._on_device_text_requested)
         
         left_layout.addWidget(self.device_list)
 
@@ -526,6 +543,8 @@ class MainWindow(QMainWindow):
         self.drop_zone = DropZone()
         self.drop_zone.select_btn.clicked.connect(self._select_files)
         self.drop_zone.select_folder_btn.clicked.connect(self._select_folder)
+        self.drop_zone.send_text_btn.clicked.connect(lambda: self.open_send_text())
+        self.drop_zone.text_dropped.connect(lambda text: self.open_send_text(initial_text=text))
         self.drop_zone.files_dropped.connect(self._on_files_dropped)
         self.device_list.selection_changed.connect(self._refresh_drop_target)
         self._refresh_drop_target()
@@ -865,6 +884,11 @@ class MainWindow(QMainWindow):
         self.send_action.triggered.connect(self._select_files)
         file_menu.addAction(self.send_action)
 
+        self.send_text_action = QAction(t('menu_send_text', lang), self)
+        self.send_text_action.setShortcut(QKeySequence("Ctrl+T"))
+        self.send_text_action.triggered.connect(lambda: self.open_send_text())
+        file_menu.addAction(self.send_text_action)
+
         file_menu.addSeparator()
 
         self.exit_action = QAction(t('exit', lang), self)
@@ -876,6 +900,7 @@ class MainWindow(QMainWindow):
         self.file_btn.setMenu(file_menu)
         # Kısayollar pencereye de bağlanır: yalnızca (hiç açılmamış) menüdeki bir eylemin kısayolu çalışmaz
         self.addAction(self.send_action)
+        self.addAction(self.send_text_action)
         self.addAction(self.exit_action)
 
         # Theme menu button (Doğrudan tema seçenekleri)
@@ -992,6 +1017,7 @@ class MainWindow(QMainWindow):
         self.settings_btn.setIcon(settings_gear_icon(color))
         self.lang_btn.setIcon(globe_icon(color))
         self.send_action.setIcon(menu_icon("send"))
+        self.send_text_action.setIcon(menu_icon("message"))
         self.exit_action.setIcon(menu_icon("exit"))
         self.settings_action.setIcon(menu_icon("settings"))
         self.about_action.setIcon(menu_icon("info"))
@@ -1240,11 +1266,12 @@ class MainWindow(QMainWindow):
         """Birakma alanindaki "Hedef: ..." satirini secili cihaza gore guncelle; gonderim eylemleri de buna uyar."""
         if hasattr(self, "drop_zone") and hasattr(self, "device_list"):
             self.drop_zone.set_target(self.device_list.get_selected_device(), self.lang)
-            action = getattr(self, "send_action", None)
-            if action is not None:
-                ready = self.drop_zone.ready
-                action.setEnabled(ready)
-                action.setToolTip("" if ready else self.drop_zone.target_label.text())
+            ready = self.drop_zone.ready
+            for name in ("send_action", "send_text_action"):
+                action = getattr(self, name, None)
+                if action is not None:
+                    action.setEnabled(ready)
+                    action.setToolTip("" if ready else self.drop_zone.target_label.text())
 
     def _on_files_dropped(self, files: list):
         """Handle files dropped or selected"""
@@ -1406,6 +1433,7 @@ class MainWindow(QMainWindow):
 
         self.file_btn.setText(t('file', lang))
         self.send_action.setText(t('send_file', lang))
+        self.send_text_action.setText(t('menu_send_text', lang))
         self.exit_action.setText(t('exit', lang))
 
         if hasattr(self, 'theme_btn'):
@@ -1511,6 +1539,88 @@ class MainWindow(QMainWindow):
         self.device_list.add_device(device)
         if reselect:
             self.device_list.select_device(device)
+
+    # -- metin gönder / gelen metin ---------------------------------------------------------------------------
+    # Uygulama bağlar: `text_sender(device, text) -> ileti kimliği` (engelleyen; arka planda çağrılır)
+    text_sender = None
+    MAX_OPEN_TEXT_VIEWS = 5  # art arda gelen metinler ekranı pencereyle doldurmasın (hepsi geçmişte)
+
+    def _on_device_text_requested(self, device: Device):
+        """Cihaz sağ tık "Metin Gönder": o cihazı seç ve (çevrimiçiyse) gönderme penceresini aç."""
+        entry = self.device_list.devices.get(f"{device.ip}:{device.port}")
+        if entry is not None:
+            self.device_list.list_widget.setCurrentRow(self.device_list.list_widget.row(entry[0]))
+        if device.is_online:
+            self.open_send_text(device)
+
+    def open_send_text(self, device: Device | None = None, initial_text: str = ""):
+        """Seçili (ya da verilen) çevrimiçi cihaza metin gönderme penceresi. Hazır hedef yoksa açılmaz (neden
+        bırakma alanındaki hedef satırında yazar)."""
+        from .text_dialogs import SendTextDialog
+
+        if device is not None:
+            target = device if device.is_online else None  # verilen cihaz çevrimdışıysa başka cihaza açılmaz
+        else:
+            target = self._send_target()
+        sender = self.text_sender
+        if target is None or sender is None:
+            return None
+        name = target.display_name
+        dialog = SendTextDialog(self, self.lang, name, lambda text: sender(target, text), initial_text)
+        dialog.job_started.connect(lambda job: job.finished.connect(
+            lambda ok, message_id, error: self._on_text_send_finished(target, job.text, ok, message_id, error, dialog)))
+        self._send_text_dialog = dialog
+        try:
+            dialog.exec()
+        finally:
+            self._send_text_dialog = None
+        return dialog
+
+    def _on_text_send_finished(self, device: Device, text: str, ok: bool, message_id: str, error: str, dialog=None):
+        """Gönderim sonucu (pencere açık da kapalı da olsa): başarıda geçmişe yazılır ve durum satırı söyler; hata
+        pencere açıksa orada satır içinde görünür, kapatıldıysa durum satırında."""
+        from ..models.text_message import TextMessage
+        from ..models.transfer import TransferDirection
+        from ..utils.error_text import localize_error
+
+        lang = self.lang
+        if ok:
+            message = TextMessage(message_id or "-", text, device.display_name, device.ip, TransferDirection.SEND)
+            try:
+                from ..models.database import get_database
+                get_database().add_text_message(message)
+            except Exception as db_error:
+                self.logger.error(f"Gönderilen metin geçmişe yazılamadı: {db_error}")
+            self.show_status_message(t("text_sent_status", lang).format(name=device.display_name), 3000)
+        elif dialog is None or not dialog.isVisible():
+            self.show_status_message(t("text_send_failed_status", lang).format(
+                name=device.display_name, error=localize_error(error, lang)), 8000)
+
+    def show_received_text(self, message) -> bool:
+        """Gelen metni kendi penceresinde gösterir (pencere tepsideyken de görünür). Açık pencere sayısı sınırdaysa
+        yalnızca durum satırı söyler; metin her durumda geçmiştedir. Pencere açıldıysa True."""
+        views = [view for view in getattr(self, "_text_views", []) if view.isVisible()]
+        self._text_views = views
+        if len(views) >= self.MAX_OPEN_TEXT_VIEWS:
+            return False
+        view = self.open_text_view(message, modal=False)
+        views.append(view)
+        return True
+
+    def open_text_view(self, message, modal: bool = True, parent=None):
+        """Metni gösteren pencere (gelen metin, geçmişten açılan kayıt). "Kopyala" panoya alıp kapatır."""
+        from .text_dialogs import TextViewDialog
+
+        view = TextViewDialog(parent or self, self.lang, message)
+        view.copied.connect(lambda: self.show_status_message(t("text_copied_status", self.lang), 2500, tone="ok"))
+        if modal:
+            view.exec()
+        else:
+            view.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+            view.show()
+            view.raise_()
+            view.activateWindow()
+        return view
 
     def _on_ip_copied(self, ip: str):
         self.show_status_message(t("ip_copied", self.lang).format(ip=ip), 2000, tone="ok")

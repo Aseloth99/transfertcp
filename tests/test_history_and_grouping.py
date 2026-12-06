@@ -97,7 +97,7 @@ class HistoryTableTest(unittest.TestCase):
         from src.gui.history_dialog import COL_DATE, COL_FILE
 
         dialog = self._dialog("en")
-        self.assertEqual(dialog.table.horizontalHeaderItem(COL_FILE).text(), "File")
+        self.assertEqual(dialog.table.horizontalHeaderItem(COL_FILE).text(), "File / Text")
         row = self._row_of(dialog, "Rapor.pdf")
         self.assertEqual(dialog.table.item(row, COL_DATE).text(), "2026-11-17 15:24")
 

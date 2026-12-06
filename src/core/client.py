@@ -2,12 +2,14 @@
 
 import hashlib
 import socket
+import ssl
 import os
 import stat
 import time
 import threading
 import struct
 import queue
+import uuid
 from typing import Optional, Callable
 from collections import deque
 
@@ -58,6 +60,18 @@ class CompletionNotConfirmed(Exception):
 
     Dosya karşıya ulaşmış olabilir; kopya oluşmaması için otomatik yeniden denenmez.
     """
+
+
+class TextNotSupported(Exception):
+    """Karşı cihaz el sıkışmada "text" özelliğini ilan etmedi (eski sürüm): metin hiç gönderilmez."""
+
+
+class TextNotConfirmed(Exception):
+    """Metin gönderildi ama alıcıdan TEXT_ACK gelmedi (bağlantı koptu / zaman aşımı)."""
+
+
+class TextSendError(Exception):
+    """Metin gönderilemedi; `str(hata)` kullanıcıya dönük (Türkçe çekirdek) metindir, arayüz dilinde gösterilir."""
 
 
 class _ChunkReader(threading.Thread):
@@ -244,6 +258,10 @@ class TCPClient:
         error_msg = str(error)
         if isinstance(error, ReceiverReportedError):
             return f"Alıcı cihaz hatası: {error.reported_message}"
+        if isinstance(error, TextNotSupported):
+            return "Karşı cihazdaki TransferTCP metin almayı bilmiyor; önce onu güncelleyin."
+        if isinstance(error, TextNotConfirmed):
+            return "Alıcıdan onay gelmedi; metin ulaşmamış olabilir."
         if isinstance(error, CompletionNotConfirmed):
             return ("Alıcıdan tamamlanma onayı alınamadı. Dosya karşıya ulaşmış olabilir; "
                     "lütfen alıcı cihazı kontrol edin.")
@@ -381,24 +399,20 @@ class TCPClient:
             self._send_semaphore.release()
 
 
-    def _send_file_once(self, transfer: Transfer):
-        """Single send attempt. Raises on retryable/fatal errors."""
-        diag = SendAttemptDiag()
-        transfer._attempt_diag = diag  # kopmada günlüğe yazılacak tanı (bkz. _diag_text)
-        sock = None
-        reader: Optional[_ChunkReader] = None
+    def _open_session(self, ip: str, port: int, trust_name: str,
+                      diag: Optional["SendAttemptDiag"] = None):
+        """Bağlan, el sıkış, (iki taraf destekliyorsa) TLS'e geç ve alıcının kimliğini denetle.
+
+        Dosya ve metin gönderimi aynı yolu kullanır. (soket, ortak özellikler) döner; bir adım başarısız olursa
+        soket kapatılır ve istisna aynen yükselir (mesajlar `_user_error` ile kullanıcı metnine çevrilir).
+        """
+        diag = diag if diag is not None else SendAttemptDiag()
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
-            transfer.status = TransferStatus.CONNECTING
-            transfer.bytes_transferred = 0
-            transfer.speed = 0.0
-
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             sock.settimeout(CONNECT_TIMEOUT)  # Hızlı LAN bağlantı zaman aşımı: 21 sn Windows takılmasını önler
+            self.logger.info(f"Connecting to {ip}:{port}")
 
-            target_port = getattr(transfer, "device_port", None) or self.config.get('transfer', 'port', DEFAULT_TRANSFER_PORT)
-            self.logger.info(f"Connecting to {transfer.device_ip}:{target_port}")
-
-            sock.connect((transfer.device_ip, target_port))
+            sock.connect((ip, port))
             configure_socket(sock, HANDSHAKE_TIMEOUT)
             diag.stage = "handshake"
 
@@ -407,7 +421,7 @@ class TCPClient:
             hostname = get_hostname()
             supports_enc = is_encryption_enabled()
             local_fp = get_local_fingerprint()
-            
+
             handshake = Protocol.create_handshake(
                 device_name,
                 hostname,
@@ -448,14 +462,73 @@ class TCPClient:
 
             peer_fp = data.get('fingerprint')
             if peer_fp:
-                status, _previous = evaluate_peer(peer_fp, transfer.device_ip)
+                status, _previous = evaluate_peer(peer_fp, ip)
                 if status == "mismatch":
                     raise Exception(
                         "Cihaz kimliği değişti. Bu bir güvenlik uyarısı olabilir; "
                         "alıcı TransferTCP'yi yeniden kurduysa Ayarlar'dan güvenilen cihazları temizleyin."
                     )
-                trust_device(peer_fp, transfer.device_name or transfer.device_ip, transfer.device_ip)
-            
+                trust_device(peer_fp, trust_name or ip, ip)
+            return sock, features
+        except BaseException:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            raise
+
+    def send_text(self, ip: str, port: int, device_name: str, text: str) -> str:
+        """Kısa metni/bağlantıyı karşıya iletir ve alındı onayını bekler (tek deneme, çağıran iş parçacığında).
+
+        Başarıda ileti kimliğini döner. Hata olursa `TextSendError` yükselir; `str(hata)` kullanıcıya dönük metindir.
+        Onay gelmezse hata sayılır (metin karşıya ulaşmış olabilir; kullanıcı isterse yeniden gönderir).
+        """
+        problem = Protocol.validate_text_message({'message_id': 'x', 'text': text})
+        if problem:
+            raise TextSendError(problem)
+        message_id = uuid.uuid4().hex
+        sock = None
+        try:
+            sock, features = self._open_session(ip, port, device_name)
+            if Protocol.FEATURE_TEXT not in features:
+                raise TextNotSupported()
+            self._send_message(sock, Protocol.create_text_message(message_id, text))
+            response = self._receive_message(sock)
+            if not response:
+                raise TextNotConfirmed()
+            msg_type, data = Protocol.parse_message(response)
+            if msg_type != MessageType.TEXT_ACK or data.get('message_id') != message_id:
+                raise TextNotConfirmed()
+            if data.get('success') is not True:
+                raise ReceiverReportedError(str(data.get('error') or '') or "Alıcı cihaz metni almadı.")
+            self.logger.info(f"Metin gönderildi: {ip}:{port} ({len(text)} karakter)")
+            return message_id
+        except Exception as error:
+            self.logger.warning(f"Metin gönderilemedi ({ip}:{port}): {error!r}")
+            raise TextSendError(self._user_error(error)) from error
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+    def _send_file_once(self, transfer: Transfer):
+        """Single send attempt. Raises on retryable/fatal errors."""
+        diag = SendAttemptDiag()
+        transfer._attempt_diag = diag  # kopmada günlüğe yazılacak tanı (bkz. _diag_text)
+        sock = None
+        reader: Optional[_ChunkReader] = None
+        try:
+            transfer.status = TransferStatus.CONNECTING
+            transfer.bytes_transferred = 0
+            transfer.speed = 0.0
+
+            target_port = getattr(transfer, "device_port", None) or self.config.get('transfer', 'port', DEFAULT_TRANSFER_PORT)
+            sock, features = self._open_session(
+                transfer.device_ip, target_port, transfer.device_name or transfer.device_ip, diag
+            )
+            use_tls = isinstance(sock, ssl.SSLSocket)
             self.logger.info("Handshake successful")
             transfer.status = TransferStatus.CONNECTING
             transfer.checksum = ""

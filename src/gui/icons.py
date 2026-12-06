@@ -585,6 +585,25 @@ def _mi_send(p: QPainter) -> None:
     p.drawLine(QPointF(15, 18.5), QPointF(27.5, 5.5))
 
 
+def _mi_message(p: QPainter) -> None:
+    """Konuşma balonu: "Metin Gönder" / gelen metin."""
+    color = _mi_color("indigo")
+    soft = QColor(color)
+    soft.setAlpha(70)
+    p.setPen(_mi_pen(color, 1.8))
+    p.setBrush(QBrush(soft))
+    bubble = QPainterPath()
+    bubble.addRoundedRect(QRectF(4.5, 5.5, 23, 16.5), 4.5, 4.5)
+    tail = QPainterPath()
+    tail.moveTo(QPointF(9.5, 21))
+    tail.lineTo(QPointF(8.5, 27.5))
+    tail.lineTo(QPointF(16.5, 21))
+    tail.closeSubpath()
+    p.drawPath(bubble.united(tail))
+    p.drawLine(QPointF(10, 11.5), QPointF(22, 11.5))
+    p.drawLine(QPointF(10, 16), QPointF(18, 16))
+
+
 def _mi_star(p: QPainter) -> None:
     """Yıldız: sık kullanılanlar."""
     points = []
@@ -647,6 +666,7 @@ _MENU_DRAWERS = {
     "trim": _mi_trim,           # yeşil makas
     "adjust": _mi_adjust,       # turuncu kaydırıcılar
     "send": _mi_send,           # camgöbeği-yeşil uçak (aktarım)
+    "message": _mi_message,     # çivit konuşma balonu (metin gönder)
     "star": _mi_star,           # sarı yıldız
     "network": _mi_network,     # camgöbeği düğümler
     "pause": _mi_pause,         # amber çubuklar (duraklat)

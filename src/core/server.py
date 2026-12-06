@@ -36,6 +36,7 @@ from .netio import (
 )
 from .protocol import Protocol, MessageType
 from .transfer import TransferManager
+from ..models.text_message import TextMessage
 from ..models.transfer import Transfer, TransferDirection, TransferStatus
 
 from ..utils.logger import get_logger
@@ -139,6 +140,7 @@ class TCPServer:
         self.on_connection: Optional[Callable] = None
         self.on_file_received: Optional[Callable] = None
         self.on_device_approval: Optional[Callable] = None
+        self.on_text_received: Optional[Callable] = None  # (TextMessage) — sunucu iş parçacığından çağrılır
         self.on_port_changed: Optional[Callable] = None
         self.port_retries = 10
         # Güncelleme yeniden başlatması: eski süreç çıkarken tercih edilen port birkaç yüz ms meşgul kalabilir.
@@ -488,6 +490,9 @@ class TCPServer:
             
             msg_type, data = Protocol.parse_message(message)
             
+            if msg_type == MessageType.TEXT_MESSAGE and Protocol.FEATURE_TEXT in features:
+                self._receive_text(client_socket, address, device_name, data)
+                return
             if msg_type != MessageType.FILE_INFO:
                 return
             
@@ -1015,6 +1020,34 @@ class TCPServer:
 
     # -- giriş doğrulama / kaynak yönetimi ---------------------------------------
     DISK_RESERVE = 1024 * 1024  # boş alan denetiminde bırakılan pay (1 MiB)
+
+    def _receive_text(self, sock: socket.socket, address: tuple, device_name: str, data: dict) -> None:
+        """Kısa metin: doğrula, arayüze ilet, TEXT_ACK ile yanıtla. Diske bir şey yazılmaz; metin günlüğe yazılmaz."""
+        raw_id = data.get('message_id')
+        message_id = raw_id[:Protocol.TEXT_ID_MAX] if isinstance(raw_id, str) else ""
+        problem = Protocol.validate_text_message(data)
+        if problem:
+            self.logger.warning(f"Geçersiz metin iletisi ({address[0]}): {problem}")
+            self._send_message(sock, Protocol.create_text_ack(message_id, False, problem))
+            return
+        message = TextMessage(
+            message_id=message_id,
+            text=data['text'],
+            device_name=str(device_name or "").strip() or address[0],  # ad boşsa (ilk kurulumu yarım) IP görünür
+            device_ip=address[0],
+            direction=TransferDirection.RECEIVE,
+        )
+        delivered = True
+        if self.on_text_received:
+            try:
+                self.on_text_received(message)
+            except Exception as callback_error:
+                delivered = False
+                self.logger.error(f"Metin arayüze iletilemedi: {callback_error}")
+        self.logger.info(f"Metin alındı: {device_name} ({address[0]}), {len(message.text)} karakter")
+        self._send_message(
+            sock, Protocol.create_text_ack(message_id, delivered, None if delivered else "Alıcı cihaz metni gösteremedi.")
+        )
 
     def _validate_file_info(self, data: dict) -> Optional[str]:
         """FILE_INFO alanlarını doğrular; geçersizse kullanıcıya dönük gerekçe, yoksa None."""

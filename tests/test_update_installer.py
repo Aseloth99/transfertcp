@@ -191,6 +191,23 @@ class DownloadTest(_TempPackageMixin, unittest.TestCase):
         self.assertEqual(self.done, [])
         self.assertFalse(os.path.exists(self.pkg), "yarım paket kalmamalı")
 
+    def test_cancel_before_the_file_is_opened_is_a_clean_cancel(self) -> None:
+        """Yanıt geldi ama paket henüz açılmadan arayüz iptal edip `cleanup()` çağırdı (downloaded_file = None):
+        işçi kendi yolunu kullanır, sonuç "cancelled" olur, yarım dosya kalmaz (eskiden open(None) hatası)."""
+        real_open = ui.urllib.request.OpenerDirector.open
+
+        def open_then_cancel(opener, *args, **kwargs):
+            response = real_open(opener, *args, **kwargs)
+            self.inst.cancel_download()
+            self.inst.cleanup()
+            return response
+
+        with mock.patch.object(ui.urllib.request.OpenerDirector, "open", open_then_cancel):
+            self.assertFalse(self.inst.download_update(f"{self.base}/ok.zip", len(BODY), SHA))
+        self.assertEqual(self.failed, ["cancelled"])
+        self.assertEqual(self.done, [])
+        self.assertFalse(os.path.exists(self.pkg), "yarım paket kalmamalı")
+
     def test_progress_signal_survives_sizes_above_two_gigabytes(self) -> None:
         """pyqtSignal(int) 32 bittir; 2 GB üstü boyut taşardı."""
         seen = []

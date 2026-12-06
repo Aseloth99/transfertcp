@@ -234,7 +234,7 @@ class ShortcutsTest(_QtCase):
     def test_file_menu_stays_with_send_and_exit(self) -> None:
         window = self._window()
         texts = [a.text() for a in window.file_menu.actions() if not a.isSeparator()]
-        self.assertEqual(len(texts), 2)
+        self.assertEqual(texts, [window.send_action.text(), window.send_text_action.text(), window.exit_action.text()])
         self.assertEqual(window.file_btn.text(), "Dosya" if window.lang == "tr" else "File")
         for action in window.file_menu.actions():
             self.assertFalse(re.search(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", action.text()), "menude emoji kalmamali")
@@ -242,7 +242,8 @@ class ShortcutsTest(_QtCase):
         self.assertFalse(window.exit_action.icon().isNull())
         from src.gui.icons import menu_icon
 
-        for action, name in ((window.send_action, "send"), (window.exit_action, "exit"),
+        for action, name in ((window.send_action, "send"), (window.send_text_action, "message"),
+                             (window.exit_action, "exit"),
                              (window.settings_action, "settings"), (window.about_action, "info")):
             self.assertTrue(_same_icon(action.icon(), menu_icon(name)), name)
 
@@ -708,8 +709,8 @@ class MenuIconTableTest(_QtCase):
             window.device_list._show_context_menu(lw.visualItemRect(item).center())
         self.assertEqual(len(seen), 1)
         rows = seen[0]
-        self.assertEqual(len(rows), 4, [text for text, _ in rows])
-        for (text, icon), name in zip(rows, ("send", "star", "copy", "trash")):
+        self.assertEqual(len(rows), 5, [text for text, _ in rows])
+        for (text, icon), name in zip(rows, ("send", "message", "star", "copy", "trash")):
             self.assertTrue(_same_icon(icon, menu_icon(name)), (name, text))
 
     def test_history_context_actions_have_colored_icons(self) -> None:
@@ -723,6 +724,9 @@ class MenuIconTableTest(_QtCase):
 
             def _existing_path(self, row):
                 return "C:/yok.txt"
+
+            def _row_text(self, row):
+                return None  # dosya satırı (metin satırının menüsü test_text_message.py'de)
 
             def _open_row(self, row):
                 pass

@@ -29,6 +29,7 @@
 - **Robust.** Interrupted transfers are retried and resume from the partial file. A SHA-256 check confirms the received file, and a half-received file never replaces the real one.
 - **In your control.** Pause, resume and cancel; speed limit, concurrent-transfer limit and chunk size are settings; waiting transfers are listed as queued.
 - **Folders included.** Drag files or whole folders onto the window; folders arrive with their inner structure.
+- **Text and links too.** **Send Text** sends a short note or a link to a trusted device; it opens there in a window with a one-click **Copy**.
 - **Stays out of the way.** Closing the window hides the app in the system tray; optional start at login.
 - **Looks the way you want.** Light, dark or system theme, ten accent colors, Turkish and English.
 
@@ -41,9 +42,10 @@
 | Device discovery | UDP broadcast on the local network; devices that stop answering are marked offline. Favorites (star) and manual add by IP address and port. |
 | Sending | Drag and drop, or **Select File** / **Select Folder**. A target must be selected first; while no online device is selected the send controls are disabled. |
 | Receiving | Files go to the download folder you choose. An existing file with the same name is replaced atomically only if **Overwrite Files with the Same Name** is on (it is by default); otherwise, or if the target is locked, the new file is saved as `name (1).ext`. |
+| Text | **Send Text** (drop zone button, **File > Send Text…** with **Ctrl+T**, or a device's right-click menu) sends up to 100,000 characters; dragging text or a web link onto the drop zone opens it prefilled. The receiver sees it in a window with **Copy** (and **Open Link** when the text is a single web address); the notification names only the sender, not the text. Both sides keep it in the history. Needs version 1.0.9 or later on both computers. |
 | Reliability | Automatic retries after a dropped connection, resume from the partial `.part` file, SHA-256 verification of the finished file. |
 | Control | Pause, resume and cancel a transfer; **Cancel Transfers** cancels everything active (the button appears when more than three transfers are active). Speed limit in MB/s (0 = unlimited), 1 to 10 concurrent transfers, 512 KB to 4 MB chunk size. |
-| History | Finished transfers are stored in a local SQLite database and can be viewed (**Ctrl+H**) and cleared. |
+| History | Finished transfers and texts are stored in a local SQLite database and can be viewed (**Ctrl+H**), searched (also inside texts) and cleared. |
 
 ### Application
 
@@ -93,6 +95,7 @@ After the first run the app starts hidden in the tray by default (**Start Minimi
 | Shortcut | Action |
 |---|---|
 | `Ctrl+O` | Send File (File menu) |
+| `Ctrl+T` | Send Text (File menu) |
 | `Ctrl+H` | Transfer History |
 | `Ctrl+,` | Settings |
 | `F1` | About |

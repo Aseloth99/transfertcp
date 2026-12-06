@@ -1405,3 +1405,12 @@ QTableWidget#historyTable QHeaderView::up-arrow {
 QTableWidget#historyTable QHeaderView::down-arrow {
     image: url("__ASSET_ICONS__/arrow_down_light.svg");
 }
+
+/* Metin gönder / gelen metin kutusu: odakta vurgu kenarı (IP ile Cihaz Ekle alanlarıyla aynı) */
+QPlainTextEdit#textMessageField {
+    font-size: 10pt;
+}
+
+QPlainTextEdit#textMessageField:focus {
+    border: 1px solid #2196F3;
+}

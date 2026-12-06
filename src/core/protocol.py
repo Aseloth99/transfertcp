@@ -33,6 +33,10 @@ class MessageType(Enum):
     TRANSFER_COMPLETE = "transfer_complete"
     TRANSFER_COMPLETE_ACK = "transfer_complete_ack"
     TRANSFER_ERROR = "transfer_error"
+
+    # Metin (kısa yazı/bağlantı): yalnızca iki taraf da FEATURE_TEXT ilan ettiyse gönderilir
+    TEXT_MESSAGE = "text_message"
+    TEXT_ACK = "text_ack"
     
     # Heartbeat
     PING = "ping"
@@ -53,7 +57,10 @@ class Protocol:
     FEATURE_COMPLETE_ACK = "complete_ack"    # TRANSFER_COMPLETE_ACK/ERROR zorunlu, ACK yoksa başarı sayılmaz
     FEATURE_SHA256 = "sha256"                # akış SHA-256 özeti TRANSFER_COMPLETE içinde, alıcı doğrular
     FEATURE_RESUME_META = "resume_meta"      # .part yanında meta; devam etmeden önce eşleşme doğrulanır
-    LOCAL_FEATURES = (FEATURE_COMPLETE_ACK, FEATURE_SHA256, FEATURE_RESUME_META)
+    FEATURE_TEXT = "text"                    # el sıkışmadan sonra FILE_INFO yerine TEXT_MESSAGE → TEXT_ACK
+    LOCAL_FEATURES = (FEATURE_COMPLETE_ACK, FEATURE_SHA256, FEATURE_RESUME_META, FEATURE_TEXT)
+    TEXT_MAX_CHARS = 100_000                 # tek metnin üst sınırı (JSON'da en kötü ~600 KB; ileti sınırı 8 MiB)
+    TEXT_ID_MAX = 128
 
     @staticmethod
     def negotiate_features(remote_data: Any) -> frozenset:
@@ -323,6 +330,37 @@ class Protocol:
             'error': error
         })
     
+    @staticmethod
+    def create_text_message(message_id: str, text: str) -> Dict[str, Any]:
+        """Kısa metin/bağlantı (alıcı bildirir, kopyalanabilir gösterir, geçmişe yazar)."""
+        return Protocol.create_message(MessageType.TEXT_MESSAGE, {
+            'message_id': message_id,
+            'text': text,
+        })
+
+    @staticmethod
+    def create_text_ack(message_id: str, success: bool = True, error: Optional[str] = None) -> Dict[str, Any]:
+        """Metin alındı onayı (success=False ise `error` alıcının kullanıcıya dönük mesajı)."""
+        data: Dict[str, Any] = {'message_id': message_id, 'success': success}
+        if error:
+            data['error'] = error
+        return Protocol.create_message(MessageType.TEXT_ACK, data)
+
+    @staticmethod
+    def validate_text_message(data: Any) -> Optional[str]:
+        """TEXT_MESSAGE verisini doğrular; sorun yoksa None, varsa kısa (Türkçe) neden."""
+        if not isinstance(data, dict):
+            return "Geçersiz metin iletisi."
+        message_id = data.get('message_id')
+        if not isinstance(message_id, str) or not message_id or len(message_id) > Protocol.TEXT_ID_MAX:
+            return "Geçersiz metin iletisi."
+        text = data.get('text')
+        if not isinstance(text, str) or not text.strip():
+            return "Metin boş."
+        if len(text) > Protocol.TEXT_MAX_CHARS:
+            return "Metin çok uzun."
+        return None
+
     @staticmethod
     def create_ping() -> Dict[str, Any]:
         """Create ping message"""

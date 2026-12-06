@@ -29,6 +29,7 @@
 - **Sağlam.** Kopan aktarım yeniden denenir ve yarım dosyadan devam eder. Alınan dosya SHA-256 ile doğrulanır; yarım kalan dosya asıl dosyanın yerine geçmez.
 - **Denetim sizde.** Aktarımı duraklatın, sürdürün, iptal edin; hız sınırı, aynı anda aktarım sayısı ve parça boyutu ayardır; bekleyenler "Sırada" olarak ayrı görünür.
 - **Klasörler dahil.** Dosyaları ya da klasörleri pencereye sürükleyin; klasör iç yapısıyla birlikte gider.
+- **Yazı ve bağlantı da.** **Metin Gönder** güvenilen bir cihaza kısa bir not ya da bağlantı gönderir; orada bir pencerede açılır, **Kopyala** ile tek tıkla panoya alınır.
 - **Yolunuza çıkmaz.** Pencereyi kapatmak uygulamayı sistem tepsisine gizler; isterseniz oturum açılışında kendiliğinden başlar.
 - **Görünüm sizin seçiminiz.** Açık, koyu ya da sistem teması, on vurgu rengi, Türkçe ve İngilizce.
 
@@ -41,9 +42,10 @@
 | Cihaz bulma | Yerel ağda UDP yayını; yanıt vermeyen cihazlar çevrimdışı işaretlenir. Favori (yıldız) ve IP adresi ile port girerek elle ekleme. |
 | Gönderme | Sürükle-bırak ya da **Dosya Seç** / **Klasör Seç**. Önce bir hedef seçilmelidir; çevrimiçi bir cihaz seçili değilken gönderme denetimleri pasiftir. |
 | Alma | Dosyalar seçtiğiniz indirme klasörüne gider. Aynı adlı dosyanın üzerine yalnızca **Aynı Adlı Dosyanın Üzerine Yaz** açıksa (varsayılan açık) atomik olarak yazılır; kapalıysa ya da hedef kilitliyse yeni dosya `ad (1).uzanti` adıyla kaydedilir. |
+| Metin | **Metin Gönder** (bırakma alanındaki düğme, **Ctrl+T** ile **Dosya > Metin Gönder…** ya da cihazın sağ tık menüsü) en çok 100.000 karakter gönderir; bırakma alanına sürüklenen yazı ya da web bağlantısı pencereyi dolu açar. Alıcı metni **Kopyala** (metin tek bir web adresiyse **Bağlantıyı Aç** da) düğmeli bir pencerede görür; bildirimde metin değil yalnızca gönderen yazar. İki taraf da geçmişte tutar. İki bilgisayarda da 1.0.9 ya da üstü gerekir. |
 | Güvenilirlik | Bağlantı kopunca otomatik yeniden deneme, yarım `.part` dosyasından devam, biten dosyanın SHA-256 ile doğrulanması. |
 | Denetim | Aktarımı duraklatma, sürdürme, iptal etme; **Gönderimleri İptal Et** süren her şeyi iptal eder (düğme üçten fazla aktarım sürerken görünür). Hız sınırı MB/s (0 = sınırsız), aynı anda 1 ile 10 aktarım, 512 KB ile 4 MB parça boyutu. |
-| Geçmiş | Biten aktarımlar yerel bir SQLite veritabanında saklanır; **Ctrl+H** ile görülür, istenince temizlenir. |
+| Geçmiş | Biten aktarımlar ve metinler yerel bir SQLite veritabanında saklanır; **Ctrl+H** ile görülür, aranır (metinlerin içinde de), istenince temizlenir. |
 
 ### Uygulama
 
@@ -93,6 +95,7 @@ python main.py
 | Kısayol | İşlem |
 |---|---|
 | `Ctrl+O` | Dosya Gönder (Dosya menüsü) |
+| `Ctrl+T` | Metin Gönder (Dosya menüsü) |
 | `Ctrl+H` | Transfer Geçmişi |
 | `Ctrl+,` | Ayarlar |
 | `F1` | Hakkında |

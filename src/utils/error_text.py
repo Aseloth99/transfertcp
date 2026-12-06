@@ -75,6 +75,16 @@ _EXACT_EN: dict[str, str] = {
         "The sender did not send the completion notice (connection lost)",
     "Benzersiz dosya adı üretilemedi (hedef kilitli olabilir)":
         "Could not generate a unique file name (the target may be locked)",
+    # metin gönder (client.send_text / _user_error, protocol.validate_text_message, server._receive_text)
+    "Karşı cihazdaki TransferTCP metin almayı bilmiyor; önce onu güncelleyin.":
+        "TransferTCP on the other device cannot receive texts yet; update it first.",
+    "Alıcıdan onay gelmedi; metin ulaşmamış olabilir.":
+        "No confirmation from the receiver; the text may not have arrived.",
+    "Alıcı cihaz metni almadı.": "The receiving device did not accept the text.",
+    "Alıcı cihaz metni gösteremedi.": "The receiving device could not show the text.",
+    "Geçersiz metin iletisi.": "Invalid text message.",
+    "Metin boş.": "The text is empty.",
+    "Metin çok uzun.": "The text is too long.",
     # transfer / netio
     "Bilinmeyen hata": "Unknown error",
     "Bağlantı kapandı": "Connection closed",

@@ -187,7 +187,10 @@ class UpdateInstaller(QObject):
 
         try:
             self.cleanup()
-            self._target = self.downloaded_file = package_path()
+            # İşçi kendi yolunu yerel tutar: arayüz iptalde `cleanup()` ile `downloaded_file`ı boşaltabilir
+            # (eskiden çok erken iptalde open(None) "expected str ... NoneType" hatası "cancelled" yerine gidiyordu)
+            target = package_path()
+            self._target = self.downloaded_file = target
 
             parsed = urllib.parse.urlparse(download_url)
             ssl_context = ssl._create_unverified_context() if is_local_dev_host(parsed.hostname) else None
@@ -210,7 +213,7 @@ class UpdateInstaller(QObject):
                 downloaded = 0
                 if total_size > 0:
                     self._emit_progress(0, total_size, force=True)
-                with open(self.downloaded_file, "wb") as handle:
+                with open(target, "wb") as handle:
                     while True:
                         if self._cancel:
                             handle.close()
@@ -238,7 +241,7 @@ class UpdateInstaller(QObject):
                 return self._fail("İndirilen dosya boş.")
 
             if checksum is not None:
-                if self._sha256_file(self.downloaded_file) != checksum:
+                if self._sha256_file(target) != checksum:
                     return self._fail("Dosya bütünlüğü doğrulanamadı (checksum).")
                 self.last_verified = True
 
@@ -247,7 +250,8 @@ class UpdateInstaller(QObject):
                 self.download_failed.emit("cancelled")
                 return False
 
-            self.download_complete.emit(self.downloaded_file)
+            self.downloaded_file = target
+            self.download_complete.emit(target)
             return True
         except Exception as exc:
             return self._fail(str(exc))

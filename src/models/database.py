@@ -60,6 +60,13 @@ class Database:
                     )
                 ''')
                 
+                # Metin iletileri aynı tabloda tutulur: kind='text', metnin kendisi body'de (eski kayıtlar 'file')
+                columns = {row[1] for row in cursor.execute("PRAGMA table_info(transfer_history)")}
+                if "kind" not in columns:
+                    cursor.execute("ALTER TABLE transfer_history ADD COLUMN kind TEXT NOT NULL DEFAULT 'file'")
+                if "body" not in columns:
+                    cursor.execute("ALTER TABLE transfer_history ADD COLUMN body TEXT")
+
                 # Devices table
                 cursor.execute('''
                     CREATE TABLE IF NOT EXISTS devices (
@@ -130,6 +137,34 @@ class Database:
         except Exception as e:
             self.logger.error(f"Failed to add transfer to database: {e}")
     
+    def add_text_message(self, message) -> None:
+        """Gönderilen/alınan metni geçmişe yazar (`kind`='text'; dosya adı sütununda tek satırlık önizleme)."""
+        try:
+            size = len(message.text.encode("utf-8"))
+            stamp = message.time.isoformat()
+            with self._lock:
+                self.conn.execute('''
+                    INSERT OR REPLACE INTO transfer_history
+                    (transfer_id, filename, filepath, filesize, device_ip, device_name, direction, status,
+                     bytes_transferred, start_time, end_time, speed, error_message, checksum, kind, body)
+                    VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, 'text', ?)
+                ''', (
+                    message.history_id,
+                    message.preview,
+                    size,
+                    message.device_ip,
+                    message.device_name,
+                    message.direction.value,
+                    TransferStatus.COMPLETED.value,
+                    size,
+                    stamp,
+                    stamp,
+                    message.text,
+                ))
+                self.conn.commit()
+        except Exception as e:
+            self.logger.error(f"Failed to add text message to database: {e}")
+
     def update_transfer(self, transfer: Transfer):
         """Update transfer in history"""
         self.add_transfer(transfer)  # Using REPLACE
@@ -216,10 +251,10 @@ class Database:
                 cursor = self.conn.cursor()
                 cursor.execute('''
                     SELECT * FROM transfer_history 
-                    WHERE filename LIKE ? OR device_name LIKE ?
+                    WHERE filename LIKE ? OR device_name LIKE ? OR body LIKE ?
                     ORDER BY start_time DESC 
                     LIMIT ?
-                ''', (f'%{query}%', f'%{query}%', limit))
+                ''', (f'%{query}%', f'%{query}%', f'%{query}%', limit))
                 
                 rows = cursor.fetchall()
                 return [dict(row) for row in rows]

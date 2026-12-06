@@ -72,6 +72,7 @@ class Application(QObject):
     transfer_progress_signal = pyqtSignal(object)  # Transfer
     transfer_complete_signal = pyqtSignal(object)
     approval_requested = pyqtSignal(object)
+    text_received_signal = pyqtSignal(object)  # TextMessage (gelen metin)
     manual_probe_failed = pyqtSignal(str, int)  # ip, port
     manual_device_offline = pyqtSignal(object)  # Device — ulaşılamadı ama listede dursun
 
@@ -161,6 +162,7 @@ class Application(QObject):
         self.window.cancel_transfer_requested.connect(self._on_cancel_transfer)
         self.window.refresh_devices_requested.connect(self._on_user_refresh_devices)
         self.window.manual_device_requested.connect(self._on_manual_device)
+        self.window.text_sender = self._send_text
         self.window.device_remove_requested.connect(self._on_remove_device)
         self.window.device_restore_requested.connect(self._on_restore_device)
 
@@ -206,6 +208,8 @@ class Application(QObject):
         self.tcp_server.on_file_received = self._on_file_received_callback
         self.tcp_server.on_device_approval = self._on_device_approval_callback
         self.tcp_server.on_port_changed = self._on_port_changed
+        self.tcp_server.on_text_received = self._on_text_received_callback
+        self.text_received_signal.connect(self._handle_text_received_gui, Qt.ConnectionType.QueuedConnection)
 
         # Client callbacks (will use signals for thread-safety)
         self.tcp_client.on_transfer_started = self._on_transfer_started
@@ -638,6 +642,35 @@ class Application(QObject):
     def _on_transfer_complete_callback(self, transfer: Transfer):
         """Handle transfer complete - from worker thread"""
         self.transfer_complete_signal.emit(transfer)
+
+    def _send_text(self, device, text: str) -> str:
+        """"Metin Gönder" penceresinin arka plan iş parçacığında çağrılır: engelleyen gönderim, ileti kimliğini döner
+        (hata olursa `TextSendError`, mesajı kullanıcıya dönük)."""
+        return self.tcp_client.send_text(device.ip, device.port, device.name, text)
+
+    def _on_text_received_callback(self, message):
+        """Gelen metin - sunucu iş parçacığından; arayüze sinyalle geçer."""
+        self.text_received_signal.emit(message)
+
+    def _handle_text_received_gui(self, message):
+        """Gelen metin (ana iş parçacığı): geçmişe yazılır, kendi penceresinde açılır. Pencere önde değilse sistem
+        bildirimi de gelir; bildirimde metnin kendisi yazmaz (bildirim geçmişinde parola/bağlantı kalmasın)."""
+        lang = get_active_language(self.config)
+        try:
+            self.database.add_text_message(message)
+        except Exception as db_error:
+            self.logger.error(f"Gelen metin geçmişe yazılamadı: {db_error}")
+        is_foreground = bool(self.window and self.window.isVisible() and self.window.isActiveWindow())
+        try:
+            if self.config.get('general', 'notifications_enabled', True) and not is_foreground:
+                SystemToast.show("TransferTCP", t("text_received_toast", lang).format(name=message.device_name))
+        except Exception:
+            pass
+        try:
+            if not self.window.show_received_text(message):
+                self.window.show_status_message(t("text_received_toast", lang).format(name=message.device_name), 5000)
+        except Exception as view_error:
+            self.logger.exception(f"Gelen metin gösterilemedi: {view_error}")
 
     def _on_file_received_callback(self, transfer: Transfer):
         """Handle file received - from server thread"""

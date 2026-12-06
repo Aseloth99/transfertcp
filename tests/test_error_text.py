@@ -105,6 +105,7 @@ class LocalizeErrorTest(unittest.TestCase):
                 SRC / "core" / "server.py",
                 {"_format_receiver_error", "_validate_file_info", "_claim_part"},
             )
+            + _user_facing_literals(SRC / "core" / "protocol.py", {"validate_text_message"})
             + _user_facing_literals(SRC / "utils" / "update_policy.py", {"validate_update_url", "normalize_checksum"})
             + _user_facing_literals(SRC / "utils" / "update_installer.py", {"download_update"})
         )

@@ -8,7 +8,7 @@ from datetime import datetime
 from PyQt6.QtCore import Qt, QSize, QTimer, QUrl
 from PyQt6.QtGui import QAction, QColor, QDesktopServices
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QPushButton, QTableWidget,
+    QAbstractItemView, QApplication, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QPushButton, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 from ..utils.config import get_config
@@ -24,6 +24,9 @@ from .widgets.glyph_icons import glyph_color, glyph_icon
 _LIMIT = 100
 _SORT_ROLE = Qt.ItemDataRole.UserRole + 1
 _PATH_ROLE = Qt.ItemDataRole.UserRole + 2
+_TEXT_ROLE = Qt.ItemDataRole.UserRole + 3  # metin satırı: metnin kendisi (dosya satırında None)
+_ROW_ROLE = Qt.ItemDataRole.UserRole + 4   # metin satırı: kaydın tamamı (pencerede göstermek için)
+_TEXT_TIP_CHARS = 400
 COL_ICON, COL_FILE, COL_DEVICE, COL_SIZE, COL_DATE = range(5)
 
 # QLabel[tone=...] ile aynı renkler (dark.qss / light.qss)
@@ -229,11 +232,20 @@ class HistoryDialog(ChromeDialog):
         icon_cell.setToolTip(f"{dir_text} · {status_text}")
         self.table.setItem(row, COL_ICON, icon_cell)
 
-        path = str(item.get("filepath") or "")
+        is_text = item.get("kind") == "text"
+        path = "" if is_text else str(item.get("filepath") or "")
         file_cell = _SortItem(str(item.get("filename") or ""))
         file_cell.setData(_SORT_ROLE, file_cell.text().lower())
         file_cell.setData(_PATH_ROLE, path)
-        file_cell.setToolTip(path or file_cell.text())
+        if is_text:
+            # Metin: sütunda tek satırlık önizleme; ipucunda daha uzun hâli, çift tık / sağ tık tamamını gösterir
+            body = str(item.get("body") or "")
+            file_cell.setData(_TEXT_ROLE, body)
+            file_cell.setData(_ROW_ROLE, dict(item))
+            tip = body if len(body) <= _TEXT_TIP_CHARS else body[:_TEXT_TIP_CHARS - 1] + "…"
+            file_cell.setToolTip(tip)
+        else:
+            file_cell.setToolTip(path or file_cell.text())
         self.table.setItem(row, COL_FILE, file_cell)
 
         device_cell = _SortItem(str(item.get("device_name") or ""))
@@ -242,7 +254,10 @@ class HistoryDialog(ChromeDialog):
         self.table.setItem(row, COL_DEVICE, device_cell)
 
         size = int(item.get("filesize") or 0)
-        if status == "completed":
+        if is_text:
+            size_cell = _SortItem(t("history_text_kind", lang))
+            size_cell.setToolTip(format_bytes(size))
+        elif status == "completed":
             size_cell = _SortItem(format_bytes(size))
         else:
             # Başarısız/iptal satırı "0 B" yerine durumunu söyler; boyut ve hata ipucunda
@@ -270,7 +285,48 @@ class HistoryDialog(ChromeDialog):
         path = self._row_path(row)
         return path if path and os.path.isfile(path) else ""
 
+    def _row_text(self, row: int):
+        """Metin satırıysa metnin kendisi, dosya satırıysa None."""
+        cell = self.table.item(row, COL_FILE)
+        return cell.data(_TEXT_ROLE) if cell is not None else None
+
+    def _row_message(self, row: int):
+        """Metin satırının kaydından pencerede gösterilecek ileti."""
+        from ..models.text_message import TextMessage
+        from ..models.transfer import TransferDirection
+
+        cell = self.table.item(row, COL_FILE)
+        record = (cell.data(_ROW_ROLE) if cell is not None else None) or {}
+        try:
+            moment = datetime.fromisoformat(str(record.get("start_time")))
+        except (TypeError, ValueError):
+            moment = datetime.now()
+        direction = TransferDirection.SEND if record.get("direction") == "send" else TransferDirection.RECEIVE
+        return TextMessage(
+            message_id=str(record.get("transfer_id") or ""),
+            text=str(record.get("body") or ""),
+            device_name=str(record.get("device_name") or ""),
+            device_ip=str(record.get("device_ip") or ""),
+            direction=direction,
+            time=moment,
+        )
+
+    def _copy_row_text(self, row: int) -> None:
+        text = self._row_text(row)
+        if text:
+            QApplication.clipboard().setText(text)
+
+    def _show_row_text(self, row: int) -> None:
+        if self._row_text(row) is None:
+            return
+        from .text_dialogs import TextViewDialog
+
+        TextViewDialog(self, self.lang, self._row_message(row)).exec()
+
     def _open_row(self, row: int) -> None:
+        if self._row_text(row) is not None:
+            self._show_row_text(row)
+            return
         path = self._existing_path(row)
         if path:
             open_path(path)
@@ -281,7 +337,14 @@ class HistoryDialog(ChromeDialog):
             reveal_path(path)
 
     def context_actions(self, row: int) -> list[QAction]:
-        """Sağ tık menüsü: dosya yerinde değilse eylemler devre dışı (nedeni ipucunda)."""
+        """Sağ tık menüsü: dosya yerinde değilse eylemler devre dışı (nedeni ipucunda). Metin satırında
+        kopyala / göster."""
+        if self._row_text(row) is not None:
+            copy_act = QAction(menu_icon("copy"), t("history_copy_text", self.lang), self)
+            copy_act.triggered.connect(lambda: self._copy_row_text(row))
+            show_act = QAction(menu_icon("message"), t("history_show_text", self.lang), self)
+            show_act.triggered.connect(lambda: self._show_row_text(row))
+            return [copy_act, show_act]
         exists = bool(self._existing_path(row))
         # Renkli anlam simgeleri (Lumina sağ tık menüsüyle aynı): aç mor dışarı-aç, klasörde göster amber klasör
         open_act = QAction(menu_icon("open_with"), t("open_file", self.lang), self)
