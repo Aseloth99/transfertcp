@@ -46,9 +46,9 @@ def format_bytes(size: int) -> str:
         if size < 1024.0:
             if unit == 'B':
                 return f"{int(size)} B"  # bayt kesirli olmaz: "0.00 B" yerine "0 B"
-            return f"{size:.2f} {unit}"
+            return f"{size:.1f} {unit}"  # dosya boyutu dört uygulamada 1 ondalık
         size /= 1024.0
-    return f"{size:.2f} PB"
+    return f"{size:.1f} PB"
 
 
 def _three_digits(value: float) -> str:

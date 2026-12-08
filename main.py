@@ -78,7 +78,8 @@ def _startup_guard(lock) -> bool:
             return True
         from src.utils import self_update as su
         from src.utils.updater import UpdateChecker
-        if su.startup_guard(sys.executable, UpdateChecker.CURRENT_VERSION) == su.Guard.ROLLED_BACK:
+        # Eski sürüm ve açılış sayacı exe'nin yanında değil, %LOCALAPPDATA%\TransferTCP\update içinde bekler
+        if su.startup_guard(sys.executable, UpdateChecker.CURRENT_VERSION, su.keep_dir()) == su.Guard.ROLLED_BACK:
             try:
                 lock.unlock()  # geri gelen sürüm kilidi alabilsin
             except Exception:

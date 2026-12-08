@@ -19,6 +19,7 @@ from PyQt6.QtCore import QSize, Qt
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import QDialog, QVBoxLayout, QWidget
 
+from .widgets.title_glyphs import WINDOW_BUTTON_SIZE
 from .message_box import (
     _SHADOW,
     _TITLE_H,
@@ -54,6 +55,7 @@ class ChromeDialog(_ChromeDialog):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
         self.title_bar = _TitleBar(self, self._pal, self._title_text, self._title_icon(), inner)
+        self.title_bar.close_btn.setFixedSize(*WINDOW_BUTTON_SIZE)  # ana pencerenin kapat düğmesiyle aynı: 34×28
         lay.addWidget(self.title_bar)
         self.body = QWidget(inner)
         self.body.setProperty("mb", "1")

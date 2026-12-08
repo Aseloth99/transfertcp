@@ -12,7 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import Qt  # noqa: E402
 from PyQt6.QtGui import QKeyEvent  # noqa: E402
-from PyQt6.QtWidgets import QApplication, QMessageBox, QTextEdit  # noqa: E402
+from PyQt6.QtWidgets import QApplication, QLabel, QMessageBox, QTextEdit  # noqa: E402
 
 from src.gui.update_dialog import UpdateDialog, _wrappable  # noqa: E402
 from src.utils.locales import t  # noqa: E402
@@ -55,10 +55,37 @@ class IdleStateTest(DialogCase):
                 self.assertEqual(self.shown(dlg.update_btn, dlg.later_btn), [True, True])
                 self.assertTrue(dlg.cancel_btn.isHidden(), "İptal yalnızca indirme sırasında görünür")
                 self.assertFalse(dlg.size_label.isHidden())
-                self.assertEqual(dlg.size_label.text(), t("update_size_line", lang).format(size="40.00 MB"))
+                self.assertEqual(dlg.size_label.text(), t("update_size_line", lang).format(size="40.0 MB"))
                 self.assertTrue(dlg.progress_bar.isHidden())
                 self.assertTrue(dlg.error_label.isHidden())
                 self.assertIn("bir", dlg.findChild(QTextEdit).toPlainText())
+
+    def test_cancel_and_later_sit_left_of_the_primary_button(self):
+        """Tek şablon (C6): İptal / Daha Sonra hep SOLDA, birincil düğme (Şimdi Güncelle / Tekrar Dene) en sağda."""
+        dlg = self.dialog()
+        row = dlg.update_btn.parentWidget().layout()
+        layout = next(item.layout() for item in (row.itemAt(i) for i in range(row.count()))
+                      if item.layout() is not None and item.layout().indexOf(dlg.update_btn) >= 0)
+        order = [layout.indexOf(w) for w in (dlg.cancel_btn, dlg.later_btn, dlg.update_btn)]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual(layout.indexOf(dlg.update_btn), layout.count() - 1, "birincil düğme en sağda")
+        self.assertEqual(dlg.update_btn.property("class"), "primary")
+        dlg.show()
+        QApplication.processEvents()
+        self.assertLess(dlg.later_btn.geometry().right(), dlg.update_btn.geometry().left())
+
+    def test_heading_has_no_exclamation_mark_and_notes_have_a_header(self):
+        for lang, heading, notes in (("tr", "TransferTCP Sürüm 1.2.3 Mevcut", "Sürüm Notları"),
+                                     ("en", "TransferTCP Version 1.2.3 Available", "Release Notes")):
+            dlg = self.dialog(lang)
+            texts = [label.text() for label in dlg.findChildren(QLabel)]
+            self.assertIn(notes, texts, lang)
+            self.assertIn(heading, texts, lang)
+            self.assertFalse([text for text in texts if text.endswith("!")], lang)
+            labels = dlg.findChildren(QLabel)
+            notes_label = next(label for label in labels if label.text() == notes)
+            layout = dlg.notes_text.parentWidget().layout()
+            self.assertLess(layout.indexOf(notes_label), layout.indexOf(dlg.notes_text), "başlık notların üstünde")
 
     def test_the_size_line_is_hidden_when_the_size_is_unknown(self):
         for size in (None, 0, -1, "abc"):
@@ -92,7 +119,7 @@ class DownloadingStateTest(DialogCase):
         self.assertFalse(dlg.progress_label.isHidden())
         dlg.update_download_progress(10 * 1024 * 1024, 40 * 1024 * 1024, 2.5)
         self.assertEqual(dlg.progress_bar.value(), 25)
-        self.assertIn("10.00 MB / 40.00 MB (%25)", dlg.progress_label.text())
+        self.assertIn("10.0 MB / 40.0 MB (%25)", dlg.progress_label.text())
         dlg.progress_bar.finish_animation()
         self.assertEqual(dlg.progress_bar.text(), "%25", "the bar and the line write the percent alike")
         self.assertIn("2.50 MB/s", dlg.progress_label.text())
@@ -110,7 +137,7 @@ class DownloadingStateTest(DialogCase):
         dlg.show_downloading_state()
         dlg.update_download_progress(1024, 0, 0.0)
         self.assertEqual((dlg.progress_bar.minimum(), dlg.progress_bar.maximum()), (0, 0))
-        self.assertIn("1.00 KB", dlg.progress_label.text())
+        self.assertIn("1.0 KB", dlg.progress_label.text())
 
     def test_progress_handles_sizes_above_two_gigabytes(self):
         dlg = self.dialog()

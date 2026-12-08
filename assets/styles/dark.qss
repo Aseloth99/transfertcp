@@ -29,6 +29,7 @@ QWidget#CustomTitleBar {
 QWidget#CustomTitleBar QLabel {
     padding: 0px;
     margin: 0px;
+    font-weight: 600;
 }
 
 QPushButton[class="title-button"] {
@@ -39,12 +40,10 @@ QPushButton[class="title-button"] {
     border-left-color: #3a3a3a;
     border-radius: 6px;
     padding: 0px;
-    font-size: 13pt;
-    font-weight: 300;
-    min-width: 28px;
-    max-width: 28px;
-    min-height: 24px;
-    max-height: 24px;
+    min-width: 32px;
+    max-width: 32px;
+    min-height: 26px;
+    max-height: 26px;
 }
 
 QPushButton[class="title-button"]:hover {
@@ -69,12 +68,10 @@ QPushButton[class="title-button-close"] {
     border-left-color: #3a3a3a;
     border-radius: 6px;
     padding: 0px;
-    font-size: 16pt;
-    font-weight: 300;
-    min-width: 28px;
-    max-width: 28px;
-    min-height: 24px;
-    max-height: 24px;
+    min-width: 32px;
+    max-width: 32px;
+    min-height: 26px;
+    max-height: 26px;
 }
 
 QPushButton[class="title-button-close"]:hover {
@@ -207,28 +204,6 @@ QPushButton[class="primary"]:disabled {
 }
 
 /* Secondary Button - Inset Neumorphic */
-QPushButton[class="secondary"] {
-    background-color: #1f1f1f;
-    color: #e8e8e8;
-    border: 1px solid #0f0f0f;
-    border-top-color: #151515;
-    border-left-color: #151515;
-}
-
-QPushButton[class="secondary"]:hover {
-    background-color: #252525;
-    border-top-color: #1a1a1a;
-    border-left-color: #1a1a1a;
-}
-
-QPushButton[class="secondary"]:pressed {
-    background-color: #1a1a1a;
-    border-top-color: #0f0f0f;
-    border-left-color: #0f0f0f;
-    border-bottom-color: #252525;
-    border-right-color: #252525;
-}
-
 QPushButton#clearListBtn {
     background-color: #252525;
     color: #d0d0d0;
@@ -273,18 +248,19 @@ QLabel#transferStats {
 /* Line Edit - Neumorphic Inset */
 QLineEdit {
     background-color: #1f1f1f;
-    border: 2px solid #0a0a0a;
+    border: 1px solid #0a0a0a;
     border-top-color: #151515;
     border-left-color: #151515;
-    border-radius: 12px;
-    padding: 10px 14px;
+    border-radius: 8px;
+    padding: 8px 12px;
     color: #e8e8e8;
     selection-background-color: #2196F3;
+    selection-color: #ffffff;
 }
 
 QLineEdit:focus {
     background-color: #252525;
-    border: 2px solid #2196F3;
+    border: 1px solid #2196F3;
     border-top-color: #42A5F5;
     border-left-color: #42A5F5;
 }
@@ -376,7 +352,7 @@ QComboBox {
 }
 
 QComboBox:hover {
-    border-color: #4a90d9;
+    border-color: #2196F3;
 }
 
 QComboBox:focus {
@@ -463,10 +439,10 @@ QCheckBox::indicator:checked:disabled {
 /* List Widget - Enhanced Neumorphic Container */
 QListWidget {
     background-color: #1f1f1f;
-    border: 2px solid #0a0a0a;
+    border: 1px solid #0a0a0a;
     border-top-color: #151515;
     border-left-color: #151515;
-    border-radius: 14px;
+    border-radius: 12px;
     outline: none;
     padding: 6px;
 }
@@ -480,7 +456,11 @@ QListWidget#device_list_view {
 }
 
 QListWidget#transfer_list_view {
-    padding: 3px;
+    background-color: #1f1f1f;
+    border: 1px solid #0a0a0a;
+    border-radius: 12px;
+    outline: none;
+    padding: 4px;
 }
 
 QListWidget::item {
@@ -507,6 +487,17 @@ QLabel#deviceName {
     background: transparent;
     font-weight: 700;
     font-size: 10.5pt;
+    border: none;
+    padding: 0px;
+    margin: 0px;
+}
+
+/* Boş liste başlığı ("Henüz cihaz yok"): transfer listesindeki boş başlıkla aynı 12 pt / 700 */
+QLabel#emptyTitle {
+    color: #e8e8e8;
+    background: transparent;
+    font-weight: 700;
+    font-size: 12pt;
     border: none;
     padding: 0px;
     margin: 0px;
@@ -769,13 +760,13 @@ QTabBar::tab:pressed {
 
 /* Group Box - Enhanced Neumorphic Raised */
 QGroupBox {
-    border: 2px solid #0a0a0a;
+    border: 1px solid #0a0a0a;
     border-top-color: #151515;
     border-left-color: #151515;
-    border-radius: 14px;
-    margin-top: 18px;
-    padding-top: 18px;
-    padding: 18px 14px 14px 14px;
+    border-radius: 12px;
+    margin-top: 16px;
+    padding-top: 16px;
+    padding: 16px 14px 14px 14px;
     color: #e8e8e8;
     background-color: #1f1f1f;
 }
@@ -783,9 +774,9 @@ QGroupBox {
 QGroupBox::title {
     subcontrol-origin: margin;
     subcontrol-position: top left;
-    left: 10px;
+    left: 12px;
     padding: 0 8px;
-    color: #64B5F6;
+    color: #e8e8e8;
     background-color: #1a1a1a;
     font-weight: 700;
     font-size: 12pt;
@@ -802,6 +793,7 @@ QProgressBar {
     max-height: 14px;
     padding: 0px;
     margin: 0px;
+    font-size: 8pt;
 }
 
 QProgressBar::chunk {
@@ -813,19 +805,16 @@ QProgressBar::chunk {
 /* Menu - Enhanced Neumorphic */
 QMenu {
     background-color: #2a2a2a;
-    border: 2px solid #0a0a0a;
-    border-top-color: #353535;
-    border-left-color: #353535;
-    border-radius: 12px;
-    padding: 4px;
+    border: 1px solid #1a1a1a;
+    border-radius: 10px;
+    padding: 6px;
     icon-size: 18px;
 }
 
 QMenu::item {
-    padding: 6px 18px 6px 14px;
+    padding: 8px 28px 8px 16px;
     color: #e8e8e8;
     border-radius: 6px;
-    font-size: 9pt;
 }
 
 QMenu::icon {
@@ -870,7 +859,7 @@ QMenu::right-arrow {
 QMenu::separator {
     height: 1px;
     background: #353535;
-    margin: 4px 8px;
+    margin: 4px 6px;
 }
 
 /* Settings dialog */
@@ -880,14 +869,20 @@ QWidget#settingsDialog {
 
 QWidget#settingsDialog QGroupBox {
     margin-top: 10px;
-    padding: 10px 10px 8px 10px;
+    padding: 12px 10px 10px 10px;
+    border-radius: 10px;
+    font-size: 12pt;
+    font-weight: 700;
 }
 
 QWidget#settingsDialog QGroupBox::title {
     subcontrol-origin: margin;
     subcontrol-position: top left;
-    left: 8px;
+    left: 10px;
     padding: 0 6px;
+    color: #e8e8e8;
+    font-weight: 700;
+    font-size: 12pt;
 }
 
 QLabel#settingsFieldLabel {
@@ -909,12 +904,6 @@ QWidget#settingsDialog QComboBox#settingsCombo {
     border-radius: 8px;
     min-height: 34px;  /* + 1 px kenar x2 = 36 px (dört uygulamada aynı) */
     max-height: 34px;
-}
-
-/* koyu temada genel QLineEdit kenarı 2 px: toplam yine 36 px */
-QWidget#settingsDialog QLineEdit#settingsLineEdit {
-    min-height: 32px;
-    max-height: 32px;
 }
 
 QWidget#settingsDialog QWidget#settingsSpin {
@@ -1154,7 +1143,7 @@ QDialog {
 /* Status Bar - Enhanced Neumorphic Inset */
 QStatusBar {
     background-color: #1f1f1f;
-    border-top: 2px solid #0a0a0a;
+    border-top: 1px solid #0a0a0a;
     color: #e8e8e8;
     padding: 6px;
     font-size: 10pt;
@@ -1163,13 +1152,10 @@ QStatusBar {
 /* Tooltip - Enhanced Neumorphic Raised */
 QToolTip {
     background-color: #2a2a2a;
-    border: 2px solid #0a0a0a;
-    border-top-color: #353535;
-    border-left-color: #353535;
     color: #e8e8e8;
-    padding: 10px;
-    border-radius: 10px;
-    font-size: 9pt;
+    border: 1px solid #1a1a1a;
+    border-radius: 8px;
+    padding: 6px 10px;
 }
 
 /* Frame - keep generic separator lines unboxed without overriding QListWidget */

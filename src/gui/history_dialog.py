@@ -147,7 +147,7 @@ class HistoryDialog(ChromeDialog):
         empty_lay.setSpacing(6)
         empty_lay.addStretch(1)
         self.empty_title = QLabel("")
-        self.empty_title.setObjectName("deviceName")  # cihaz listesinin boş durumuyla aynı başlık/ipucu biçimi
+        self.empty_title.setObjectName("emptyTitle")  # boş liste başlığı: cihaz listesiyle aynı 12 pt / 700
         self.empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty_title.setWordWrap(True)
         self.empty_hint = QLabel("")

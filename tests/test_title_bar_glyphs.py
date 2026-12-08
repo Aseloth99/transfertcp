@@ -54,6 +54,21 @@ class GlyphDrawingTest(unittest.TestCase):
         self.assertEqual(_alpha(image, 11.5, 17), 0, "arka sol kenar ön karenin içinde görünmemeli")
         self.assertEqual(_alpha(image, 15, 20), 0, "arka alt kenar ön karenin içinde görünmemeli")
 
+    def test_minimize_is_one_centred_line(self):
+        image = _render("minimize")
+        self.assertGreater(_alpha(image, 16, 16.5), 100, "çizgi")
+        self.assertGreater(_alpha(image, 10, 16.5), 100, "sol uç")
+        self.assertGreater(_alpha(image, 22, 16.5), 100, "sağ uç")
+        self.assertEqual(_alpha(image, 16, 10), 0)
+        self.assertEqual(_alpha(image, 16, 23), 0)
+
+    def test_close_is_a_drawn_cross(self):
+        image = _render("close")
+        for x, y in ((11, 11), (21, 21), (21, 11), (11, 21), (16, 16)):
+            self.assertGreater(_alpha(image, x, y), 100, (x, y))
+        self.assertEqual(_alpha(image, 16, 10), 0, "köşegenlerin arası boş")
+        self.assertEqual(_alpha(image, 10, 16), 0)
+
     def test_update_arrow_is_a_stem_with_a_head(self):
         image = _render("update")
         self.assertGreater(_alpha(image, 16, 20), 100, "gövde")
@@ -157,6 +172,61 @@ class MaximizeButtonTest(_WindowCase):
         self.assertNotEqual(normal, button.grab().toImage())
 
 
+class WindowButtonsTest(_WindowCase):
+    """Pencere düğmeleri dört uygulamada aynı (Lumina ölçüleri): 34×28, 16 px ÇİZİLEN işaret, 6 px köşe."""
+
+    def _buttons(self):
+        return (self.bar.minimize_btn, self.bar.maximize_btn, self.bar.close_btn)
+
+    def test_metrics_are_34_by_28_with_a_16_px_glyph_and_radius_6(self):
+        from src.gui.widgets import title_glyphs
+
+        self.assertEqual(title_glyphs.WINDOW_BUTTON_SIZE, (34, 28))
+        self.assertEqual(title_glyphs.GLYPH_BOX, 16)
+        self.assertEqual(title_glyphs.WINDOW_BUTTON_RADIUS, 6)
+        for theme in ("dark", "light"):
+            self.window.apply_theme(theme)
+            self.window.show()
+            self.app.processEvents()
+            for button in self._buttons() + (self.bar.update_btn,):
+                self.assertEqual((button.width(), button.height()), (34, 28), theme)
+            self.window.hide()
+
+    def test_all_glyphs_are_drawn_not_typed(self):
+        self.assertEqual([b.kind() for b in self._buttons()], ["minimize", "maximize", "close"])
+        for button in self._buttons():
+            self.assertEqual(button.text(), "", "yazı işareti yok")
+            self.assertEqual(button._dy, 0.0, "işaret düğmenin tam ortasında")
+            self.assertTrue(button.accessibleName())
+
+    def test_buttons_sit_two_pixels_apart(self):
+        self.assertEqual(self.bar.window_buttons.layout().spacing(), 2)
+        self.window.show()
+        self.app.processEvents()
+        mini, maxi, close = self._buttons()
+        self.assertEqual(maxi.geometry().left() - mini.geometry().right() - 1, 2)
+        self.assertEqual(close.geometry().left() - maxi.geometry().right() - 1, 2)
+        self.window.hide()
+
+    def test_title_bar_spacing_matches_the_other_apps(self):
+        margins = self.bar.layout().contentsMargins()
+        self.assertEqual((margins.left(), margins.top(), margins.right(), margins.bottom()), (10, 0, 6, 0))
+        self.assertEqual(self.bar.layout().spacing(), 6, "simge ↔ başlık")
+        self.assertEqual(self.bar.menu_layout.spacing(), 4)
+
+    def test_close_glyph_turns_white_on_the_red_hover(self):
+        close = self.bar.close_btn
+        with mock.patch.object(close, "underMouse", return_value=True):
+            self.assertEqual(close.glyph_color().name(), "#ffffff")
+
+    def test_dialog_close_button_is_the_same_size(self):
+        from src.gui.chrome_dialog import ChromeDialog
+
+        dialog = ChromeDialog(self.window, "Deneme")
+        self.addCleanup(dialog.deleteLater)
+        self.assertEqual((dialog.title_bar.close_btn.width(), dialog.title_bar.close_btn.height()), (34, 28))
+
+
 class TitleUpdateButtonTest(_WindowCase):
     def test_hidden_without_a_pending_update(self):
         self.assertTrue(self.bar.update_btn.isHidden())
@@ -169,7 +239,7 @@ class TitleUpdateButtonTest(_WindowCase):
         self.assertEqual(button.kind(), "update")
         self.assertEqual(button.size(), self.bar.minimize_btn.size())
         self.assertEqual(button.property("class"), self.bar.minimize_btn.property("class"), "aynı hover/basılı stili")
-        layout = self.bar.layout()
+        layout = self.bar.window_buttons.layout()
         self.assertEqual(layout.indexOf(button) + 1, layout.indexOf(self.bar.minimize_btn))
         self.assertEqual(layout.indexOf(self.bar.minimize_btn) + 1, layout.indexOf(self.bar.maximize_btn))
         self.window.show()

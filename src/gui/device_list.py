@@ -173,7 +173,8 @@ class DeviceListWidget(QWidget):
     refresh_requested = pyqtSignal()  # New signal for refresh
     manual_device_requested = pyqtSignal(str, str, int)  # ip, görünen ad, port — yayınsız ağlar için
     device_remove_requested = pyqtSignal(object, bool)  # Device, kaldırılırken seçili miydi ("Geri Al" seçimi de geri getirir)
-    text_send_requested = pyqtSignal(Device)  # sağ tık "Metin Gönder"
+    text_send_requested = pyqtSignal(Device)  # sağ tık "Metin Gönder…"
+    folder_send_requested = pyqtSignal(Device)  # sağ tık "Klasör Gönder…"
     ip_copied = pyqtSignal(str)  # IP panoya kopyalandı (pencere "Kopyalandı" bildirimi gösterir)
     
     def __init__(self, parent=None):
@@ -270,7 +271,7 @@ class DeviceListWidget(QWidget):
         # Dikey ortalama için esnek boşluklar kullanılır.
         self.empty_box.setObjectName("deviceEmptyBox")
         self.empty_title = QLabel(t("empty_devices_title", self.lang))
-        self.empty_title.setObjectName("deviceName")
+        self.empty_title.setObjectName("emptyTitle")  # boş liste başlığı: iki listede de 12 pt / 700
         self.empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty_hint = QLabel(t("empty_devices_hint", self.lang))
         self.empty_hint.setObjectName("deviceInfo")
@@ -546,8 +547,11 @@ class DeviceListWidget(QWidget):
         send_action = menu.addAction(menu_icon("send"), t("context_send_file", self.lang))
         send_action.triggered.connect(lambda: self.device_double_clicked.emit(device))
 
+        folder_action = menu.addAction(menu_icon("folder"), t("menu_send_folder", self.lang))
+        folder_action.triggered.connect(lambda: self.folder_send_requested.emit(device))
+
         # Metin gönder (konuşma balonu): yalnızca çevrimiçi cihaza
-        text_action = menu.addAction(menu_icon("message"), t("send_text", self.lang))
+        text_action = menu.addAction(menu_icon("message"), t("menu_send_text", self.lang))
         text_action.setEnabled(bool(device.is_online))
         text_action.triggered.connect(lambda: self.text_send_requested.emit(device))
         

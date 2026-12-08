@@ -10,6 +10,7 @@ import urllib.parse
 from datetime import datetime, timedelta
 from typing import Optional
 from PyQt6.QtCore import QObject, pyqtSignal, QTimer, QThread
+from .. import __version__
 from .config import get_config
 from .logger import get_logger
 from .locales import get_active_language, t
@@ -122,7 +123,7 @@ class UpdateChecker(QObject):
     notice_received = pyqtSignal(object)  # remote_notice.Notice (duyuru satırı)
 
     # Update check configuration - Edit these values directly in this file
-    CURRENT_VERSION = "1.0.10"  # Update this version number when releasing
+    CURRENT_VERSION = __version__  # tek sürüm sabiti: src/__init__.py (file_version_info.txt ile eşleşir)
     UPDATE_CHECK_URL = "https://macik.com.tr/api/updates/check"  
     APP_NAME = "TransferTCP"
     # Açılışta: son denetim bundan eskiyse hemen denetlenir (uzun süre açılmayanlar yeni sürümü hemen görür).
@@ -367,7 +368,7 @@ class UpdateChecker(QObject):
         if not is_frozen():
             return None
         try:
-            return self_update.skipped_version(sys.executable)
+            return self_update.skipped_version(sys.executable, self_update.keep_dir())
         except Exception:
             return None
 

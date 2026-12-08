@@ -16,9 +16,18 @@ from PyQt6.QtWidgets import QGraphicsOpacityEffect, QLabel, QPushButton
 STATE_COLORS = {
     # durum: (koyu zemin, açık zemin, önek)
     "ok": ("#5fd08a", "#1b7f45", "✓"),
-    "new": ("#6cb6ff", "#1565c0", "↑"),
+    "new": ("#6cb6ff", "#1565c0", "↑"),  # sağlayıcı bağlıysa renk seçili vurgudan gelir (bkz. configure)
     "fail": ("#ff8a80", "#c62828", "✕"),
 }
+
+_ACCENT_TEXT = None
+
+
+def configure(accent_text_provider=None) -> None:
+    """accent_text_provider(dark: bool) -> "#RRGGBB": "yeni sürüm" satırının rengi uygulamanın seçili vurgusundan
+    (zeminde okunur tonundan) gelsin. None verilirse sabit maviye döner."""
+    global _ACCENT_TEXT
+    _ACCENT_TEXT = accent_text_provider
 
 
 def surface_is_dark(widget: QPushButton) -> bool:
@@ -128,12 +137,24 @@ class UpdateCheckAnimator(QObject):
     def _set_status(self, text: str, kind: str | None) -> None:
         if kind in STATE_COLORS:
             dark_color, light_color, prefix = STATE_COLORS[kind]
-            color = dark_color if surface_is_dark(self._button) else light_color
+            dark = surface_is_dark(self._button)
+            color = self._status_color(kind, dark_color, light_color, dark)
             self._label.setText(f"{prefix}  {text}")
             self._label.setStyleSheet(f"color: {color}; font-weight: 600;")
         else:
             self._label.setText(text)
             self._label.setStyleSheet("")
+
+    @staticmethod
+    def _status_color(kind: str, dark_color: str, light_color: str, dark: bool) -> str:
+        if kind == "new" and _ACCENT_TEXT is not None:  # "yeni sürüm" durumu seçili vurguyu kullanır
+            try:
+                color = str(_ACCENT_TEXT(dark) or "")
+            except Exception:
+                color = ""
+            if color:
+                return color
+        return dark_color if dark else light_color
 
     def _tick(self) -> None:
         self._angle = (self._angle + 30) % 360

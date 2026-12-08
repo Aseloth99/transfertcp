@@ -41,12 +41,14 @@ from .palette import ACCENTS, DEFAULT_ACCENT, accent_color, accent_label, is_dar
 class AccentSwatch(QAbstractButton):
     """Vurgu rengi örneği: dolu daire; seçiliyken dışında halka. Üzerine gelince büyür."""
 
+    SIZE = 28  # dört uygulamada aynı ölçü
+
     def __init__(self, key: str, color: str, tooltip: str, parent=None):
         super().__init__(parent)
         self.key = key
         self._color = QColor(color)
         self.setCheckable(True)
-        self.setFixedSize(26, 26)
+        self.setFixedSize(self.SIZE, self.SIZE)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setToolTip(tooltip)
@@ -55,14 +57,14 @@ class AccentSwatch(QAbstractButton):
     def paintEvent(self, event) -> None:  # noqa: N802
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        radius = 9.5 if (self.underMouse() or self.isChecked()) else 8.5
+        radius = 10.5 if (self.underMouse() or self.isChecked()) else 9.5
         center = self.rect().center()
         cx, cy = center.x() + 0.5, center.y() + 0.5
         if self.isChecked():
             ring = QColor("#f5f5f5" if is_dark() else "#1a1a1a")
             painter.setPen(QPen(ring, 2))
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawEllipse(QRectF(cx - 12, cy - 12, 24, 24))
+            painter.drawEllipse(QRectF(cx - 13, cy - 13, 26, 26))
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(self._color)
         painter.drawEllipse(QRectF(cx - radius, cy - radius, radius * 2, radius * 2))
@@ -630,46 +632,51 @@ class SettingsDialog(ChromeDialog):
 
         from ..utils.startup import is_in_startup
         self.auto_start_check.setChecked(is_in_startup())
-        self.start_minimized_check.setChecked(self.config.get("general", "start_minimized", True))
-        self.notifications_check.setChecked(self.config.get("general", "notifications_enabled", True))
-        self.sounds_check.setChecked(self.config.get("general", "play_sounds", True))
+        self._fill_form(self.config.get)
+        self._show_update_status()
+        self._refresh_security_labels()
 
-        self.download_folder_edit.setText(get_download_folder(self.config.get("transfer", "download_folder", "")))
-        self.port_spin.setValue(self.config.get("transfer", "port", DEFAULT_TRANSFER_PORT))
+    def _fill_form(self, get) -> None:
+        """Form alanlarını `get(bölüm, anahtar, yedek)` ile doldurur: kayıtlı ayarlar ya da varsayılanlar.
+        Cihaz adı ve "Açılışta Başlat" kutusu burada DEĞİL (biri kimlik, öteki sistem durumu)."""
+        self.start_minimized_check.setChecked(get("general", "start_minimized", True))
+        self.notifications_check.setChecked(get("general", "notifications_enabled", True))
+        self.sounds_check.setChecked(get("general", "play_sounds", True))
 
-        chunk_size = self.config.get("transfer", "chunk_size", 1048576)
+        self.download_folder_edit.setText(get_download_folder(get("transfer", "download_folder", "")))
+        self.port_spin.setValue(get("transfer", "port", DEFAULT_TRANSFER_PORT))
+
+        chunk_size = get("transfer", "chunk_size", 1048576)
         chunk_map = {524288: "512 KB", 1048576: "1 MB", 2097152: "2 MB", 4194304: "4 MB"}
         self.chunk_size_combo.setCurrentText(chunk_map.get(chunk_size, "1 MB"))
 
-        self.speed_limit_spin.setValue(self.config.get("transfer", "speed_limit", 0) // 1048576)
-        self.max_concurrent_spin.setValue(self.config.get("transfer", "max_concurrent_transfers", 3))
-        self.auto_open_check.setChecked(self.config.get("transfer", "auto_open_file", False))
-        self.overwrite_check.setChecked(self.config.get("transfer", "overwrite_existing", True))
+        self.speed_limit_spin.setValue(get("transfer", "speed_limit", 0) // 1048576)
+        self.max_concurrent_spin.setValue(get("transfer", "max_concurrent_transfers", 3))
+        self.auto_open_check.setChecked(get("transfer", "auto_open_file", False))
+        self.overwrite_check.setChecked(get("transfer", "overwrite_existing", True))
 
-        theme = self.config.get("ui", "theme", "system")
+        theme = get("ui", "theme", "system")
         theme_map = {"system": 0, "dark": 1, "light": 2}
         self.theme_combo.setCurrentIndex(theme_map.get(theme, 0))
-        lang = self.config.get("ui", "language", AUTO_LANGUAGE)
+        lang = get("ui", "language", AUTO_LANGUAGE)
         lang_idx = self.language_combo.findData(lang)
         if lang_idx >= 0:
             self.language_combo.setCurrentIndex(lang_idx)
-        saved_accent = self.config.get("ui", "accent", DEFAULT_ACCENT)
+        saved_accent = get("ui", "accent", DEFAULT_ACCENT)
         self._set_accent(saved_accent if saved_accent in ACCENTS else DEFAULT_ACCENT)
 
-        self.logging_check.setChecked(self.config.get("advanced", "enable_logging", True))
-        current_log_level = self.config.get("advanced", "log_level", "WARNING")
+        self.logging_check.setChecked(get("advanced", "enable_logging", True))
+        current_log_level = get("advanced", "log_level", "WARNING")
         log_idx = self.log_level_combo.findData(current_log_level)
         if log_idx >= 0:
             self.log_level_combo.setCurrentIndex(log_idx)
         else:
             self.log_level_combo.setCurrentText(current_log_level)
-        self.auto_update_check.setChecked(self.config.get("advanced", "auto_update_check", True))
-        self.auto_update_install.setChecked(self.config.get("advanced", "auto_update_install", True))
+        self.auto_update_check.setChecked(get("advanced", "auto_update_check", True))
+        self.auto_update_install.setChecked(get("advanced", "auto_update_install", True))
         self.auto_update_install.setEnabled(self.auto_update_check.isChecked())
-        self._show_update_status()
-        self.encryption_check.setChecked(self.config.get("advanced", "encryption_enabled", True))
-        self.accept_anyone_check.setChecked(self.config.get("advanced", "accept_from_anyone", False))
-        self._refresh_security_labels()
+        self.encryption_check.setChecked(get("advanced", "encryption_enabled", True))
+        self.accept_anyone_check.setChecked(get("advanced", "accept_from_anyone", False))
 
     def _save_settings(self):
         self.config.set("general", "device_name", self.device_name_edit.text())
@@ -902,5 +909,26 @@ class SettingsDialog(ChromeDialog):
             parent._show_about()
 
     def _reset_settings(self):
-        self.config.reset_to_default()
-        self._load_settings()
+        """Önce sorar; yalnızca FORMU varsayılanlarla doldurur. Kaydet'e basılana kadar hiçbir şey yazılmaz
+        (İptal her şeyi geri alır). Cihaz adı korunur; ilk kurulum bayrağına dokunulmaz."""
+        from .trust_dialog import ask_confirm
+        if not ask_confirm(
+            self,
+            t("reset_confirm_title", self.lang),
+            t("reset_confirm_text", self.lang),
+            t("yes", self.lang),
+            t("no", self.lang),
+        ):
+            return
+        defaults = self.config.defaults()
+
+        def get(section, key, fallback=None):
+            return defaults.get(section, {}).get(key, fallback)
+
+        self._loading = True  # alanlar tek tek değişirken ara önizleme tetiklenmesin
+        try:
+            self.auto_start_check.setChecked(bool(get("general", "auto_start", False)))
+            self._fill_form(get)
+        finally:
+            self._loading = False
+        self._preview()  # tema/dil/vurgu ana pencerede denenir; İptal eski görünüme döndürür

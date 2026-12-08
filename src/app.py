@@ -46,6 +46,19 @@ def _refresh_taskbar(app, active=None) -> None:
             pass
 
 
+def update_has_checksum(value) -> bool:
+    """Sunucu geçerli bir SHA-256 verdi mi? Kimse görmeden yapılan (otomatik ya da zorunlu) kurulum yalnızca
+    doğrulanabilir paketle yapılır; yoksa sürüm düğmede/tepside bekler ve kullanıcı elle kurabilir."""
+    from src.utils.update_policy import normalize_checksum
+    try:
+        return normalize_checksum(value) is not None
+    except ValueError:
+        return False
+
+
+HEALTH_RETRY_MS = 60_000   # sağlıklı-sürüm temizliği: tutulan dosya (ör. antivirüs taraması) dakikada bir yeniden denenir
+HEALTH_RETRY_TRIES = 30
+
 UPDATE_RESTART_BIND_GRACE = 4.0  # sn: güncelleme yeniden başlatmasında tercih edilen portu bağlamak için en çok bekleme
 
 
@@ -338,11 +351,14 @@ class Application(QObject):
 
     @staticmethod
     def _should_show_window(was_first_run: bool, start_minimized: bool, argv) -> bool:
-        """Açılışta ana pencere açılsın mı? `--show-window`: güncellemeden önce pencere açıktı, yeni sürüm de açar
-        ("simge durumunda başlat" ayarını geçersiz kılar). `--minimized`: tepside kalır."""
+        """Açılışta ana pencere açılsın mı? Pencere yalnızca `--minimized` ile (otomatik başlatma, tepsideyken yapılan
+        güncellemenin yeniden başlatması) gizli kalır; elle açılışta HER ZAMAN görünür. "Tepside Simge Durumunda
+        Başlat" ayarı (`start_minimized`) bu yüzden burada okunmaz: o yalnızca otomatik başlatma kaydına
+        `--minimized` bayrağının eklenip eklenmeyeceğini belirler (bkz. utils/startup). `--show-window`: güncellemeden
+        önce pencere açıktı, yeni sürüm de açar."""
         if was_first_run or self_update.wants_window(argv):
             return True
-        return not start_minimized and '--minimized' not in argv
+        return '--minimized' not in argv
 
     def _schedule_update_followups(self, argv):
         """Güncellemeden sonraki ilk açılış: "v{yeni} sürümüne güncellendi" bildirimi; sağlıklı-sürüm onayı."""
@@ -357,7 +373,7 @@ class Application(QObject):
         try:
             self.window.show_status_message(text, 8000)
             if self.config.get('general', 'notifications_enabled', True):
-                SystemToast.show("TransferTCP", text)
+                SystemToast.show(t("notify_update_installed", lang), text)
         except Exception as error:
             self.logger.error(f"Güncelleme bildirimi gösterilemedi: {error}")
 
@@ -373,13 +389,19 @@ class Application(QObject):
         if instance is not None:
             instance.aboutToQuit.connect(lambda: self._confirm_healthy_on_quit(exe))
 
-    def _confirm_healthy(self, exe: str):
-        if not getattr(self, "_quitting_for_update", False):
-            self_update.confirm_healthy(exe)
+    def _confirm_healthy(self, exe: str, tries_left: int = HEALTH_RETRY_TRIES):
+        """Yeni sürüm yeterince çalıştı: eski sürüm yedeği (`keep_dir()` içinde) ve yan dosyalar silinir. O an başka bir
+        programın tuttuğu dosya (ör. antivirüs taraması) dakikada bir, en çok `HEALTH_RETRY_TRIES` kez yeniden denenir."""
+        if getattr(self, "_quitting_for_update", False):
+            return
+        if not self_update.confirm_healthy(exe, self_update.keep_dir()) and tries_left > 1:
+            QTimer.singleShot(HEALTH_RETRY_MS, lambda: self._confirm_healthy(exe, tries_left - 1))
 
     def _confirm_healthy_on_quit(self, exe: str):
+        if getattr(self, "_quitting_for_update", False):
+            return
         if time.monotonic() - getattr(self, "_started_at", time.monotonic()) >= 10:
-            self._confirm_healthy(exe)
+            self_update.confirm_healthy(exe, self_update.keep_dir())  # çıkışta yeniden deneme zamanlanmaz
 
     def stop(self):
         """Stop application components.
@@ -687,7 +709,8 @@ class Application(QObject):
         is_foreground = bool(self.window and self.window.isVisible() and self.window.isActiveWindow())
         try:
             if self.config.get('general', 'notifications_enabled', True) and not is_foreground:
-                SystemToast.show("TransferTCP", t("text_received_toast", lang).format(name=message.device_name))
+                SystemToast.show(t("notify_text_received", lang),
+                                 t("text_received_toast", lang).format(name=message.device_name))
         except Exception:
             pass
         try:
@@ -884,7 +907,7 @@ class Application(QObject):
             # 0 successful files
             toast_body = t("file_failed_folder", lang).format(folder=folder_name)
             if notifications_enabled:
-                SystemToast.show(folder_name, toast_body)
+                SystemToast.show(t("notify_folder_failed", lang), toast_body)
             self.window.show_status_message(f"✕ {toast_body}")
 
         # Clean up folder tracking
@@ -925,7 +948,7 @@ class Application(QObject):
             if not active_transfers and hasattr(self, '_pending_update') and self._pending_update:
                 # All transfers complete, check if we should auto-start pending update
                 update_info = self._pending_update
-                if update_info.get('is_mandatory', False):
+                if update_info.get('is_mandatory', False) and update_has_checksum(update_info.get('checksum')):
                     # Auto-start the pending update
                     self.logger.info("All transfers complete, starting pending update")
                     self._start_silent_update()
@@ -1230,7 +1253,13 @@ class Application(QObject):
         self.window.set_update_available(version)
         self.tray_icon.set_update_available(True, version)
 
-        if is_mandatory:
+        # Zorunlu güncelleme kullanıcıya sorulmadan kurulur; ama YALNIZCA sunucu SHA-256 verdiyse. Doğrulanamayan paket
+        # kimse görmeden kurulmaz: sürüm düğmede/tepside bekler, kullanıcı pencereden elle kurabilir.
+        if is_mandatory and not update_has_checksum(checksum):
+            self.logger.warning(
+                "Zorunlu güncelleme sağlama toplamı içermiyor: sessizce kurulmayacak (düğmeyle elle kurulabilir)"
+            )
+        elif is_mandatory:
             active_transfers = self.transfer_manager.get_active_transfers()
             if active_transfers:
                 self.logger.info(
@@ -1300,12 +1329,7 @@ class Application(QObject):
             self.logger.info("Bu çalışma biçiminde otomatik kurulum desteklenmiyor (kaynaktan / Windows dışı)")
             self._stop_auto_update_timer()
             return
-        from src.utils.update_installer import normalize_checksum
-        try:
-            checksum_ok = normalize_checksum(info.get('checksum')) is not None
-        except ValueError:
-            checksum_ok = False
-        if not checksum_ok:
+        if not update_has_checksum(info.get('checksum')):
             # Onaysız kurulumu kimse görmeden yapma: sunucu sağlama toplamı vermediyse yalnızca düğmeyle kurulur.
             self.logger.info("Güncelleme sağlama toplamı içermiyor: otomatik kurulmayacak (düğmeyle elle kurulabilir)")
             self._stop_auto_update_timer()
@@ -1323,6 +1347,10 @@ class Application(QObject):
         if self._install_unsupported_reason():
             self.logger.info("Sessiz güncelleme atlandı: bu çalışma biçiminde kurulum desteklenmiyor")
             return
+        if not update_has_checksum(info.get('checksum')):
+            # Son savunma hattı (zorunlu güncelleme dahil her sessiz yol): SHA-256 yoksa kimse görmeden kurulmaz
+            self.logger.warning("Sessiz güncelleme atlandı: sunucu sağlama toplamı vermedi")
+            return
         self._silent_update = True
         self._start_update_download(info['version'], info['download_url'], info['file_size'], info['checksum'])
 
@@ -1333,8 +1361,9 @@ class Application(QObject):
         text = t("update_auto_failed", lang)
         try:
             from PyQt6.QtWidgets import QSystemTrayIcon
-            if not self.tray_icon.show_message("TransferTCP", text, QSystemTrayIcon.MessageIcon.Warning):
-                SystemToast.show("TransferTCP", text)
+            title = t("notify_update_failed", lang)
+            if not self.tray_icon.show_message(title, text, QSystemTrayIcon.MessageIcon.Warning):
+                SystemToast.show(title, text)
         except Exception:
             pass
 

@@ -188,12 +188,15 @@ class SendNeedsAReadyTargetTest(_QtCase):
         window.device_list.add_device(_device(online=False))
         self.app.processEvents()
         self.assertFalse(window.send_action.isEnabled())
+        self.assertFalse(window.send_folder_action.isEnabled())
         self.assertFalse(window.drop_zone.acceptDrops())
         window.device_list.update_device(_device(online=True))
         self.app.processEvents()
         self.assertTrue(window.send_action.isEnabled())
         self.assertTrue(window.drop_zone.acceptDrops())
-        self.assertEqual(window.send_action.toolTip(), window.send_action.text(), "hazirken engel ipucu kalmaz")
+        self.assertEqual(window.send_action.toolTip(), window.send_action.text().rstrip("…"),
+                         "hazirken engel ipucu kalmaz")
+        self.assertTrue(window.send_folder_action.isEnabled(), "Klasor Gonder de ayni hedefe baglidir")
         self.assertEqual(window.drop_zone.select_btn.toolTip(), "")
 
     def test_no_dialog_opens_when_nothing_can_be_sent(self) -> None:
@@ -231,10 +234,44 @@ class ShortcutsTest(_QtCase):
         window = self._window()
         self.assertEqual([s.toString() for s in window.about_action.shortcuts()], ["F1"])
 
+    def test_send_folder_command_opens_the_folder_picker_and_uses_the_folder_path(self) -> None:
+        window = self._window()
+        window.device_list.add_device(_device(online=True))
+        self.app.processEvents()
+        sent = []
+        with mock.patch.object(QFileDialog, "getExistingDirectory", return_value="C:/klasor") as picker, \
+             mock.patch.object(window, "_on_folder_selected", side_effect=sent.append):
+            window.send_folder_action.trigger()
+        picker.assert_called_once()
+        self.assertEqual(sent, ["C:/klasor"], "var olan klasör gönderme yolu kullanılır")
+        with mock.patch.object(QFileDialog, "getExistingDirectory", return_value="") as picker, \
+             mock.patch.object(window, "_on_folder_selected", side_effect=sent.append):
+            window.send_folder_action.trigger()
+        self.assertEqual(len(sent), 1, "vazgeçilince bir şey gönderilmez")
+
+    def test_device_context_menu_send_folder_selects_that_device_first(self) -> None:
+        window = self._window()
+        window.device_list.add_device(_device("10.0.0.1", name="Birinci"))
+        window.device_list.add_device(_device("10.0.0.2", name="Ikinci"))
+        self.app.processEvents()
+        with mock.patch.object(window, "_select_folder") as select:
+            window.device_list.folder_send_requested.emit(_device("10.0.0.2", name="Ikinci"))
+        select.assert_called_once()
+        self.assertEqual(window.device_list.get_selected_device().ip, "10.0.0.2")
+        with mock.patch.object(window, "_select_folder") as select:
+            window.device_list.folder_send_requested.emit(_device("10.0.0.1", name="Birinci", online=False))
+        select.assert_not_called()
+
     def test_file_menu_stays_with_send_and_exit(self) -> None:
         window = self._window()
         texts = [a.text() for a in window.file_menu.actions() if not a.isSeparator()]
-        self.assertEqual(texts, [window.send_action.text(), window.send_text_action.text(), window.exit_action.text()])
+        self.assertEqual(texts, [window.send_action.text(), window.send_folder_action.text(),
+                                 window.send_text_action.text(), window.exit_action.text()])
+        self.assertEqual(texts[:3], ["Dosya Gönder…", "Klasör Gönder…", "Metin Gönder…"] if window.lang == "tr"
+                         else ["Send File…", "Send Folder…", "Send Text…"])
+        self.assertEqual(window.send_action.shortcut().toString(), "Ctrl+O")
+        self.assertEqual(window.send_folder_action.shortcut().toString(), "Ctrl+Shift+O")
+        self.assertIn(window.send_folder_action, window.actions(), "kısayol menü açılmadan da çalışır")
         self.assertEqual(window.file_btn.text(), "Dosya" if window.lang == "tr" else "File")
         for action in window.file_menu.actions():
             self.assertFalse(re.search(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", action.text()), "menude emoji kalmamali")
@@ -242,8 +279,8 @@ class ShortcutsTest(_QtCase):
         self.assertFalse(window.exit_action.icon().isNull())
         from src.gui.icons import menu_icon
 
-        for action, name in ((window.send_action, "send"), (window.send_text_action, "message"),
-                             (window.exit_action, "exit"),
+        for action, name in ((window.send_action, "send"), (window.send_folder_action, "folder"),
+                             (window.send_text_action, "message"), (window.exit_action, "exit"),
                              (window.settings_action, "settings"), (window.about_action, "info")):
             self.assertTrue(_same_icon(action.icon(), menu_icon(name)), name)
 
@@ -263,7 +300,7 @@ class TrayMenuSkeletonTest(_QtCase):
         labels = []
         for action in tray.menu.actions():
             labels.append("---" if action.isSeparator() else ("update" if action is tray.update_action else action.text()))
-        self.assertEqual(labels, ["update", "---", "Göster", "---", "Ayarlar", "Tema", "Dil", "---", "Çıkış"])
+        self.assertEqual(labels, ["update", "Göster", "Ayarlar", "Tema", "Dil", "Çıkış"], "tepsi menüsünde ayırıcı yok")
 
     def test_show_hide_label_follows_the_window_state(self) -> None:
         tray = self._tray()
@@ -709,8 +746,9 @@ class MenuIconTableTest(_QtCase):
             window.device_list._show_context_menu(lw.visualItemRect(item).center())
         self.assertEqual(len(seen), 1)
         rows = seen[0]
-        self.assertEqual(len(rows), 5, [text for text, _ in rows])
-        for (text, icon), name in zip(rows, ("send", "message", "star", "copy", "trash")):
+        self.assertEqual([text for text, _ in rows][:3], ["Dosya Gönder…", "Klasör Gönder…", "Metin Gönder…"])
+        self.assertEqual(len(rows), 6, [text for text, _ in rows])
+        for (text, icon), name in zip(rows, ("send", "folder", "message", "star", "copy", "trash")):
             self.assertTrue(_same_icon(icon, menu_icon(name)), (name, text))
 
     def test_history_context_actions_have_colored_icons(self) -> None:
@@ -820,7 +858,7 @@ class TransferCardMenuTest(_QtCase):
         self.assertTrue(_same_icon(paused.actions()[0].icon(), menu_icon("play")))
         self.list.lang = "en"
         self.assertEqual(_menu_rows(self._menu(self._add(S.PAUSED))),
-                         ["Resume", "Cancel", "", "Open File", "Show in Folder", "", "Retry", "Remove from List"])
+                         ["Resume", "Cancel", "", "Open File", "Show in Folder", "", "Try Again", "Remove from List"])
 
     def test_entries_are_enabled_only_when_they_make_sense(self) -> None:
         from src.models.transfer import TransferStatus as S
@@ -930,9 +968,12 @@ class TransferCardMenuTest(_QtCase):
         self.assertTrue(any(saturated(c) for c in colors(self._act(menu, "İptal"), 0, 34)), "açık satırın simgesi renkli")
         self.assertFalse([c for c in colors(trash, 0, 34) | colors(open_file, 0, 34) if saturated(c)],
                          "pasif satırın simgesi gri")
+        def bright(found):
+            return [c for c in found - {background} if min(_rgb(c)) >= 0xdc]
+
         self.assertIn("#666666", colors(open_file, 38, 10_000), "pasif yazı soluk")
-        self.assertNotIn("#e8e8e8", colors(open_file, 38, 10_000) - {background})
-        self.assertIn("#e8e8e8", colors(self._act(menu, "İptal"), 38, 10_000), "açık satırın yazısı normal")
+        self.assertEqual(bright(colors(open_file, 38, 10_000)), [])
+        self.assertTrue(bright(colors(self._act(menu, "İptal"), 38, 10_000)), "açık satırın yazısı normal")
 
     def test_main_window_retry_sends_the_same_file_to_the_same_device(self) -> None:
         from src.models.transfer import Transfer, TransferDirection, TransferStatus as S
@@ -1006,7 +1047,122 @@ class SharedLookTest(_QtCase):
                              "QPushButton#favoriteBtn"):
                 self.assertIn("border-radius: 6px;", _strict_rule(qss, selector), (theme, selector))
             self.assertNotRegex(flat, r"QPushButton[^{]*\{[^}]*border-radius: 14px", "eski 14 px koyu tema düğmesi")
-        self.assertIn("border-radius: 6px;", _strict_rule(qss, "QToolButton"), "açık tema araç düğmesi")
+
+    def test_window_buttons_are_34_by_28_with_a_drawn_16_px_glyph(self) -> None:
+        """Pencere düğmeleri dört uygulamada aynı (Lumina ölçüleri): 34×28 (1 px kenar dahil), 16 px çizilen işaret,
+        6 px köşe; iletişim pencerelerinin kapat düğmesi de aynı boyda."""
+        from src.gui.chrome_dialog import ChromeDialog
+        from src.gui.widgets import title_glyphs
+
+        self.assertEqual((title_glyphs.WINDOW_BUTTON_SIZE, title_glyphs.GLYPH_BOX, title_glyphs.WINDOW_BUTTON_RADIUS),
+                         ((34, 28), 16, 6))
+        for theme, qss, _accent in self._sheets():
+            for selector in ('QPushButton[class="title-button"]', 'QPushButton[class="title-button-close"]'):
+                rule = _strict_rule(qss, selector)
+                for decl in ("border-radius: 6px;", "min-width: 32px;", "max-width: 32px;", "min-height: 26px;",
+                             "max-height: 26px;", "padding: 0px;"):
+                    self.assertIn(decl, rule, (theme, selector))
+                self.assertRegex(rule, r"border: 1px solid ", (theme, selector))
+                self.assertNotIn("font-size", rule, "işaret yazı değil, çizim")
+        window = self._window()
+        bar = window.title_bar
+        for theme in ("dark", "light"):
+            window.apply_theme(theme, "cyan")
+            window.show()
+            self.app.processEvents()
+            for button in (bar.minimize_btn, bar.maximize_btn, bar.close_btn):
+                self.assertEqual((button.width(), button.height()), (34, 28), theme)
+                self.assertEqual(button.text(), "")
+            window.hide()
+        self.assertEqual([b.kind() for b in (bar.minimize_btn, bar.maximize_btn, bar.close_btn)],
+                         ["minimize", "maximize", "close"])
+        dialog = ChromeDialog(window, "Deneme")
+        self.addCleanup(dialog.deleteLater)
+        self.assertEqual((dialog.title_bar.close_btn.width(), dialog.title_bar.close_btn.height()), (34, 28))
+
+    def test_dark_and_light_sheets_differ_only_in_colours(self) -> None:
+        """Aynı seçiciler, aynı ölçüler: iki tema dosyası arasında yalnızca renk değerleri (ve koyu temadaki kabartma
+        kenar RENKLERİ gibi salt renk bildirimleri) farklı olabilir."""
+        colour = re.compile(r"#[0-9a-fA-F]{3,8}\b|rgba?\([^)]*\)|\btransparent\b|__[A-Z_]+__|_dark\.svg|_light\.svg")
+        colour_only = re.compile(r"^(color|background-color|selection-color|selection-background-color|"
+                                 r"border(-top|-left|-right|-bottom)?-color)$")
+
+        def rules(theme):
+            with open(os.path.join(ROOT, "assets", "styles", f"{theme}.qss"), encoding="utf-8") as fh:
+                text = re.sub(r"/\*.*?\*/", "", fh.read(), flags=re.S)
+            merged = {}
+            for match in re.finditer(r"([^{}]+)\{([^{}]*)\}", text):
+                for selector in " ".join(match.group(1).split()).split(","):
+                    props = merged.setdefault(selector.strip(), {})
+                    for decl in match.group(2).split(";"):
+                        if ":" in decl:
+                            key, value = decl.split(":", 1)
+                            props[key.strip()] = colour.sub("C", " ".join(value.split()))
+            return merged
+
+        dark, light = rules("dark"), rules("light")
+        self.assertEqual(sorted(set(dark) ^ set(light)), [], "yalnızca bir temada bulunan seçici")
+        different = []
+        for selector in sorted(dark):
+            for key in sorted(set(dark[selector]) | set(light[selector])):
+                a, b = dark[selector].get(key), light[selector].get(key)
+                if a != b and not ((a is None or b is None) and colour_only.match(key)):
+                    different.append(f"{selector} | {key}: koyu={a!r} açık={b!r}")
+        self.assertEqual(different, [])
+
+    def test_menu_and_tooltip_follow_the_shared_spec(self) -> None:
+        """Menü ve ipucu MediaCompressor ile aynı: yükseltilmiş zemin, 1 px kenar; menü 10 px köşe / 6 px iç boşluk,
+        satır 8/28/8/16 ve 6 px köşe, ayırıcı 4/6; ipucu 8 px köşe, 6/10 iç boşluk, temanın yazı rengi."""
+        expected = {"dark": ("#2a2a2a", "#1a1a1a", "#e8e8e8"), "light": ("#f5f5f5", "#c5c5c5", "#1a1a1a")}
+        for theme in ("dark", "light"):
+            with open(os.path.join(ROOT, "assets", "styles", f"{theme}.qss"), encoding="utf-8") as fh:
+                qss = fh.read()
+            raised, border, text = expected[theme]
+            menu = _strict_rule(qss, "QMenu")
+            for decl in (f"background-color: {raised};", f"border: 1px solid {border};", "border-radius: 10px;",
+                         "padding: 6px;"):
+                self.assertIn(decl, menu, theme)
+            item = _strict_rule(qss, "QMenu::item")
+            self.assertIn("padding: 8px 28px 8px 16px;", item, theme)
+            self.assertIn("border-radius: 6px;", item, theme)
+            self.assertNotIn("font-size", item, theme)
+            self.assertIn("margin: 4px 6px;", _strict_rule(qss, "QMenu::separator"), theme)
+            tip = _strict_rule(qss, "QToolTip")
+            for decl in (f"background-color: {raised};", f"color: {text};", f"border: 1px solid {border};",
+                         "border-radius: 8px;", "padding: 6px 10px;"):
+                self.assertIn(decl, tip, theme)
+
+    def test_settings_cards_have_a_neutral_12pt_header(self) -> None:
+        """Ayar sayfaları tek kart düzeni: başlık vurgu renginde DEĞİL, temanın yazı renginde 12 pt / 700."""
+        ink = {"dark": "#e8e8e8", "light": "#1a1a1a"}
+        for theme in ("dark", "light"):
+            with open(os.path.join(ROOT, "assets", "styles", f"{theme}.qss"), encoding="utf-8") as fh:
+                qss = fh.read()
+            for selector in ("QGroupBox::title", "QWidget#settingsDialog QGroupBox::title"):
+                rule = _strict_rule(qss, selector)
+                for decl in (f"color: {ink[theme]};", "font-size: 12pt;", "font-weight: 700;"):
+                    self.assertIn(decl, rule, (theme, selector))
+            card = _strict_rule(qss, "QWidget#settingsDialog QGroupBox")
+            # başlık kutunun KENDİ yazı tipiyle çizilir (::title yazı tipi almaz); alt ögelere yayılmaz
+            for decl in ("border-radius: 10px;", "margin-top: 10px;", "padding: 12px 10px 10px 10px;",
+                         "font-size: 12pt;", "font-weight: 700;"):
+                self.assertIn(decl, card, theme)
+            self.assertIn("border: 1px solid ", _strict_rule(qss, "QGroupBox"), theme)
+
+    def test_combo_hover_border_follows_the_accent(self) -> None:
+        with open(os.path.join(ROOT, "assets", "styles", "dark.qss"), encoding="utf-8") as fh:
+            qss = fh.read()
+        self.assertNotIn("#4a90d9", qss.lower(), "sabit mavi: vurguyu izlemez")
+        self.assertIn("border-color: #2196F3;", _strict_rule(qss, "QComboBox:hover"))
+
+    def test_empty_list_headings_share_one_style(self) -> None:
+        window = self._window()
+        self.assertEqual(window.device_list.empty_title.objectName(), "emptyTitle")
+        for theme in ("dark", "light"):
+            with open(os.path.join(ROOT, "assets", "styles", f"{theme}.qss"), encoding="utf-8") as fh:
+                rule = _strict_rule(fh.read(), "QLabel#emptyTitle")
+            self.assertIn("font-size: 12pt;", rule, theme)
+            self.assertIn("font-weight: 700;", rule, theme)
 
     def test_combo_rows_and_manual_fields_are_36_px(self) -> None:
         from PyQt6.QtWidgets import QComboBox, QLineEdit, QWidget

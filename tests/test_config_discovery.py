@@ -115,6 +115,91 @@ class ConfigRobustnessTest(unittest.TestCase):
         self.assertEqual(glob.glob(path + "*.tmp"), [])
 
 
+class ConfigBackupTest(unittest.TestCase):
+    """Her başarılı kayıt `config.json.bak` kopyasını da yazar; ana dosya bozulursa ayarlar oradan geri gelir."""
+
+    def test_a_successful_save_writes_an_identical_bak_copy(self) -> None:
+        cfg, path = make_config()
+        cfg.set("general", "device_name", "Evim")
+        self.assertEqual(cfg.backup_file, path + ".bak")
+        with open(path, "rb") as main, open(path + ".bak", "rb") as bak:
+            self.assertEqual(main.read(), bak.read())
+        self.assertEqual(glob.glob(path + "*.tmp"), [])
+
+    def test_a_corrupt_file_is_recovered_from_the_bak_copy(self) -> None:
+        cfg, path = make_config()
+        cfg.set("general", "device_name", "Evim")
+        cfg.set("general", "first_run", False)
+        cfg.set("transfer", "port", 40123)
+        with open(path, "wb") as handle:
+            handle.write(b'{"general": {"device_name": "Ev')  # yarım kalmış / bozulmuş dosya
+        again = ConfigManager(os.path.basename(path))
+        self.assertEqual(again.get("general", "device_name"), "Evim")
+        self.assertFalse(again.get("general", "first_run"), "ilk kurulum yeniden sorulmaz")
+        self.assertEqual(again.get("transfer", "port"), 40123)
+        self.assertEqual(len(glob.glob(path + ".corrupt-*")), 1, "bozuk dosya yine de saklanır")
+        with open(path, "r", encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle)["general"]["device_name"], "Evim", "ana dosya yeniden oluşturulur")
+
+    def test_without_a_usable_bak_defaults_are_used(self) -> None:
+        for bak in (None, b"{bozuk", b"[1, 2]"):
+            with self.subTest(bak=bak):
+                name = f"cfg_{uuid.uuid4().hex[:8]}.json"
+                path = os.path.join(get_user_config_dir(), name)
+                with open(path, "wb") as handle:
+                    handle.write(b"{bozuk")
+                if bak is not None:
+                    with open(path + ".bak", "wb") as handle:
+                        handle.write(bak)
+                cfg = ConfigManager(name)
+                self.assertTrue(cfg.get("general", "first_run"))
+                self.assertEqual(cfg.get("transfer", "port"), DEFAULT_TRANSFER_PORT)
+
+    def test_a_failed_save_never_touches_the_bak_copy(self) -> None:
+        cfg, path = make_config()
+        cfg.set("general", "device_name", "Ilk")
+        with open(path + ".bak", "rb") as handle:
+            before = handle.read()
+        cfg.config["general"]["bozuk"] = object()
+        cfg.save()
+        with open(path + ".bak", "rb") as handle:
+            self.assertEqual(handle.read(), before)
+
+    def test_a_bak_that_cannot_be_written_does_not_fail_the_save(self) -> None:
+        cfg, path = make_config()
+        real_replace = os.replace
+
+        def replace(src, dst):
+            if str(dst).endswith(".bak"):
+                raise OSError("kilitli")
+            return real_replace(src, dst)
+
+        with mock.patch("src.utils.config.os.replace", side_effect=replace):
+            cfg.set("general", "device_name", "Yeni")
+        with open(path, "r", encoding="utf-8") as handle:
+            self.assertEqual(json.load(handle)["general"]["device_name"], "Yeni")
+        self.assertEqual(glob.glob(path + "*.tmp"), [])
+
+    def test_a_missing_main_file_does_not_resurrect_the_bak(self) -> None:
+        """Kullanıcı config.json'u bilerek sildiyse (sıfırlama) eski ayarlar `.bak`'tan geri gelmez."""
+        cfg, path = make_config()
+        cfg.set("general", "device_name", "Eski")
+        os.remove(path)
+        again = ConfigManager(os.path.basename(path))
+        self.assertEqual(again.get("general", "device_name"), "")
+
+    def test_defaults_are_a_copy_and_reset_no_longer_writes(self) -> None:
+        cfg, path = make_config()
+        cfg.set("general", "device_name", "Evim")
+        defaults = cfg.defaults()
+        defaults["general"]["device_name"] = "değişti"
+        self.assertEqual(cfg.default("general", "device_name"), "")
+        self.assertEqual(cfg.default("general", "start_minimized"), True)
+        self.assertEqual(cfg.default("yok", "yok", 7), 7)
+        self.assertEqual(cfg.get("general", "device_name"), "Evim")
+        self.assertFalse(hasattr(cfg, "reset_to_default"), "diske hemen yazan sıfırlama kaldırıldı (B2)")
+
+
 class PortMigrationTest(unittest.TestCase):
     def _port_after_load(self, port):
         cfg, _path = make_config(json.dumps({"transfer": {"port": port}}).encode())

@@ -56,6 +56,7 @@ class Logger:
         self.log_dir = log_dir
         self.logger = getLogger(name)
         self.logger.setLevel(DEBUG)
+        self.logger.propagate = False  # kök günlükçüye taşmaz (MediaCompressor ile aynı)
         
         # Create logs directory if it doesn't exist
         try:
@@ -69,7 +70,7 @@ class Logger:
         
         # Create formatters
         file_formatter = Formatter(
-            '%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+            '%(asctime)s - %(levelname)s - %(message)s',  # MediaCompressor ile aynı satır biçimi
             datefmt='%Y-%m-%d %H:%M:%S'
         )
         console_formatter = Formatter(

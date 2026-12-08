@@ -195,14 +195,14 @@ class LocalizationTests(Base):
     def test_box_uses_language_provider_and_updates_on_next_build(self) -> None:
         box = self.box(buttons=SB.Yes | SB.No | SB.Cancel)
         box.prepare()
-        self.assertEqual(self.texts(box), ["Evet", "Hayır", "İptal"])
+        self.assertEqual(self.texts(box), ["İptal", "Hayır", "Evet"])
         self.state["lang"] = "en"
         box2 = self.box(buttons=SB.Yes | SB.No | SB.Cancel)
         box2.prepare()
-        self.assertEqual(self.texts(box2), ["Yes", "No", "Cancel"])
+        self.assertEqual(self.texts(box2), ["Cancel", "No", "Yes"])
         box.setText("yeniden kur")  # kirlenir; yeni dil uygulanır
         box.prepare()
-        self.assertEqual(self.texts(box), ["Yes", "No", "Cancel"])
+        self.assertEqual(self.texts(box), ["Cancel", "No", "Yes"])
 
     def test_language_codes(self) -> None:
         for code, want in (("tr", "tr"), ("tr_TR", "tr"), ("TR", "tr"), ("en", "en"), ("de", "en"), ("", None),
@@ -247,9 +247,9 @@ class ButtonTests(Base):
     def test_standard_buttons_roundtrip_and_order(self) -> None:
         box = self.box(buttons=SB.Cancel | SB.No | SB.Yes)
         self.assertEqual(box.standardButtons(), SB.Yes | SB.No | SB.Cancel)
-        self.assertEqual([box.standardButton(b) for b in box.buttons()], [SB.Yes, SB.No, SB.Cancel])
+        self.assertEqual([box.standardButton(b) for b in box.buttons()], [SB.Cancel, SB.No, SB.Yes])
         box.setStandardButtons(SB.Save | SB.Discard | SB.Cancel)
-        self.assertEqual([box.standardButton(b) for b in box.buttons()], [SB.Save, SB.Discard, SB.Cancel])
+        self.assertEqual([box.standardButton(b) for b in box.buttons()], [SB.Cancel, SB.Discard, SB.Save])
         self.assertIsNone(box.button(SB.Yes))
         self.assertIsInstance(box.button(SB.Save), QPushButton)
 
@@ -271,7 +271,7 @@ class ButtonTests(Base):
         self.assertIs(box.addButton(SB.Ok), box.addButton(SB.Ok))  # aynı standart düğme iki kez eklenmez
         self.assertEqual(box.standardButton(now), SB.NoButton)
         self.assertEqual(box.buttonRole(later), BR.RejectRole)
-        self.assertEqual(self.texts(box), ["Şimdi Güncelle", "Tamam", "Kendi Düğmem", "Sonra"])  # Kabul grubunda eklenme sırası
+        self.assertEqual(self.texts(box), ["Sonra", "Kendi Düğmem", "Tamam", "Şimdi Güncelle"])  # ana düğme sağda; Kabul grubunda ilk eklenen en sağda
         box.removeButton(own)
         self.assertNotIn("Kendi Düğmem", self.texts(box))
 
@@ -445,7 +445,7 @@ class TestHookTests(Base):
         MessageBox.set_test_hook(hook)
         box = self.box("Silinsin mi?", MessageBox.Icon.Question, SB.Yes | SB.No, title="Onay")
         self.assertEqual(box.exec(), int(SB.Yes))
-        self.assertEqual(seen, [(False, "Silinsin mi?", "Onay", True, ["Evet", "Hayır"])])
+        self.assertEqual(seen, [(False, "Silinsin mi?", "Onay", True, ["Hayır", "Evet"])])
         self.assertIs(box.clickedButton(), box.button(SB.Yes))
         self.assertFalse(box.isVisible())
 
@@ -551,7 +551,7 @@ class InputDialogTests(Base):
         MessageBox.set_test_hook(hook)
         InputDialog.getText(None, "Yeniden Adlandır", "Yeni ad", text="foto")
         self.assertEqual(seen, {"cls": "InputDialog", "title": "Yeniden Adlandır", "label": "Yeni ad", "value": "foto",
-                                "buttons": ["Tamam", "İptal"], "editor": "QLineEdit", "visible": False})
+                                "buttons": ["İptal", "Tamam"], "editor": "QLineEdit", "visible": False})
 
     def test_qt_style_positional_arguments(self) -> None:
         seen = []

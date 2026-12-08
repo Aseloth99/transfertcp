@@ -19,12 +19,21 @@ _TONE_GLYPH = {"ok": "check", "err": "alert", "warn": "alert"}
 
 
 def _colors(dark: bool, accent: dict) -> dict:
-    """Koyu temada yüzeyden bir kademe açık, açık temada koyu kapsül: iki temada da içerikten ayrışır (≥ 4.5:1)."""
+    """Ortak toast spec'i (MediaCompressor ile aynı): TERS renkli kapsül — koyu temada açık (#ececec / #1a1a1a),
+    açık temada koyu (#2b2b2b / #f2f2f2); kenar yazı renginin %14 karışımı, eylem düğmesi vurgunun kapsül zemininde
+    en az 4,5:1 okunan tonu, üzerine gelince %10 karışım."""
+    from ..palette import _mix, readable
+
     if dark:
-        return {"bg": "#3a3d42", "border": "#4a4e55", "text": "#f2f2f2", "action": accent["hi_dark"],
-                "ok": "#66BB6A", "err": "#FF8A80", "warn": "#FFB74D", "info": "#f2f2f2"}
-    return {"bg": "#2f3236", "border": "#2f3236", "text": "#ffffff", "action": accent["hi_light"],
-            "ok": "#81C784", "err": "#FF8A80", "warn": "#FFB74D", "info": "#ffffff"}
+        bg, text = "#ececec", "#1a1a1a"
+        tones = {"ok": "#2E7D32", "err": "#C62828", "warn": "#B26A00"}
+        action = readable(accent["accent2"], bg, 4.5)
+    else:
+        bg, text = "#2b2b2b", "#f2f2f2"
+        tones = {"ok": "#81C784", "err": "#FF8A80", "warn": "#FFB74D"}
+        action = readable(accent["hi_dark"], bg, 4.5)
+    return {"bg": bg, "border": _mix(bg, text, 0.14), "hover": _mix(bg, text, 0.10), "text": text,
+            "action": action, "info": text, **tones}
 
 
 class InlineToast(QFrame):
@@ -42,8 +51,8 @@ class InlineToast(QFrame):
         self._action = None
         self._full_text = ""
         row = QHBoxLayout(self)
-        row.setContentsMargins(12, 7, 8, 7)
-        row.setSpacing(8)
+        row.setContentsMargins(14, 8, 8, 8)  # ortak toast spec'i (MediaCompressor): 14/8/8/8, aralık 10
+        row.setSpacing(10)
         self._icon = QLabel(self)
         self._icon.setFixedSize(16, 16)
         self._label = QLabel(self)
@@ -145,10 +154,10 @@ class InlineToast(QFrame):
         self.setStyleSheet(
             f"QFrame#inlineToast {{ background: {colors['bg']}; border: 1px solid {colors['border']};"
             " border-radius: 10px; }"
-            f"QLabel#inlineToastText {{ color: {colors['text']}; background: transparent; font-size: 9pt; }}"
+            f"QLabel#inlineToastText {{ color: {colors['text']}; background: transparent; font-size: 10pt; }}"
             f"QPushButton#inlineToastAction {{ color: {colors['action']}; background: transparent; border: none;"
-            " font-weight: 600; font-size: 9pt; padding: 2px 8px; min-height: 0px; min-width: 0px; }"
-            "QPushButton#inlineToastAction:hover { background: rgba(255, 255, 255, 30); border-radius: 6px; }"
+            " font-weight: 700; font-size: 10pt; padding: 4px 10px; min-height: 0px; min-width: 0px; }"
+            f"QPushButton#inlineToastAction:hover {{ background: {colors['hover']}; border-radius: 6px; }}"
         )
         glyph = _TONE_GLYPH.get(self._tone)
         self._icon.setVisible(glyph is not None)

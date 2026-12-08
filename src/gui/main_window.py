@@ -6,7 +6,7 @@ from PyQt6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
                             QSizeGrip)
 from PyQt6.QtCore import Qt, pyqtSignal, QEvent, QPoint, QRect
 from PyQt6.QtGui import (QAction, QKeySequence, QDragEnterEvent, QDropEvent, QIcon,
-                         QMouseEvent, QActionGroup, QCursor, QColor)
+                         QMouseEvent, QActionGroup, QCursor, QColor, QFont)
 from os.path import exists, basename
 
 from .device_list import DeviceListWidget
@@ -16,7 +16,7 @@ from .widgets.hover_fix import settle_after_menu
 from .widgets.inline_toast import InlineToast
 from .widgets.taskbar_progress import TaskbarProgress
 from .widgets.tone import set_tone
-from .widgets.title_glyphs import TitleGlyphButton, update_ink
+from .widgets.title_glyphs import WINDOW_BUTTON_SIZE, TitleGlyphButton, update_ink
 from .chrome_dialog import ChromeDialog
 from .message_box import MessageBox
 from .palette import (ACCENTS, DEFAULT_ACCENT, accent_color, accent_key, accent_label, accent_spec, is_dark,
@@ -253,8 +253,8 @@ class CustomTitleBar(QWidget):
     def _setup_ui(self):
         """Setup title bar UI"""
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(10, 5, 6, 4)
-        layout.setSpacing(6)
+        layout.setContentsMargins(10, 0, 6, 0)
+        layout.setSpacing(6)  # simge ↔ başlık (MediaCompressor ile aynı)
         
         # Icon - proportional size with clean padding
         self.icon_label = QLabel()
@@ -285,7 +285,7 @@ class CustomTitleBar(QWidget):
         self.menu_container = QWidget()
         self.menu_layout = QHBoxLayout(self.menu_container)
         self.menu_layout.setContentsMargins(0, 0, 0, 0)
-        self.menu_layout.setSpacing(3)
+        self.menu_layout.setSpacing(4)
         self.menu_layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
         layout.addWidget(self.menu_container)
         
@@ -296,36 +296,36 @@ class CustomTitleBar(QWidget):
         self._lang = "tr"
         self._update_version = ""
         self.update_btn = TitleGlyphButton("update")
-        self.update_btn.setFixedSize(28, 24)
+        self.update_btn.setFixedSize(*WINDOW_BUTTON_SIZE)
         self.update_btn.setProperty("class", "title-button")
         self.update_btn.clicked.connect(self._on_update_clicked)
         self.update_btn.setVisible(False)
 
         # Window controls
-        self.minimize_btn = QPushButton("−")
-        self.minimize_btn.setFixedSize(28, 24)
+        self.minimize_btn = TitleGlyphButton("minimize")
+        self.minimize_btn.setFixedSize(*WINDOW_BUTTON_SIZE)
         self.minimize_btn.setProperty("class", "title-button")
         self.minimize_btn.clicked.connect(self.parent_window.showMinimized)
 
         # Ekranı kapla / geri yükle: işaret pencere durumunu gösterir (vektör, `refresh_window_state`)
         self.maximize_btn = TitleGlyphButton("maximize")
-        self.maximize_btn.setFixedSize(28, 24)
+        self.maximize_btn.setFixedSize(*WINDOW_BUTTON_SIZE)
         self.maximize_btn.setProperty("class", "title-button")
         self.maximize_btn.clicked.connect(self._toggle_maximize)
 
-        self.close_btn = QPushButton("×")
-        self.close_btn.setFixedSize(28, 24)
+        self.close_btn = TitleGlyphButton("close")
+        self.close_btn.setFixedSize(*WINDOW_BUTTON_SIZE)
         self.close_btn.setProperty("class", "title-button-close")
         self.close_btn.clicked.connect(self.parent_window.close)
 
-        # "−" ve "×" yazı işaretleri (13/16 pt) düğme ortasının ~2 px altında durur: vektör işaretler aynı hizada
-        for button in (self.update_btn, self.maximize_btn):
-            button.set_glyph_offset(2)
-
-        layout.addWidget(self.update_btn)
-        layout.addWidget(self.minimize_btn)
-        layout.addWidget(self.maximize_btn)
-        layout.addWidget(self.close_btn)
+        # Pencere düğmeleri kendi sırasında, aralarında 2 px (dört uygulamada aynı): 34×28, 16 px çizilen işaret
+        self.window_buttons = QWidget()
+        buttons_layout = QHBoxLayout(self.window_buttons)
+        buttons_layout.setContentsMargins(0, 0, 0, 0)
+        buttons_layout.setSpacing(2)
+        for button in (self.update_btn, self.minimize_btn, self.maximize_btn, self.close_btn):
+            buttons_layout.addWidget(button)
+        layout.addWidget(self.window_buttons)
 
         # Set fixed height and ensure vertical centering below the accent strip
         self.setFixedHeight(38)
@@ -335,8 +335,9 @@ class CustomTitleBar(QWidget):
 
     def retranslate(self, lang: str = "tr"):
         self._lang = lang
-        self.minimize_btn.setToolTip(t("window_minimize", lang))
-        self.close_btn.setToolTip(t("window_close", lang))
+        for button, key in ((self.minimize_btn, "window_minimize"), (self.close_btn, "window_close")):
+            button.setToolTip(t(key, lang))
+            button.setAccessibleName(t(key, lang))  # düğmede yazı yok: ekran okuyucu adı ipucundan gelir
         self.refresh_window_state()
         self._refresh_update_texts()
 
@@ -522,6 +523,7 @@ class MainWindow(QMainWindow):
         self.device_list.device_remove_requested.connect(self._on_device_removed)
         self.device_list.ip_copied.connect(self._on_ip_copied)
         self.device_list.text_send_requested.connect(self._on_device_text_requested)
+        self.device_list.folder_send_requested.connect(self._on_device_folder_requested)
         
         left_layout.addWidget(self.device_list)
 
@@ -879,10 +881,15 @@ class MainWindow(QMainWindow):
         file_menu.setToolTipsVisible(True)  # gönderilemiyorsa nedeni menüde de ipucu olarak görünür
         self.file_menu = file_menu
 
-        self.send_action = QAction(t('send_file', lang), self)
+        self.send_action = QAction(t('menu_send_file', lang), self)
         self.send_action.setShortcut(QKeySequence("Ctrl+O"))
         self.send_action.triggered.connect(self._select_files)
         file_menu.addAction(self.send_action)
+
+        self.send_folder_action = QAction(t('menu_send_folder', lang), self)
+        self.send_folder_action.setShortcut(QKeySequence("Ctrl+Shift+O"))
+        self.send_folder_action.triggered.connect(self._select_folder)
+        file_menu.addAction(self.send_folder_action)
 
         self.send_text_action = QAction(t('menu_send_text', lang), self)
         self.send_text_action.setShortcut(QKeySequence("Ctrl+T"))
@@ -900,6 +907,7 @@ class MainWindow(QMainWindow):
         self.file_btn.setMenu(file_menu)
         # Kısayollar pencereye de bağlanır: yalnızca (hiç açılmamış) menüdeki bir eylemin kısayolu çalışmaz
         self.addAction(self.send_action)
+        self.addAction(self.send_folder_action)
         self.addAction(self.send_text_action)
         self.addAction(self.exit_action)
 
@@ -1017,6 +1025,7 @@ class MainWindow(QMainWindow):
         self.settings_btn.setIcon(settings_gear_icon(color))
         self.lang_btn.setIcon(globe_icon(color))
         self.send_action.setIcon(menu_icon("send"))
+        self.send_folder_action.setIcon(menu_icon("folder"))
         self.send_text_action.setIcon(menu_icon("message"))
         self.exit_action.setIcon(menu_icon("exit"))
         self.settings_action.setIcon(menu_icon("settings"))
@@ -1118,8 +1127,13 @@ class MainWindow(QMainWindow):
             app_for_theme.setProperty("tt_dark", actual_theme == "dark")  # kodla cizilen simgeler bunu okur
             # gövde yazısı dört uygulamada 10 pt (Windows varsayılanı 9 pt; Lumina/FlexiKey/MediaCompressor 10 pt)
             base_font = app_for_theme.font()
-            if base_font.pointSizeF() != 10:
+            if (base_font.pointSizeF() != 10
+                    or base_font.hintingPreference() != QFont.HintingPreference.PreferVerticalHinting
+                    or base_font.styleStrategy() != QFont.StyleStrategy.PreferAntialias):
                 base_font.setPointSizeF(10)
+                # MediaCompressor ile aynı: yalnızca düşey ipuçlama + kenar yumuşatma (harf aralıkları bozulmaz)
+                base_font.setHintingPreference(QFont.HintingPreference.PreferVerticalHinting)
+                base_font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
                 app_for_theme.setFont(base_font)
 
         theme_file = get_asset_path("styles", f"{actual_theme}.qss")
@@ -1267,7 +1281,7 @@ class MainWindow(QMainWindow):
         if hasattr(self, "drop_zone") and hasattr(self, "device_list"):
             self.drop_zone.set_target(self.device_list.get_selected_device(), self.lang)
             ready = self.drop_zone.ready
-            for name in ("send_action", "send_text_action"):
+            for name in ("send_action", "send_folder_action", "send_text_action"):
                 action = getattr(self, name, None)
                 if action is not None:
                     action.setEnabled(ready)
@@ -1432,7 +1446,8 @@ class MainWindow(QMainWindow):
         self.transfer_list.retranslate(lang)
 
         self.file_btn.setText(t('file', lang))
-        self.send_action.setText(t('send_file', lang))
+        self.send_action.setText(t('menu_send_file', lang))
+        self.send_folder_action.setText(t('menu_send_folder', lang))
         self.send_text_action.setText(t('menu_send_text', lang))
         self.exit_action.setText(t('exit', lang))
 
@@ -1544,6 +1559,14 @@ class MainWindow(QMainWindow):
     # Uygulama bağlar: `text_sender(device, text) -> ileti kimliği` (engelleyen; arka planda çağrılır)
     text_sender = None
     MAX_OPEN_TEXT_VIEWS = 5  # art arda gelen metinler ekranı pencereyle doldurmasın (hepsi geçmişte)
+
+    def _on_device_folder_requested(self, device: Device):
+        """Cihaz sağ tık "Klasör Gönder…": o cihazı seç ve (çevrimiçiyse) klasör seçiciyi aç."""
+        entry = self.device_list.devices.get(f"{device.ip}:{device.port}")
+        if entry is not None:
+            self.device_list.list_widget.setCurrentRow(self.device_list.list_widget.row(entry[0]))
+        if device.is_online:
+            self._select_folder()
 
     def _on_device_text_requested(self, device: Device):
         """Cihaz sağ tık "Metin Gönder": o cihazı seç ve (çevrimiçiyse) gönderme penceresini aç."""

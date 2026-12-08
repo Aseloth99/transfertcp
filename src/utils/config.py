@@ -1,5 +1,10 @@
-"""Configuration management — kullanıcı dizinine yazar."""
+"""Configuration management — kullanıcı dizinine yazar.
 
+Her başarılı kayıttan sonra aynı içerik `config.json.bak` olarak da saklanır; ana dosya bozulursa (geçersiz JSON)
+bozuk dosya `.corrupt-<zaman>` olarak kenara alınır ve ayarlar `.bak` kopyasından geri yüklenir (FlexiKey ile aynı).
+"""
+
+import os
 import threading
 from copy import deepcopy
 from json import load
@@ -148,12 +153,54 @@ class ConfigManager:
                 self.logger.error(f"Failed to load config: {e}")
                 self.config = deepcopy(self._default_config)
 
+    @property
+    def backup_file(self) -> str:
+        """Son başarılı kaydın kopyası (`config.json.bak`): ana dosya bozulursa buradan dönülür."""
+        return self.config_file + ".bak"
+
+    def _read_backup(self) -> Optional[Dict[str, Any]]:
+        """`.bak` kopyası okunabilir ve geçerliyse (JSON nesnesi) içeriği; yoksa/bozuksa None."""
+        try:
+            if not isfile(self.backup_file):
+                return None
+            with open(self.backup_file, "r", encoding="utf-8") as f:
+                loaded = load(f)
+        except (OSError, ValueError) as error:
+            self.logger.error(f"Yedek ayar dosyası da okunamadı: {error}")
+            return None
+        return loaded if isinstance(loaded, dict) else None
+
+    def _write_backup(self) -> None:
+        """Az önce başarıyla yazılan ana dosyayı `.bak` olarak kopyalar (tmp + os.replace: yarım yedek kalmaz).
+        Yedeklenememesi kaydı başarısız saymaz."""
+        tmp_path = f"{self.backup_file}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            with open(self.config_file, "rb") as src, open(tmp_path, "wb") as dst:
+                dst.write(src.read())
+            os.replace(tmp_path, self.backup_file)
+        except OSError as error:
+            self.logger.warning(f"Ayar yedeği yazılamadı: {error}")
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+
     def _recover_from_corrupt(self, reason: Exception) -> None:
+        """Bozuk dosyayı sakla (üzerine yazılmasın), `.bak` kopyasından dön; o da yoksa/bozuksa varsayılan."""
         backup = backup_corrupt_file(self.config_file)
+        restored = self._read_backup()
+        source = "ayarlar .bak yedeğinden geri yüklendi" if restored is not None else "varsayılan ayarlar kullanılıyor"
         self.logger.error(
-            f"Config bozuk ({reason}); {'yedeklendi: ' + backup if backup else 'yedeklenemedi'}, "
-            "varsayılan ayarlar kullanılıyor"
+            f"Config bozuk ({reason}); {'yedeklendi: ' + backup if backup else 'yedeklenemedi'}, {source}"
         )
+        if restored is not None:
+            self.config = self._merge(restored)
+            if backup:
+                # Bozuk dosya güvenle kenara alındı: geri yüklenen içerikle ana dosya yeniden oluşturulur
+                self._migrate_legacy_port()
+                self.save()
+            return
         self.config = deepcopy(self._default_config)
         if backup:
             # Bozuk dosya güvenle kenara alındı; yeni dosya varsayılanlarla yazılabilir
@@ -167,6 +214,8 @@ class ConfigManager:
                 self.logger.info("Configuration saved successfully")
             except Exception as e:
                 self.logger.error(f"Failed to save config: {e}")
+                return
+            self._write_backup()
 
     def get(self, section: str, key: str, default: Any = None) -> Any:
         try:
@@ -189,11 +238,12 @@ class ConfigManager:
             self.config[section] = values
             self.save()
 
-    def reset_to_default(self):
-        with self._lock:
-            self.config = deepcopy(self._default_config)
-            self.save()
-        self.logger.info("Configuration reset to defaults")
+    def defaults(self) -> Dict[str, Any]:
+        """Varsayılan ayarların kopyası (Ayarlar > "Varsayılanlara Sıfırla" formu bununla doldurur; diske YAZILMAZ)."""
+        return deepcopy(self._default_config)
+
+    def default(self, section: str, key: str, fallback: Any = None) -> Any:
+        return self._default_config.get(section, {}).get(key, fallback)
 
 
 _config_instance: Optional[ConfigManager] = None

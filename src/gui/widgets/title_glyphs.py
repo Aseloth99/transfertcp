@@ -1,8 +1,8 @@
-"""Başlık çubuğu düğmelerinin vektör işaretleri: ekranı kapla, geri yükle ve güncelleme oku (↑).
+"""Başlık çubuğu düğmelerinin vektör işaretleri: küçült, ekranı kapla, geri yükle, kapat ve güncelleme oku (↑).
 
 Şekiller 32×32'lik ızgarada tanımlıdır (FlexiKey, Lumina ve MediaCompressor ile aynı ölçüler) ve doğrudan
-`paintEvent` içinde çizilir; böylece %100, %125 ve %150 ölçekte de keskin kalır. "□"/"❐" yazı işaretleri
-yazı tipine göre farklı göründüğü için kullanılmaz.
+`paintEvent` içinde çizilir; böylece %100, %125 ve %150 ölçekte de keskin kalır. "−"/"×"/"□"/"❐" yazı işaretleri
+yazı tipine göre farklı göründüğü için kullanılmaz: dört düğmenin hepsi ÇİZİLİR.
 """
 
 from __future__ import annotations
@@ -11,9 +11,11 @@ from PyQt6.QtCore import QPointF, QRectF, Qt
 from PyQt6.QtGui import QColor, QPainter, QPainterPath, QPalette, QPen
 from PyQt6.QtWidgets import QPushButton
 
-KINDS = ("maximize", "restore", "update")
+KINDS = ("minimize", "maximize", "restore", "close", "update")
 
-# Başlık düğmesinde ızgaranın çizildiği kare (px): 28×24 düğmede "−" ve "×" ile aynı görsel ağırlık
+# Pencere düğmeleri dört uygulamada aynı ölçüde (Lumina): 34×28 düğme, 16 px çizilen işaret, 6 px köşe
+WINDOW_BUTTON_SIZE = (34, 28)
+WINDOW_BUTTON_RADIUS = 6
 GLYPH_BOX = 16
 
 
@@ -34,7 +36,14 @@ def draw_title_glyph(painter: QPainter, kind: str, rect: QRectF, color: QColor) 
     painter.translate(rect.x() + (rect.width() - side) / 2.0, rect.y() + (rect.height() - side) / 2.0)
     painter.scale(side / 32.0, side / 32.0)
     painter.setBrush(Qt.BrushStyle.NoBrush)
-    if kind == "maximize":
+    if kind == "minimize":
+        painter.setPen(_pen(color, 2.0))
+        painter.drawLine(QPointF(9, 16.5), QPointF(23, 16.5))
+    elif kind == "close":
+        painter.setPen(_pen(color, 2.05))
+        painter.drawLine(QPointF(10, 10), QPointF(22, 22))
+        painter.drawLine(QPointF(22, 10), QPointF(10, 22))
+    elif kind == "maximize":
         painter.setPen(_pen(color, 1.85))
         painter.drawRoundedRect(QRectF(8.5, 8.5, 15, 15), 2.2, 2.2)
     elif kind == "restore":
@@ -90,7 +99,8 @@ def update_ink(dark: bool, spec: dict) -> QColor:
 class TitleGlyphButton(QPushButton):
     """QSS'li başlık düğmesi (zemin/kenar/hover stilden gelir); üstüne vektör işaret çizilir, yazı yoktur.
 
-    Renk: `ink` verilmezse komşu "−"/"×" ile aynı yazı rengi (QSS `color`, üzerine gelince temanın metin rengi).
+    Renk: `ink` verilmezse düğmenin yazı rengi (QSS `color`); üzerine gelince temanın metin rengi, kapat düğmesinde
+    (kırmızı zemin) beyaz.
     """
 
     def __init__(self, kind: str, parent=None):
@@ -102,7 +112,7 @@ class TitleGlyphButton(QPushButton):
         self._dy = 0.0
 
     def set_glyph_offset(self, dy: float) -> None:
-        """İşareti düşeyde kaydırır (komşu yazı işaretleri "−"/"×" yazı tipi gereği ortanın biraz altında durur)."""
+        """İşareti düşeyde kaydırır (varsayılan 0: dört işaret de düğmenin tam ortasında çizilir)."""
         self._dy = float(dy)
         self.update()
 
@@ -124,6 +134,8 @@ class TitleGlyphButton(QPushButton):
         if self._ink is not None:
             return QColor(self._ink)
         if self.underMouse() and self.isEnabled():
+            if self._kind == "close":
+                return QColor("#ffffff")  # QSS hover: kırmızı zemin üstünde beyaz
             from ..palette import tcp_palette  # QSS hover: açık temada yazı koyulaşır (#4a4a4a → #1a1a1a)
 
             return QColor(tcp_palette()["text"])

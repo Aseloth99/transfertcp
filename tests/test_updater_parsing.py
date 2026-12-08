@@ -194,6 +194,22 @@ class SkippedVersionTest(CheckCase):
                 self.assertEqual(UpdateChecker.skipped_version(), "9.9.9")
             self.assertEqual(self_update.skipped_version(exe), "9.9.9")
 
+    def test_skipped_version_is_also_read_from_the_keep_folder(self):
+        """Geri alma işareti açılışta `keep_dir()`'e taşınır: denetim onu orada da bulur."""
+        import tempfile
+        from src.utils import self_update
+
+        with tempfile.TemporaryDirectory() as folder:
+            exe = os.path.join(folder, "TransferTCP.exe")
+            keep = os.path.join(folder, "keep")
+            os.makedirs(keep)
+            with open(os.path.join(keep, "skip"), "w", encoding="utf-8") as handle:
+                handle.write("8.8.8")
+            with mock.patch.object(updater_module, "is_frozen", return_value=True), \
+                    mock.patch.object(updater_module.sys, "executable", exe), \
+                    mock.patch.object(self_update, "keep_dir", return_value=keep):
+                self.assertEqual(UpdateChecker.skipped_version(), "8.8.8")
+
 
 if __name__ == "__main__":
     unittest.main()

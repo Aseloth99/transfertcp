@@ -135,12 +135,41 @@ def nav_colors(theme: str, key: str | None = None) -> tuple[str, str]:
     return tint, readable(spec["hi_dark"] if dark else spec["accent2"], tint, 4.5)
 
 
+def combo_arrow_qss(selector: str, color: str) -> str:
+    """`selector` açılır kutusunun ok bölümü: uygulamanın QSS'indeki okla aynı (28 px düz bölme, 12x12 ince ok,
+    `color` renginde). Ortak kutudaki girdi kutusu için `message_box.configure(combo_arrow_provider=…)`e verilir."""
+    from .icons import chevron_png
+
+    return f"""
+        {selector}::drop-down {{
+            subcontrol-origin: padding; subcontrol-position: center right;
+            width: 28px; border: none; background: transparent;
+        }}
+        {selector}::down-arrow {{ image: url("{chevron_png(color)}"); width: 12px; height: 12px; }}
+    """
+
+
+# Ayarlar kartının zemini (dark.qss / light.qss `QWidget#settingsDialog QGroupBox`): "yeni sürüm" satırı bunun üstünde
+CARD_BG = {"dark": "#1f1f1f", "light": "#f5f5f5"}
+
+
+def update_accent_text(dark: bool) -> str:
+    """Ayarlar > "Kontrol Et" sonucundaki "yeni sürüm" satırının rengi: seçili vurgunun kart zemininde en az 4,5:1
+    okunan tonu (`update_check_ui.configure(accent_text_provider=…)`)."""
+    spec = accent_spec()
+    return readable(spec["hi_dark"] if dark else spec["accent2"], CARD_BG["dark" if dark else "light"], 4.5)
+
+
 def install_message_box() -> None:
-    """Özel kutuyu TCP paletine/simgesine/diline bağlar (idempotent; ana pencereden ÖNCE çağrılır)."""
+    """Özel kutuyu TCP paletine/simgesine/diline bağlar (idempotent; ana pencereden ÖNCE çağrılır).
+    Ortak denetim satırı (`update_check_ui`) da seçili vurgunun okunur tonunu buradan alır."""
     from . import message_box
+    from .widgets import update_check_ui
 
     message_box.configure(
         palette_provider=tcp_palette,
         app_icon_provider=lambda: QApplication.windowIcon(),
         lang_provider=configured_language,
+        combo_arrow_provider=combo_arrow_qss,
     )
+    update_check_ui.configure(accent_text_provider=update_accent_text)

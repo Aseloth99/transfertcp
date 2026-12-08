@@ -63,12 +63,45 @@ class OnUpdateAvailableTest(unittest.TestCase):
 
     def test_mandatory_update_installs_in_background_when_no_transfer(self):
         app = make_app()
-        APP._on_update_available(app, "2.0.0", "https://x", "", True, 100, "ab")
+        APP._on_update_available(app, "2.0.0", "https://x", "", True, 100, "a" * 64)
         self.assertIn(("silent",), app.calls)
+
+    def test_mandatory_update_without_a_sha256_is_never_installed_silently(self):
+        """A1: sunucu SHA-256 vermediyse zorunlu güncelleme de kimse görmeden kurulmaz; düğmede/tepside bekler."""
+        for checksum in ("", None, "ab", "zz" * 32):
+            app = make_app()
+            APP._on_update_available(app, "2.0.0", "https://x", "", True, 100, checksum)
+            self.assertNotIn(("silent",), app.calls, checksum)
+            self.assertIn(("pill", "2.0.0"), app.calls)
+            self.assertIn(("tray", True, "2.0.0"), app.calls)
+            self.assertIn(("schedule",), app.calls, "olağan (isteğe bağlı) yol: düğmeyle elle kurulabilir")
+            self.assertEqual(app._pending_update["version"], "2.0.0")
+
+    def test_the_silent_start_itself_refuses_a_package_without_a_sha256(self):
+        """Son savunma hattı: hangi yoldan gelirse gelsin sessiz kurulum sağlama toplamı olmadan başlamaz."""
+        for checksum, expect in (("", False), (None, False), ("ab", False), ("a" * 64, True)):
+            app = make_update_app(mandatory=True, checksum=checksum)
+            started = []
+            app._start_update_download = lambda *a: started.append(a)
+            with supported():
+                APP._start_silent_update(app)
+            self.assertEqual(bool(started), expect, checksum)
+            self.assertEqual(app._silent_update, expect)
+
+    def test_a_pending_mandatory_update_without_a_sha256_does_not_start_after_transfers(self):
+        import inspect
+        source = inspect.getsource(APP._handle_transfer_complete_gui)
+        self.assertIn("update_info.get('is_mandatory', False) and update_has_checksum(update_info.get('checksum'))", source)
+
+    def test_update_has_checksum(self):
+        self.assertTrue(app_module.update_has_checksum("a" * 64))
+        self.assertTrue(app_module.update_has_checksum("A" * 64))
+        for bad in ("", None, "abc", "zz" * 32, 5):
+            self.assertFalse(app_module.update_has_checksum(bad), bad)
 
     def test_mandatory_update_waits_for_running_transfers(self):
         app = make_app(transfer_manager=types.SimpleNamespace(get_active_transfers=lambda: [object()]))
-        APP._on_update_available(app, "2.0.0", "https://x", "", True, 100, "ab")
+        APP._on_update_available(app, "2.0.0", "https://x", "", True, 100, "a" * 64)
         self.assertNotIn(("silent",), app.calls)
         self.assertIn(("pill", "2.0.0"), app.calls)
         self.assertIsNotNone(app._pending_update)
@@ -229,7 +262,8 @@ class SilentFailureBalloonTest(unittest.TestCase):
             APP._notify_silent_failure(app, "ağ koptu")
         show.assert_called_once()
         title, message, icon = show.call_args.args[:3]
-        self.assertEqual((title, message), ("TransferTCP", t("update_auto_failed", "tr")))
+        self.assertEqual((title, message), ("Güncelleme Kurulamadı", t("update_auto_failed", "tr")),
+                         "bildirim başlığı = olay adı")
         self.assertEqual(icon, QSystemTrayIcon.MessageIcon.Warning)
         self.assertTrue(any("ağ koptu" in e for e in app.logger.errors))
 
@@ -262,19 +296,18 @@ class TrayUpdateRowTest(unittest.TestCase):
         self.addCleanup(tray.menu.deleteLater)
         return tray
 
-    def test_row_is_first_with_a_separator_below_and_hidden_until_an_update_is_pending(self):
+    def test_row_is_first_without_separators_and_hidden_until_an_update_is_pending(self):
         tray = self.tray()
         actions = tray.menu.actions()
         self.assertIs(actions[0], tray.update_action, "güncelleme satırı menünün EN ÜSTÜNDE")
-        self.assertTrue(actions[1].isSeparator(), "altına ayırıcı")
+        self.assertEqual([a for a in actions if a.isSeparator()], [], "tepsi menüsünde ayırıcı yok")
+        self.assertFalse(hasattr(tray, "update_separator"))
         self.assertFalse(tray.update_action.isVisible())
-        self.assertFalse(actions[1].isVisible())
         tray.set_update_available(True, "1.2.3")
         self.assertTrue(tray.update_action.isVisible())
-        self.assertTrue(actions[1].isVisible())
+        self.assertEqual([a for a in tray.menu.actions() if a.isSeparator()], [])
         tray.set_update_available(False)
         self.assertFalse(tray.update_action.isVisible())
-        self.assertFalse(actions[1].isVisible())
 
     def test_text_is_bold_and_follows_the_language(self):
         tray = self.tray("tr")
@@ -419,7 +452,7 @@ class TitleBarHasNoPillTest(unittest.TestCase):
         bar = CustomTitleBar(parent)
         self.assertFalse(hasattr(bar, "set_update_available"))
         texts = [b.text() for b in bar.findChildren(QPushButton)]
-        self.assertEqual(texts, ["", "−", "", "×"], "↑ ve ekranı kapla vektör işaretli; hiçbir düğmede sürüm yazısı yok")
+        self.assertEqual(texts, ["", "", "", ""], "dört düğme de vektör işaretli; hiçbir düğmede yazı yok")
         self.assertTrue(bar.update_btn.isHidden(), "bekleyen sürüm yokken ↑ görünmez")
         bar.set_update_version("9.9.9")
         self.assertFalse(bar.update_btn.isHidden())
@@ -431,6 +464,62 @@ class TitleBarHasNoPillTest(unittest.TestCase):
 
 
 class LocaleTest(unittest.TestCase):
+    def test_shared_update_wording(self):
+        """Dört uygulamada tek metin (D1/D2): durum satırı, pencere başlığı, düğmeler."""
+        from src.utils.locales import t
+
+        self.assertEqual(t("update_status_failed", "tr"), "Güncelleme kontrol edilemedi")
+        self.assertEqual(t("update_status_failed", "en"), "Could not check for updates")
+        self.assertEqual(t("update_status_current", "tr").format(version="1.2.3"), "Güncel · v1.2.3")
+        self.assertEqual(t("update_status_current", "en").format(version="1.2.3"), "Up to date · v1.2.3")
+        self.assertEqual(t("check_now", "en"), "Check for Updates")
+        self.assertEqual(t("update_version_heading", "tr").format(version="1.2.3"), "TransferTCP Sürüm 1.2.3 Mevcut")
+        self.assertEqual(t("update_version_heading", "en").format(version="1.2.3"), "TransferTCP Version 1.2.3 Available")
+        self.assertEqual((t("update_now", "tr"), t("update_now", "en")), ("Şimdi Güncelle", "Update Now"))
+        self.assertEqual((t("update_later", "tr"), t("update_notes", "tr")), ("Daha Sonra", "Sürüm Notları"))
+        self.assertEqual(t("update_notes", "en"), "Release Notes")
+        for key in ("update_retry", "retry"):
+            self.assertEqual((t(key, "tr"), t(key, "en")), ("Tekrar Dene", "Try Again"), key)
+
+    def test_shared_names_and_event_titles(self):
+        """Tek ad (D7) + bildirim başlığı = olay adı (Title Case) + hata metinlerinde ünlem/yönetici önerisi yok (D8)."""
+        from src.utils import locales
+        from src.utils.locales import t
+
+        self.assertEqual((t("start_minimized", "tr"), t("start_minimized", "en")),
+                         ("Tepside Simge Durumunda Başlat", "Start Minimized to Tray"))
+        self.assertEqual((t("show_notifications", "tr"), t("show_notifications", "en")),
+                         ("Masaüstü Bildirimlerini Göster", "Show Desktop Notifications"))
+        self.assertEqual((t("reset_defaults", "tr"), t("reset_defaults", "en")),
+                         ("Varsayılanlara Sıfırla", "Reset to Defaults"))
+        self.assertEqual(t("accent_orange", "en"), "Amber")
+        titles = {"notify_update_installed": ("Güncelleme Kuruldu", "Update Installed"),
+                  "notify_update_failed": ("Güncelleme Kurulamadı", "Update Failed"),
+                  "notify_text_received": ("Metin Alındı", "Text Received"),
+                  "notify_folder_failed": ("Klasör Transferi Başarısız", "Folder Transfer Failed"),
+                  "trust_toast_title": ("Gelen Transfer İsteği", "Incoming Transfer Request"),
+                  "transfer_complete_title": ("Transfer Tamamlandı", t("transfer_complete_title", "en")),
+                  "folder_transfer_complete_title": ("Klasör Transferi Tamamlandı",
+                                                     t("folder_transfer_complete_title", "en"))}
+        for key, (tr, en) in titles.items():
+            self.assertEqual((t(key, "tr"), t(key, "en")), (tr, en), key)
+            for text in (tr, en):
+                for word in text.split():
+                    self.assertTrue(word[0].isupper(), (key, text))
+        tables = locales.LOCALES
+        checked = 0
+        for lang in ("tr", "en"):
+            for key, value in tables[lang].items():
+                checked += 1
+                self.assertNotIn("yönetici olarak", value.lower(), (lang, key))
+                self.assertNotIn("as administrator", value.lower(), (lang, key))
+                if any(mark in key for mark in ("fail", "error", "err_", "could_not", "unable")):
+                    self.assertNotIn("!", value, (lang, key))
+        self.assertGreater(checked, 400)
+        for key in ("menu_send_file", "menu_send_folder", "menu_send_text", "context_send_file", "browse"):
+            for lang in ("tr", "en"):
+                self.assertTrue(t(key, lang).endswith("…"), (lang, key))
+
     def test_new_strings_exist_in_both_languages(self):
         from src.utils.locales import t
 
@@ -444,8 +533,8 @@ class LocaleTest(unittest.TestCase):
         self.assertEqual(t("check_now", "tr"), "Kontrol Et")
         self.assertEqual(t("tray_update_now", "tr").format(version="1.2.3"), "Güncelle · v1.2.3")
         self.assertEqual(t("tray_update_now", "en").format(version="1.2.3"), "Update · v1.2.3")
-        self.assertEqual(t("update_size_line", "tr").format(size="40.00 MB"), "İndirme boyutu: 40.00 MB")
-        self.assertEqual(t("update_size_line", "en").format(size="40.00 MB"), "Download size: 40.00 MB")
+        self.assertEqual(t("update_size_line", "tr").format(size="40.0 MB"), "İndirme boyutu: 40.0 MB")
+        self.assertEqual(t("update_size_line", "en").format(size="40.0 MB"), "Download size: 40.0 MB")
         self.assertEqual(t("update_failed_inline", "tr").format(error="x"), "Güncelleme tamamlanamadı: x")
         self.assertEqual(t("update_failed_inline", "en").format(error="x"), "The update could not be completed: x")
         self.assertEqual(t("update_retry", "tr"), "Tekrar Dene")

@@ -156,7 +156,9 @@ class SmallFormatsTest(unittest.TestCase):
 
         self.assertEqual(format_bytes(0), "0 B")
         self.assertEqual(format_bytes(512), "512 B")
-        self.assertEqual(format_bytes(1536), "1.50 KB")
+        self.assertEqual(format_bytes(1536), "1.5 KB")
+        self.assertEqual(format_bytes(40 * 1024 * 1024), "40.0 MB", "dosya boyutu 1 ondalık")
+        self.assertEqual(format_bytes(int(2.26 * 1024 ** 3)), "2.3 GB")
 
     def test_transfer_info_lines_use_the_middle_dot(self) -> None:
         from src.utils.locales import t

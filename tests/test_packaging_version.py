@@ -19,6 +19,23 @@ class PackagingVersionTest(unittest.TestCase):
         self.assertIn(f"prodvers=({nums})", text)
         self.assertIn("StringStruct('OriginalFilename', 'TransferTCP.exe')", text)
 
+    def test_there_is_one_version_constant(self):
+        """Sürüm yalnızca `src/__init__.py::__version__` içinde yazar; güncelleme denetimi onu okur (elle eşlenmez)."""
+        import src
+        from src.utils.updater import UpdateChecker
+        self.assertIs(UpdateChecker.CURRENT_VERSION, src.__version__)
+        self.assertRegex(src.__version__, r"^\d+\.\d+\.\d+$")
+        literal = re.compile(r"""["']\d+\.\d+\.\d+["']""")
+        init_text = (ROOT / "src" / "__init__.py").read_text(encoding="utf-8")
+        self.assertEqual(len(re.findall(r'^__version__ = "[^"]+"$', init_text, flags=re.M)), 1)
+        for rel in ("src/utils/updater.py", "src/app.py", "main.py", "src/gui/about_dialog.py"):
+            path = ROOT / rel
+            if not path.exists():
+                continue
+            code = "\n".join(line.split("#", 1)[0] for line in path.read_text(encoding="utf-8").split("\n"))
+            assigned = [line for line in code.split("\n") if "VERSION" in line.upper() and literal.search(line)]
+            self.assertEqual(assigned, [], f"{rel}: sürüm sabiti ikinci kez yazılmış")
+
     def test_spec_embeds_the_version_resource(self):
         spec = (ROOT / "TransferTCP.spec").read_text(encoding="utf-8")
         self.assertTrue(re.search(r"version\s*=\s*'file_version_info\.txt'", spec))

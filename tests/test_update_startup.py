@@ -29,9 +29,17 @@ class ShouldShowWindowTest(unittest.TestCase):
         self.assertTrue(show(True, True, ["x"]), "ilk kurulumda pencere her zaman açılır")
         self.assertTrue(show(False, True, ["x", "--show-window"]), "--show-window 'simge durumunda başlat'ı geçersiz kılar")
         self.assertFalse(show(False, True, ["x", "--minimized"]), "--minimized tepside kalır")
-        self.assertFalse(show(False, True, ["x"]), "ayar: simge durumunda başlat")
+        self.assertTrue(show(False, True, ["x"]), "elle açılışta ayar açık olsa da pencere görünür (B1)")
         self.assertTrue(show(False, False, ["x"]), "ayar kapalıysa pencere açılır")
         self.assertFalse(show(False, False, ["x", "--minimized"]), "otomatik başlatma bayrağı yine de gizler")
+        self.assertTrue(show(False, True, ["x", "--minimized", "--show-window"]), "--show-window baskındır")
+
+    def test_the_setting_only_decides_the_autostart_flag(self):
+        """Ayar yalnızca otomatik başlatma kaydına `--minimized` eklenip eklenmeyeceğini belirler."""
+        from src.utils import startup
+
+        self.assertIn("--minimized", startup.launch_argv(minimized=True))
+        self.assertNotIn("--minimized", startup.launch_argv(minimized=False))
 
     def test_start_uses_it(self):
         import inspect
@@ -77,7 +85,8 @@ class UpdateRestartFlagsTest(unittest.TestCase):
                 self.assertEqual(status, [expected])
                 self.assertEqual(toast.call_count, 1 if enabled else 0, (lang, enabled))
                 if enabled:
-                    self.assertEqual(toast.call_args.args, ("TransferTCP", expected))
+                    self.assertEqual(toast.call_args.args, (t("notify_update_installed", lang), expected))
+                    self.assertIn(toast.call_args.args[0], ("Güncelleme Kuruldu", "Update Installed"))
                 self.assertEqual(expected, t("update_installed_toast", lang).format(app="TransferTCP", version="1.2.3"))
 
 
@@ -94,7 +103,8 @@ class SelfUpdateStartupTest(unittest.TestCase):
 
     def run_guard(self, frozen, guard_result=su.Guard.NORMAL):
         lock, order = self.Lock(), []
-        with mock.patch.object(su, "startup_guard", side_effect=lambda e, v: order.append(("guard", e, v)) or guard_result), \
+        with mock.patch.object(su, "startup_guard", side_effect=lambda e, v, k=None: order.append(("guard", e, v, k)) or guard_result), \
+                mock.patch.object(su, "keep_dir", return_value=r"C:\Keep"), \
                 mock.patch.object(su, "spawn", side_effect=lambda e, a: order.append(("spawn", e, list(a)))), \
                 mock.patch.object(sys, "frozen", frozen, create=True), \
                 mock.patch.object(sys, "executable", r"C:\Apps\TransferTCP.exe"):
@@ -115,7 +125,8 @@ class SelfUpdateStartupTest(unittest.TestCase):
         result, order, lock = self.run_guard(True)
         self.assertTrue(result)
         from src.utils.updater import UpdateChecker
-        self.assertEqual(order, [("guard", r"C:\Apps\TransferTCP.exe", UpdateChecker.CURRENT_VERSION)])
+        self.assertEqual(order, [("guard", r"C:\Apps\TransferTCP.exe", UpdateChecker.CURRENT_VERSION, r"C:\Keep")],
+                         "eski sürüm exe'nin yanında değil, keep klasöründe bekler")
         self.assertEqual(lock.unlocked, 0)
 
     def test_a_rolled_back_version_releases_the_lock_launches_the_old_exe_minimized_and_exits(self):
@@ -218,23 +229,58 @@ class HealthConfirmationTest(unittest.TestCase):
 
     def test_timer_confirms_unless_we_are_quitting_for_an_update(self):
         fake = self.bind(self.fake())
-        with mock.patch.object(su, "confirm_healthy") as confirm:
+        with mock.patch.object(su, "confirm_healthy", return_value=True) as confirm, \
+                mock.patch.object(su, "keep_dir", return_value="keep"), \
+                mock.patch.object(app_module.QTimer, "singleShot") as single_shot:
             fake._confirm_healthy("exe")
-            confirm.assert_called_once_with("exe")
+            confirm.assert_called_once_with("exe", "keep")
+            single_shot.assert_not_called()
             confirm.reset_mock()
             fake._quitting_for_update = True
             fake._confirm_healthy("exe")
             confirm.assert_not_called()
 
+    def test_a_file_still_held_is_retried_every_minute_up_to_thirty_times(self):
+        fake = self.bind(self.fake())
+        pending = []
+        with mock.patch.object(su, "confirm_healthy", return_value=False) as confirm, \
+                mock.patch.object(su, "keep_dir", return_value="keep"), \
+                mock.patch.object(app_module.QTimer, "singleShot", side_effect=lambda ms, fn: pending.append((ms, fn))):
+            fake._confirm_healthy("exe")
+            rounds = 1
+            while pending:
+                ms, fn = pending.pop()
+                self.assertEqual(ms, 60_000)
+                fn()
+                rounds += 1
+                self.assertLess(rounds, 100)
+        self.assertEqual(rounds, 30)
+        self.assertEqual(confirm.call_count, 30)
+        self.assertEqual((app_module.HEALTH_RETRY_MS, app_module.HEALTH_RETRY_TRIES), (60_000, 30))
+
+    def test_a_retry_stops_once_the_cleanup_succeeds(self):
+        fake = self.bind(self.fake())
+        pending = []
+        with mock.patch.object(su, "confirm_healthy", side_effect=[False, True]) as confirm, \
+                mock.patch.object(su, "keep_dir", return_value="keep"), \
+                mock.patch.object(app_module.QTimer, "singleShot", side_effect=lambda ms, fn: pending.append(fn)):
+            fake._confirm_healthy("exe")
+            pending.pop()()
+        self.assertEqual(pending, [])
+        self.assertEqual(confirm.call_count, 2)
+
     def test_clean_quit_confirms_only_after_ten_seconds(self):
         fake = self.bind(self.fake())
-        with mock.patch.object(su, "confirm_healthy") as confirm:
+        with mock.patch.object(su, "confirm_healthy", return_value=False) as confirm, \
+                mock.patch.object(su, "keep_dir", return_value="keep"), \
+                mock.patch.object(app_module.QTimer, "singleShot") as single_shot:
             fake._started_at = time.monotonic() - 3
             fake._confirm_healthy_on_quit("exe")
             confirm.assert_not_called()
             fake._started_at = time.monotonic() - 11
             fake._confirm_healthy_on_quit("exe")
-            confirm.assert_called_once_with("exe")
+            confirm.assert_called_once_with("exe", "keep")
+            single_shot.assert_not_called()  # çıkışta yeniden deneme zamanlanmaz
 
     def test_the_updating_process_never_deletes_its_own_image_on_quit(self):
         """Güncellemeyi yapan süreç `.old` olarak yeniden adlandırılmış kendi exe'sidir; çıkışta onu silmeye çalışmamalı."""

@@ -73,14 +73,14 @@ class TrayIcon(QObject):
             self.show_window.emit()
     
     def _create_menu(self):
-        """Tepsi menüsü iskeleti (tüm uygulamalarda aynı):
-        [Güncelle · vX] · — · Göster/Gizle · — · Ayarlar · Tema ▸ · Dil ▸ · — · Çıkış"""
+        """Tepsi menüsü iskeleti (tüm uygulamalarda aynı, ayırıcı çizgi yok):
+        [Güncelle · vX] · Göster/Gizle · Ayarlar · Tema ▸ · Dil ▸ · Çıkış"""
         menu = QMenu()
         self.menu = menu
         # Renkli menü simgeleri (Lumina ⋯ menüsüyle aynı anlam/renk): güncelle yeşil, göster çivit göz, ayarlar mor
         # dişli, dil vurgu küre, çıkış kırmızı kapı. Tema alt menüsü kendi tema simgesini korur.
 
-        # Güncelleme satırı menünün EN ÜSTÜNDE (altında ayırıcı); yalnızca güncelleme bekliyorsa görünür
+        # Güncelleme satırı menünün EN ÜSTÜNDE; yalnızca güncelleme bekliyorsa görünür
         self.update_action = QAction(menu_icon("update"), t("tray_update_now", self.lang), menu)
         update_font = self.update_action.font()
         update_font.setBold(True)
@@ -88,15 +88,11 @@ class TrayIcon(QObject):
         self.update_action.setVisible(False)
         self.update_action.triggered.connect(self.update_requested.emit)
         menu.addAction(self.update_action)
-        self.update_separator = menu.addSeparator()
-        self.update_separator.setVisible(False)
 
         # Pencere durumuna göre dinamik: açıkken "Gizle", gizliyken "Göster"
         self.show_action = QAction(menu_icon("view"), t("tray_show", self.lang), menu)
         self.show_action.triggered.connect(self._toggle_window)
         menu.addAction(self.show_action)
-
-        menu.addSeparator()
 
         self.settings_action = QAction(menu_icon("settings"), t("settings", self.lang), menu)
         self.settings_action.triggered.connect(self.open_settings.emit)
@@ -132,8 +128,6 @@ class TrayIcon(QObject):
             self.lang_group.addAction(act)
             self.lang_menu.addAction(act)
             self._lang_actions[code] = act
-
-        menu.addSeparator()
 
         self.quit_action = QAction(menu_icon("exit"), t("tray_quit", self.lang), menu)
         self.quit_action.triggered.connect(self.quit_app.emit)
@@ -241,9 +235,6 @@ class TrayIcon(QObject):
         else:
             action.setText(t("update_now", self.lang))
         action.setVisible(shown)
-        separator = getattr(self, "update_separator", None)
-        if separator is not None:
-            separator.setVisible(shown)
         if self.tray is not None:
             if shown and self._update_version:
                 self.tray.setToolTip(t("tray_update_tooltip", self.lang).format(version=self._update_version))
