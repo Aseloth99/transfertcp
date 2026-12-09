@@ -910,7 +910,9 @@ class SettingsDialog(ChromeDialog):
 
     def _reset_settings(self):
         """Önce sorar; yalnızca FORMU varsayılanlarla doldurur. Kaydet'e basılana kadar hiçbir şey yazılmaz
-        (İptal her şeyi geri alır). Cihaz adı korunur; ilk kurulum bayrağına dokunulmaz."""
+        (İptal her şeyi geri alır). Cihaz adı korunur; ilk kurulum bayrağına dokunulmaz. "Açılışta Başlat" da
+        olduğu gibi kalır: uygulamanın tercihi değil Windows'un başlangıç kaydıdır; sıfırlama ardından Kaydet onu
+        sessizce kapatıyordu."""
         from .trust_dialog import ask_confirm
         if not ask_confirm(
             self,
@@ -927,7 +929,6 @@ class SettingsDialog(ChromeDialog):
 
         self._loading = True  # alanlar tek tek değişirken ara önizleme tetiklenmesin
         try:
-            self.auto_start_check.setChecked(bool(get("general", "auto_start", False)))
             self._fill_form(get)
         finally:
             self._loading = False

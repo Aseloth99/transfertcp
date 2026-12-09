@@ -1,6 +1,6 @@
 """Ayarlar > "Varsayılanlara Sıfırla": önce sorar, yalnızca FORMU doldurur; Kaydet'e kadar hiçbir şey yazılmaz.
 
-Cihaz adı ve ilk kurulum bayrağı korunur; İptal her şeyi geri alır.
+Cihaz adı, ilk kurulum bayrağı ve "Açılışta Başlat" (Windows'un başlangıç kaydı) korunur; İptal her şeyi geri alır.
 """
 
 import copy
@@ -96,7 +96,7 @@ class ResetToDefaultsTest(unittest.TestCase):
         self.assertEqual(dialog.auto_open_check.isChecked(), self.config.default("transfer", "auto_open_file"))
         self.assertEqual(dialog.auto_update_install.isChecked(), self.config.default("advanced", "auto_update_install"))
         self.assertEqual(dialog._accent_key, self.config.default("ui", "accent"))
-        self.assertFalse(dialog.auto_start_check.isChecked(), "açılışta başlat varsayılanı kapalı")
+        self.assertTrue(dialog.auto_start_check.isChecked(), "açılışta başlat olduğu gibi kalır")
         self.assertEqual(dialog.device_name_edit.text(), "Benim Cihazim", "cihaz adı korunur")
 
     def test_cancel_after_reset_changes_nothing(self):
@@ -116,6 +116,23 @@ class ResetToDefaultsTest(unittest.TestCase):
         self.assertEqual(self.config.get("ui", "accent"), self.config.default("ui", "accent"))
         self.assertEqual(self.config.get("advanced", "auto_update_install"),
                          self.config.default("advanced", "auto_update_install"))
+
+    def test_save_after_reset_keeps_start_at_login(self):
+        # Önceden: sıfırla + Kaydet, Windows'un başlangıç kaydını da siliyordu (Açılışta Başlat kapanıyordu).
+        self._reset(True)
+        self.dialog.save_btn.click()
+        self.remove_from_startup.assert_not_called()
+        self.assertTrue(self.dialog.auto_start_check.isChecked())
+
+    def test_save_after_reset_keeps_start_at_login_off_too(self):
+        self.is_in_startup.return_value = False
+        dialog = type(self.dialog)(self.window)
+        self.addCleanup(dialog.deleteLater)
+        with mock.patch("src.gui.trust_dialog.ask_confirm", return_value=True):
+            dialog.reset_btn.click()
+        self.assertFalse(dialog.auto_start_check.isChecked(), "kapalıysa kapalı kalır")
+        dialog.save_btn.click()
+        self.add_to_startup.assert_not_called()
 
 
 class AccentDotTest(unittest.TestCase):
