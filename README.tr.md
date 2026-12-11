@@ -67,6 +67,8 @@ Tek dosyalık Windows sürümü **https://macik.com.tr** adresinde bulunur. Kuru
 
 Her [GitHub sürümünde](https://github.com/Aseloth99/transfertcp/releases/latest) o sürümün etiketindeki kaynaktan derlenmiş bir exe de bulunur. Güncellemelerini resmî sürümle aynı kanaldan alır.
 
+**Katılımsız kurulum:** aynı exe `TransferTCP-Katılımsız.exe` adıyla kaydedilip (adında "Katılımsız" ya da "Katilimsiz" geçmesi yeter) açılınca programı bu kullanıcıya kurar; soru sormaz, yönetici izni istemez: `%LOCALAPPDATA%\Programs\TransferTCP` klasörüne kopyalanır, Başlat menüsü ve masaüstü kısayolu ile Ayarlar > Uygulamalar'da bir kaydı olur, oradan kaldırılabilir (ya da `TransferTCP.exe --kaldir`; sessiz kaldırma için `--sessiz` eklenir). Başka bir adla exe taşınabilir olarak çalışır.
+
 ### Kaynaktan
 
 Python 3.12 ve bir masaüstü oturumu gerekir.

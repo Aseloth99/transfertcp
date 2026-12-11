@@ -28,18 +28,18 @@ class _QtCase(unittest.TestCase):
 
 
 class ToastSpecTest(_QtCase):
-    """Toast tek spec (MediaCompressor): ters renkli kapsül, 10 px köşe, 14/8/8/8 iç boşluk, 10 px aralık,
+    """Toast tek spec (MediaCompressor): temanın renklerinde kart, 10 px köşe, 14/8/8/8 iç boşluk, 10 px aralık,
     10 pt gövde, 700 kalınlıkta eylem düğmesi (4/10 iç boşluk), vurgu kapsül zemininde okunur."""
 
-    def test_colours_are_inverse_of_the_theme(self):
+    def test_colours_follow_the_theme(self):
         from src.gui.palette import ACCENTS, _contrast, _mix
         from src.gui.widgets.inline_toast import _colors
 
-        for dark, bg, text in ((True, "#ececec", "#1a1a1a"), (False, "#2b2b2b", "#f2f2f2")):
+        for dark, bg, text in ((True, "#383838", "#f2f2f2"), (False, "#ffffff", "#1a1a1a")):
             for key, spec in ACCENTS.items():
                 colors = _colors(dark, spec)
                 self.assertEqual((colors["bg"], colors["text"]), (bg, text), (dark, key))
-                self.assertEqual(colors["border"], _mix(bg, text, 0.14))
+                self.assertEqual(colors["border"], _mix(bg, text, 0.20))
                 self.assertEqual(colors["hover"], _mix(bg, text, 0.10))
                 self.assertGreaterEqual(_contrast(colors["action"], bg), 4.5, (dark, key))
                 for tone in ("ok", "err", "warn"):

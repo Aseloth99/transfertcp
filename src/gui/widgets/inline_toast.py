@@ -19,20 +19,20 @@ _TONE_GLYPH = {"ok": "check", "err": "alert", "warn": "alert"}
 
 
 def _colors(dark: bool, accent: dict) -> dict:
-    """Ortak toast spec'i (MediaCompressor ile aynı): TERS renkli kapsül — koyu temada açık (#ececec / #1a1a1a),
-    açık temada koyu (#2b2b2b / #f2f2f2); kenar yazı renginin %14 karışımı, eylem düğmesi vurgunun kapsül zemininde
-    en az 4,5:1 okunan tonu, üzerine gelince %10 karışım."""
+    """Ortak toast spec'i (MediaCompressor ile aynı): temanın kendi renklerinde kart — koyu temada #383838 / #f2f2f2,
+    açık temada beyaz / #1a1a1a; kenar yazı renginin %20 karışımı, eylem düğmesi vurgunun kart zemininde en az 4,5:1
+    okunan tonu, üzerine gelince %10 karışım."""
     from ..palette import _mix, readable
 
     if dark:
-        bg, text = "#ececec", "#1a1a1a"
-        tones = {"ok": "#2E7D32", "err": "#C62828", "warn": "#B26A00"}
-        action = readable(accent["accent2"], bg, 4.5)
-    else:
-        bg, text = "#2b2b2b", "#f2f2f2"
+        bg, text = "#383838", "#f2f2f2"
         tones = {"ok": "#81C784", "err": "#FF8A80", "warn": "#FFB74D"}
         action = readable(accent["hi_dark"], bg, 4.5)
-    return {"bg": bg, "border": _mix(bg, text, 0.14), "hover": _mix(bg, text, 0.10), "text": text,
+    else:
+        bg, text = "#ffffff", "#1a1a1a"
+        tones = {"ok": "#2E7D32", "err": "#C62828", "warn": "#B26A00"}
+        action = readable(accent["accent2"], bg, 4.5)
+    return {"bg": bg, "border": _mix(bg, text, 0.20), "hover": _mix(bg, text, 0.10), "text": text,
             "action": action, "info": text, **tones}
 
 

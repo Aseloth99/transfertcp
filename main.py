@@ -121,6 +121,18 @@ def _suppress_startup_console():
         pass
 
 
+def _tektik():
+    from src import __version__
+    from src.utils import tektik
+
+    def ui():
+        from src.gui.message_box import MessageBox
+        from src.utils.paths import get_asset_path
+        return tektik.qt_ui(MessageBox, "TransferTCP", get_asset_path("icons", "app_icon.png"))
+
+    return tektik.handle(sys.argv, "TransferTCP", __version__, "TransferTCP.App", ui)
+
+
 def main():
     """Main entry point"""
     _suppress_startup_console()
@@ -136,6 +148,10 @@ def main():
 
     _setup_dpi()
     _set_app_id()
+    # Katılımsız kurulum: adında "Katılımsız" geçen exe kendini kurup kurulu kopyayı açar; "--kaldir" kurulu kopyayı kaldırır.
+    tektik_code = _tektik()
+    if tektik_code is not None:
+        return tektik_code
 
     from PyQt6.QtCore import Qt, QLockFile
     from PyQt6.QtNetwork import QLocalServer
