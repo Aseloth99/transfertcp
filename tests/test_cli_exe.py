@@ -73,6 +73,10 @@ k32.CloseHandle.argtypes = [wintypes.HANDLE]
 k32.CreateFileW.restype = wintypes.HANDLE
 k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
                             wintypes.DWORD, wintypes.HANDLE]
+k32.OpenProcess.restype = wintypes.HANDLE
+k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
 
 
 def processes():
@@ -238,6 +242,74 @@ elif mode == "inspect_and_kill":
     report["lines"] = lines
     time.sleep(0.5)
     report["left_over"] = [p for p, _ in report.get("tree", []) if p in processes()]
+    extraction = report.get("extraction_dir")
+    deadline = time.time() + 20
+    while extraction and os.path.isdir(extraction) and time.time() < deadline:
+        time.sleep(0.25)
+    report["extraction_left"] = bool(extraction and os.path.isdir(extraction))
+elif mode == "stdin_console_ctrl_c":
+    # Terminalde "metni bekleyen" send-text --stdin (borunun yazan ucu açık kalır) + Ctrl+C. stdout konsoldur (stdin
+    # verilince Popen yardımcının stdout'unu -NUL- da geçirirdi).
+    conout = open("CONOUT$", "w")
+    proc = subprocess.Popen([exe] + args, stdin=subprocess.PIPE, stdout=conout, stderr=conout)
+    deadline = time.time() + 120
+    while time.time() < deadline and proc.poll() is None:
+        if any('"stage":"reading_stdin"' in r for r in console_text() or []):
+            break
+        time.sleep(0.2)
+    time.sleep(0.3)  # okuma gerçekten başlasın
+    k32.SetConsoleCtrlHandler(None, True)
+    sent = time.time()
+    k32.GenerateConsoleCtrlEvent(0, 0)
+    try:
+        report["code"] = proc.wait(30)
+    except subprocess.TimeoutExpired:
+        report["code"] = "hung"
+    report["after_ctrl_c"] = time.time() - sent
+    report["console"] = console_text()
+    proc.stdin.close()
+    proc.wait(30)
+elif mode == "stdin_kill":
+    # Ajan metni boruyla verecekken (yazan ucu açık) zaman aşımında exe'yi sonlandırır: asıl program da hemen bitmeli.
+    proc = subprocess.Popen([exe] + args, stdout=subprocess.PIPE, stdin=subprocess.PIPE,
+                            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+    lines, sent = [], None
+    reader_done = []
+
+    def pump():
+        for raw in proc.stdout:
+            lines.append(json.loads(raw))
+        reader_done.append(time.time())
+
+    import threading
+    pumper = threading.Thread(target=pump, daemon=True)
+    pumper.start()
+    deadline = time.time() + 60
+    while time.time() < deadline and not any(o.get("stage") == "reading_stdin" for o in lines):
+        time.sleep(0.05)
+    time.sleep(0.3)
+    tree = descendants(proc.pid)
+    report["tree"] = tree
+    own = os.path.basename(exe).lower()
+    report["modules"] = {str(p): modules(p) for p, name in tree if name.lower() == own}
+    report["visible_windows"] = visible_windows({proc.pid} | {p for p, _ in tree})
+    children = {p: k32.OpenProcess(0x1000 | 0x100000, False, p) for p, name in tree if name.lower() == own}
+    sent = time.time()
+    proc.kill()
+    proc.wait(30)
+    pumper.join(20)  # boru kapandı = asıl program da bitti (stdin hâlâ açıkken)
+    report["child_codes"] = []
+    for pid, handle in children.items():  # asıl programın çıkış kodu: 1 (cancelled), erişim ihlali değil
+        code = wintypes.DWORD()
+        k32.WaitForSingleObject(handle, 20000)
+        k32.GetExitCodeProcess(handle, ctypes.byref(code))
+        k32.CloseHandle(handle)
+        report["child_codes"].append(code.value)
+    report["after_kill"] = (reader_done[0] - sent) if reader_done else None
+    report["lines"] = lines
+    time.sleep(0.5)
+    report["left_over"] = [p for p, _ in tree if p in processes()]
+    proc.stdin.close()
     extraction = report.get("extraction_dir")
     deadline = time.time() + 20
     while extraction and os.path.isdir(extraction) and time.time() < deadline:
@@ -547,6 +619,45 @@ class PackagedCliTests(unittest.TestCase):
         self.assertFalse(report["extraction_left"], "the orphaned extraction folder is removed")
         self.assertTrue(support.wait_until(lambda: receiver.ended_with, timeout=5))
         self.assertEqual(receiver.ended_with, ["cancel"], "the receiver is told about the cancel")
+
+    # ------------------------------------------------------------------ metni stdin'den beklerken iptal
+    def stdin_target(self) -> str:
+        """Gerçek alıcı: metin hiç gelmemeli (iptal okuma sırasında)."""
+        loop = self.encrypted(Loopback()).__enter__()
+        self.addCleanup(loop.__exit__, None, None, None)
+        self.trust()
+        self.received_texts: list = []
+        loop.server.on_text_received = lambda message: self.received_texts.append(message.text)
+        return f"127.0.0.1:{loop.server.port}"
+
+    def test_ctrl_c_while_waiting_for_stdin_in_a_terminal(self) -> None:
+        target = self.stdin_target()
+        report = self._harness("stdin_console_ctrl_c", "--cli", "send-text", "--stdin", "--to", target)
+        self.assertEqual(report["code"], 1, report["console"])  # asılı kalmaz, erişim ihlaliyle de düşmez
+        rows = [row for row in report["console"] or [] if row.startswith("{")]
+        self.assertEqual(json.loads(rows[0]), {"event": "progress", "stage": "reading_stdin"})
+        self.assertEqual(json.loads(rows[-1])["error"]["code"], "cancelled")
+        self.assertLess(report["after_ctrl_c"], 15)
+        self.assertEqual(self.received_texts, [])
+
+    def test_killed_while_waiting_for_stdin_ends_at_once_with_no_window(self) -> None:
+        target = self.stdin_target()
+        report = self._harness("stdin_kill", "--cli", "send-text", "--stdin", "--to", target)
+        self.assertTrue(report.get("modules"), report)
+        for pid, mods in report["modules"].items():
+            self.assertIsNotNone(mods, f"modules of {pid} could not be read")
+            self.assertNotIn("qt6widgets.dll", mods)
+            self.assertNotIn("qt6gui.dll", mods)
+        self.assertEqual(report["visible_windows"], [], "no visible window")
+        self.assertEqual(report["lines"][0], {"event": "progress", "stage": "reading_stdin"})
+        self.assertEqual(report["lines"][-1]["error"]["code"], "cancelled", "the result line still arrives")
+        self.assertIsNotNone(report["after_kill"], "the program ended while stdin was still open")
+        self.assertLess(report["after_kill"], 15)
+        self.assertEqual(report["child_codes"], [1], "exit code 1, not an access violation")
+        self.assertEqual(report["left_over"], [], "the app is gone")
+        self.assertTrue(report.get("extraction_dir"), "sanity: the onefile extraction folder was seen")
+        self.assertFalse(report["extraction_left"], "the orphaned extraction folder is removed")
+        self.assertEqual(self.received_texts, [])
 
 
 if __name__ == "__main__":

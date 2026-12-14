@@ -980,6 +980,70 @@ def _strip_one_line_break(text: str) -> str:
     return text
 
 
+_STDIN_READS: list = []  # her stdin okumasının "bitti" olayı; biri bitmeden komut biterse main süreci sert kapatır
+
+
+def _stop_reader(box: dict, done: threading.Event, wait: float = 2.0) -> None:
+    """İptal: stdin'i okuyan iş parçacığının bekleyen okumasını iptal eder ve bitmesini bekler. Okuma, yorumlayıcı
+    kapanırken (stdin nesnesi yok edilirken) dönerse süreç erişim ihlaliyle düşer; bu yüzden çıkıştan önce bitmeli
+    (bitmezse main ``os._exit`` ile çıkar)."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenThread.argtypes, k32.OpenThread.restype = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], \
+            wintypes.HANDLE
+        k32.CancelSynchronousIo.argtypes, k32.CancelSynchronousIo.restype = [wintypes.HANDLE], wintypes.BOOL
+        k32.CloseHandle.argtypes, k32.CloseHandle.restype = [wintypes.HANDLE], wintypes.BOOL
+        deadline = time.monotonic() + wait
+        while not done.is_set() and time.monotonic() < deadline:
+            # iş parçacığı henüz okumaya girmemiş olabilir: kimliği yoksa ya da iptal boşa düştüyse yeniden denenir
+            handle = k32.OpenThread(0x0001, False, box["tid"]) if box.get("tid") else None  # THREAD_TERMINATE hakkı
+            if handle:
+                k32.CancelSynchronousIo(handle)
+                k32.CloseHandle(handle)
+            done.wait(0.05)
+    except Exception:  # noqa: BLE001 - son çare main'deki os._exit
+        pass
+
+
+def _unfinished_stdin_read() -> bool:
+    return any(not done.is_set() for done in _STDIN_READS)
+
+
+def _read_text_stdin(ctx, limit: int) -> bytes:
+    """stdin'i ayrı iş parçacığında okur: beklerken (ör. açık kalan boru) Ctrl+C ya da exe'nin sonlandırılması komutu
+    hemen ``cancelled`` ile bitirir ve hiçbir şey gönderilmez; bekleyen okuma iptal edilir. (Ana iş parçacığı borudan
+    okurken kesmeyi göremez: komut, stdin kapanana dek asılı kalırdı.)"""
+    ctx.progress(stage="reading_stdin")
+    box: dict[str, Any] = {}
+    done = threading.Event()
+
+    def work() -> None:
+        box["tid"] = threading.get_native_id()
+        try:
+            box["data"] = _read_stdin_bytes(limit)
+        except BaseException as exc:  # noqa: BLE001 - ana iş parçacığında raporlanır
+            box["error"] = exc
+        finally:
+            done.set()
+
+    _STDIN_READS.append(done)  # başlatmadan önce: kesme tam başlatırken gelse de okuma unutulmaz
+    try:
+        threading.Thread(target=work, name="cli-stdin", daemon=True).start()
+        while not done.wait(0.1):
+            pass
+    except BaseException:
+        _stop_reader(box, done)
+        raise
+    if "error" in box:
+        raise CliError("stdin_failed", f"stdin could not be read: {box['error']}")
+    return box["data"]
+
+
 def _send_text(ctx) -> dict:
     from .core.client import ReceiverReportedError, TCPClient, TextNotConfirmed, TextNotSupported, TextSendError
     from .core.protocol import Protocol
@@ -988,7 +1052,7 @@ def _send_text(ctx) -> dict:
     if ctx.opts["stdin"]:
         if ctx.args:
             raise CliUsageError("invalid_value", "Give the text as an argument or use --stdin, not both.")
-        text = _strip_one_line_break(_decode_stdin(_read_stdin_bytes(Protocol.TEXT_MAX_CHARS * 4 + 4)))
+        text = _strip_one_line_break(_decode_stdin(_read_text_stdin(ctx, Protocol.TEXT_MAX_CHARS * 4 + 4)))
     elif ctx.args:
         text = ctx.args[0]
     else:
@@ -1166,9 +1230,13 @@ def main(argv: list[str], writer=None) -> int:
     global RUNNING
     RUNNING = True
     try:
-        return run(
+        code = run(
             argv, app=APP_ID, version=__version__, program=PROGRAM, description=DESCRIPTION,
             commands=build_commands(), writer=writer, notes=NOTES, on_internal_error=_log_internal_error,
         )
     finally:
         RUNNING = False
+    if writer is None and _unfinished_stdin_read():
+        # Sonuç yazıldı ama bir stdin okuması hâlâ takılı: yorumlayıcının kapanışı onu uyandırıp süreci düşürebilir.
+        os._exit(code)
+    return code

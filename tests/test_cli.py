@@ -226,6 +226,15 @@ class CommandTableTests(CliTestCase):
                 self.assertEqual((code, lines[-1]["error"]["code"]), (2, expected), lines[-1])
                 self.assertFalse(lines[-1]["ok"])
 
+    def test_stray_arguments_are_counted_never_echoed(self) -> None:
+        """Fazla argüman yanlış yere yazılmış bir parola olabilir: hata satırında yalnızca sayısı geçer."""
+        for argv, count in ((("status", "Gizli!Parola"), 1), (("send-text", "merhaba", "Gizli!Parola", "--to", "x"), 2)):
+            with self.subTest(argv=argv):
+                code, lines = run_cli(*argv)
+                self.assertEqual((code, lines[-1]["error"]["code"]), (2, "too_many_arguments"))
+                self.assertIn(f"(got {count})", lines[-1]["error"]["message"])
+                self.assertNotIn("Gizli", json.dumps(lines))
+
     def test_running_flag_only_during_a_command(self) -> None:
         seen = []
         commands = [cli_io.Command(name="probe", summary="s", handler=lambda ctx: seen.append(cli.RUNNING) or {})]
@@ -916,6 +925,114 @@ class SendTextTests(CliTestCase):
                 code, lines = run_cli("send-text", "--stdin", "--to", self.target)
                 self.assertEqual(code, 0, lines[-1])
                 self.assertEqual(self.received[-1], expected)
+                self.assertEqual(lines[0], {"event": "progress", "stage": "reading_stdin"})
+
+    def test_ctrl_c_while_waiting_for_stdin_cancels_and_sends_nothing(self) -> None:
+        import _thread
+
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def blocked(limit):
+            _thread.interrupt_main()
+            release.wait(30)  # iptal edilemeyen bir bekleme: komut yine de hemen biter
+            return b"late"
+
+        with mock.patch.object(cli, "_read_stdin_bytes", side_effect=blocked), \
+                mock.patch.object(cli, "_STDIN_READS", []):
+            started = time.monotonic()
+            code, lines = run_cli("send-text", "--stdin", "--to", self.target)
+            self.assertEqual((code, lines[-1]["error"]["code"]), (1, "cancelled"))
+            self.assertLess(time.monotonic() - started, 5)
+            self.assertTrue(cli._unfinished_stdin_read(), "the stuck read is remembered for the hard exit")
+        self.assertEqual(progress(lines, "sending"), [])
+        self.assertEqual(self.received, [])
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows only")
+    def test_a_real_blocked_read_is_cancelled_before_the_command_ends(self) -> None:
+        import _thread
+
+        read_end, write_end = os.pipe()  # yazan ucu açık kalan boru: okuma gerçekten takılır
+        self.addCleanup(os.close, read_end)
+        self.addCleanup(os.close, write_end)  # önce bu kapanır: takılı okuma EOF alır
+
+        def blocking(limit):
+            threading.Timer(0.3, _thread.interrupt_main).start()
+            return os.read(read_end, limit)
+
+        with mock.patch.object(cli, "_read_stdin_bytes", side_effect=blocking), \
+                mock.patch.object(cli, "_STDIN_READS", []) as reads:
+            started = time.monotonic()
+            code, lines = run_cli("send-text", "--stdin", "--to", self.target)
+            self.assertEqual(len(reads), 1)
+            self.assertFalse(cli._unfinished_stdin_read(), "the pending read was cancelled")
+        self.assertEqual((code, lines[-1]["error"]["code"]), (1, "cancelled"))
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual([t.name for t in threading.enumerate() if t.name == "cli-stdin"], [], "the reader ended")
+        self.assertEqual(self.received, [])
+
+    def test_a_read_that_cannot_be_cancelled_ends_the_process_without_teardown(self) -> None:
+        script = r"""
+import os, sys, threading, _thread
+sys.path.insert(0, os.environ["TT_CLI_ROOT"])
+from src import cli
+read_end, write_end = os.pipe()
+def blocking(limit):
+    threading.Timer(0.3, _thread.interrupt_main).start()
+    return os.read(read_end, limit)
+cli._read_stdin_bytes = blocking
+cli._stop_reader = lambda box, done, wait=2.0: None  # iptal edilemedi
+code = cli.main(["send-text", "--stdin", "--to", "127.0.0.1"])
+print("not reached", flush=True)
+"""
+        env = dict(os.environ, TT_CLI_ROOT=str(ROOT))  # APPDATA vb. zaten sandbox (support)
+        started = time.monotonic()
+        proc = subprocess.run([sys.executable, "-B", "-c", script], capture_output=True, env=env, timeout=60,
+                              cwd=fresh_dir("stdin"), stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
+        lines = [json.loads(line) for line in proc.stdout.decode("ascii").splitlines()]
+        self.assertEqual((proc.returncode, lines[-1]["error"]["code"]), (1, "cancelled"), proc.stderr)
+        self.assertEqual(lines[0], {"event": "progress", "stage": "reading_stdin"})
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertNotIn(b"not reached", proc.stdout)
+
+    def test_in_process_callers_are_never_ended(self) -> None:
+        with mock.patch.object(cli, "_STDIN_READS", [threading.Event()]), mock.patch("os._exit") as hard_exit:
+            self.assertTrue(cli._unfinished_stdin_read())
+            self.assertEqual(run_cli("version")[0], 0)
+        hard_exit.assert_not_called()
+
+    def test_an_interrupt_while_the_reader_starts_is_still_handled(self) -> None:
+        """Kesme, okuma iş parçacığı başlatılırken gelse bile okuma kaydedilir ve iptal edilir."""
+        import _thread
+
+        read_end, write_end = os.pipe()
+        self.addCleanup(os.close, read_end)
+        self.addCleanup(os.close, write_end)  # önce bu kapanır: takılı okuma EOF alır
+        real_start = threading.Thread.start
+
+        def start_then_interrupt(thread):
+            real_start(thread)
+            if thread.name == "cli-stdin":
+                _thread.interrupt_main()
+
+        with mock.patch.object(cli, "_read_stdin_bytes", side_effect=lambda limit: os.read(read_end, limit)), \
+                mock.patch.object(threading.Thread, "start", start_then_interrupt), \
+                mock.patch.object(cli, "_STDIN_READS", []) as reads:
+            code, lines = run_cli("send-text", "--stdin", "--to", self.target)
+            self.assertEqual(len(reads), 1)
+            self.assertFalse(cli._unfinished_stdin_read(), "the read was cancelled")
+        self.assertEqual((code, lines[-1]["error"]["code"]), (1, "cancelled"))
+        self.assertEqual(self.received, [])
+
+    def test_a_reader_that_never_ends_triggers_the_hard_exit_check(self) -> None:
+        with mock.patch.object(cli, "_STDIN_READS", []):
+            self.assertFalse(cli._unfinished_stdin_read())
+            finished, pending = threading.Event(), threading.Event()
+            finished.set()
+            cli._STDIN_READS.extend([finished, pending])
+            self.assertTrue(cli._unfinished_stdin_read())
+            pending.set()
+            self.assertFalse(cli._unfinished_stdin_read())
 
     def test_text_errors(self) -> None:
         with mock.patch.object(cli, "_read_stdin_bytes", return_value=b""):

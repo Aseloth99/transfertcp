@@ -241,11 +241,11 @@ def parse_args(command: Command, tokens: list[str]) -> Parsed:
         what = command.arguments or "an argument"
         raise CliUsageError("missing_argument", f"'{command.name}' needs {what}")
     if command.max_args is not None and count > command.max_args:
-        extra = parsed.args[command.max_args]
+        # Yalnızca sayı: fazla argüman yanlış yere yazılmış bir parola olabilir, çıktıya yansıtılmaz
         if command.max_args == 0:
-            message = f"'{command.name}' takes no arguments (got {extra!r})"
+            message = f"'{command.name}' takes no arguments (got {count})"
         else:
-            message = f"'{command.name}' takes at most {command.max_args} argument(s) (unexpected {extra!r})"
+            message = f"'{command.name}' takes at most {command.max_args} argument(s) (got {count})"
         raise CliUsageError("too_many_arguments", message)
     return parsed
 
