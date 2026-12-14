@@ -1,8 +1,9 @@
 """Transfer model"""
 
+import threading
 from enum import Enum
 from datetime import datetime
-from typing import Optional
+from typing import Any, Optional
 
 from ..utils.ports import DEFAULT_TRANSFER_PORT
 
@@ -69,6 +70,17 @@ class Transfer:
         # Arayüzde "Bekliyor..." yerine açık bir "Sırada (aynı anda en fazla N)" gösterilir.
         self.queued_for_slot: bool = False
         self.queue_limit: int = 0
+        # Komut satırı: yalnızca bu kimliklerden birine (önceden güvenilen, TLS sertifikası doğrulanan) gönderilir;
+        # None = pencerenin davranışı
+        self.expected_fingerprints: Optional[frozenset] = None
+        # Komut satırı --pin: kayıtta sabit sertifika yoksa sunulan sertifika sabitlenir (yoksa gönderilmez)
+        self.allow_pin: bool = False
+        self.identity_pinned_now: bool = False  # bu gönderimde (herhangi bir denemede) sertifika ilk kez sabitlendi
+        self.session: dict = {}  # açık oturum (soket; kesmede bloke iş parçacığını çözmek için) ve kimlik bilgisi
+        self.cancelled_by: Optional[str] = None  # "receiver": alıcı iptal etti
+        # Gönderim başarısız olduysa son hatanın özeti (client.SendFailure: tür, metin; geri izleme tutulmaz)
+        self.failure: Optional[Any] = None
+        self._status_lock = threading.Lock()
 
         # Speed calculation tracking
         self._last_bytes = 0
@@ -124,10 +136,19 @@ class Transfer:
         return self.status in [TransferStatus.FAILED, TransferStatus.CANCELLED]
     
     def start(self):
-        """Mark transfer as started"""
-        self.status = TransferStatus.TRANSFERRING
+        """Mark transfer as started (an already cancelled transfer stays cancelled)"""
+        if not self.advance(TransferStatus.TRANSFERRING):
+            return
         if self.start_time is None:
             self.start_time = datetime.now()
+
+    def advance(self, status: "TransferStatus") -> bool:
+        """`status`a geçer; iptal edilmişse geçmez ve False döner (iptal başka bir iş parçacığınca ezilmez)."""
+        with self._status_lock:
+            if self.status == TransferStatus.CANCELLED:
+                return False
+            self.status = status
+            return True
     
     def pause(self):
         """Pause transfer"""
@@ -153,7 +174,8 @@ class Transfer:
     
     def cancel(self):
         """Cancel transfer"""
-        self.status = TransferStatus.CANCELLED
+        with self._status_lock:
+            self.status = TransferStatus.CANCELLED
         self.end_time = datetime.now()
     
     def update_progress(self, bytes_transferred: int, speed: float):

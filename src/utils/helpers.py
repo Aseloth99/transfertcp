@@ -222,6 +222,20 @@ def scan_folder(folder_path: str) -> list:
     return files
 
 
+def folder_relative_paths(folder_path: str) -> dict:
+    """Klasör gönderiminde her dosyanın alıcıdaki göreli yolu (tarama sırasıyla): kök klasörün adıyla başlar,
+    ör. "image.jpg" -> "Holiday/image.jpg". Kablo biçimi her zaman '/' (Linux/macOS'ta '\\' dosya adı karakteri
+    olabilir, çevrilmez). Pencere ve komut satırı aynı yolları kullanır."""
+    folder_name = os.path.basename(folder_path)
+    paths = {}
+    for full_path, rel_path in scan_folder(folder_path):
+        if rel_path == '.':
+            paths[full_path] = f"{folder_name}/{os.path.basename(full_path)}"
+        else:
+            paths[full_path] = f"{folder_name}/{rel_path}"
+    return paths
+
+
 def get_folder_size(folder_path: str) -> int:
     """Calculate total size of all files in a folder"""
     total_size = 0

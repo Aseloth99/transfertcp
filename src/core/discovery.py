@@ -4,7 +4,7 @@ import socket
 import threading
 import time
 import json
-from typing import Optional, Callable, Dict, List
+from typing import Optional, Callable, Dict, Iterable, List
 from datetime import datetime, timedelta
 
 from ..models.device import Device
@@ -29,6 +29,12 @@ class NetworkDiscovery:
     MAX_DEVICES = 512
     MAX_DEVICES_PER_IP = 8
     MAX_TEXT_LENGTH = 64
+    MAX_FINGERPRINT_LENGTH = 128
+
+    # Tek seferlik taramanın (scan) DISCOVER gönderdiği portlar (varsayılan keşif portu ve iki yedeği) ve geçici
+    # yanıt soketinin bağlandığı adres ("" = tüm arayüzler; testler 127.0.0.1 kullanır)
+    SCAN_PORTS = (DEFAULT_DISCOVERY_PORT, 38522, 38523)
+    SCAN_HOST = ""
 
     def __init__(self):
         """Initialize network discovery"""
@@ -344,6 +350,109 @@ class NetworkDiscovery:
         cleaned = ''.join(ch for ch in value if ch.isprintable()).strip()
         return cleaned[:self.MAX_TEXT_LENGTH] or default
 
+    def _clean_fingerprint(self, value) -> Optional[str]:
+        """Ağdan gelen cihaz kimliği: yalnızca onaltılık metin (küçük harf), uzunluk sınırlı; değilse None."""
+        if not isinstance(value, str):
+            return None
+        cleaned = value.strip().lower()
+        if not cleaned or len(cleaned) > self.MAX_FINGERPRINT_LENGTH:
+            return None
+        if any(ch not in "0123456789abcdef" for ch in cleaned):
+            return None
+        return cleaned
+
+    def _remember_fingerprint(self, device: Device, data: dict) -> None:
+        fingerprint = self._clean_fingerprint(data.get('fingerprint'))
+        if fingerprint:
+            device.fingerprint = fingerprint
+
+    def scan(self, timeout: float = 3.0, unicast: Iterable[str] = (),
+             found: Optional[Callable[[Device], bool]] = None, broadcast: bool = True,
+             farewell: bool = False) -> List[Device]:
+        """Tek seferlik keşif (komut satırı): geçici bir UDP portundan DISCOVER gönderir ve yanıtları `timeout`
+        saniye toplar; `found(cihaz)` True dönerse erken biter. Bulunan cihazların listesini döndürür.
+
+        Penceredeki sürekli keşiften farkları: keşif portu (38521) bağlanmaz, yani sonradan açılan pencere kendi
+        portunu alır; gelen DISCOVER'lara yanıt verilmez. DISCOVER bu PC'yi diğer cihazlara "çevrimiçi" duyurur:
+        `farewell=True` (pencereli program bu PC'de açık değilken) taramanın sonunda aynı hedeflere veda (GOODBYE)
+        gönderilir, yani bu PC alamayacakken ağdakilerin listesinde çevrimiçi kalmaz. Pencere açıksa veda
+        gönderilmemeli (bu PC listeden düşerdi). Yanıtlar pencereninkiyle aynı yoldan (`_handle_discover_response`:
+        doğrulama, ad temizliği, cihaz sınırları) işlenir. `unicast`: yayının ulaşmadığı ağlar için ayrıca tek
+        tek sorulacak IP adresleri (ör. güvenilen cihazların son adresleri). `broadcast=False`: yalnızca bu adresler
+        sorulur (adres belliyken bütün ağa yayın yapılmaz).
+        """
+        sock = self._open_socket(0, self.SCAN_HOST)
+        try:
+            sock.settimeout(0.2)
+            reply_port = sock.getsockname()[1]
+            device_name = self.config.get('general', 'device_name', get_hostname())
+            port = self.config.get('transfer', 'port', DEFAULT_TRANSFER_PORT)
+            message = Protocol.create_discover_message(
+                device_name, get_hostname(), port,
+                instance_id=self._instance_id,
+                fingerprint=self._local_fingerprint,
+                discovery_port=reply_port,
+            )
+            packet = json.dumps(message).encode('utf-8')
+            targets: List[str] = []
+            everyone = list(self._broadcast_targets()) if broadcast else []
+            for target in everyone + [ip for ip in unicast if isinstance(ip, str) and ip]:
+                if target not in targets:
+                    targets.append(target)
+
+            def send_round() -> None:
+                for target in targets:
+                    for port_number in self.SCAN_PORTS:
+                        try:
+                            sock.sendto(packet, (target, port_number))
+                        except OSError:
+                            continue
+
+            started = time.monotonic()
+            deadline = started + max(0.0, float(timeout))
+            send_round()
+            resent = False
+            while time.monotonic() < deadline:
+                if not resent and time.monotonic() - started >= 0.15:
+                    send_round()  # pencerenin açılıştaki çift paketi gibi: Wi-Fi'da tek paket kaybolabilir
+                    resent = True
+                try:
+                    raw, address = sock.recvfrom(4096)
+                except socket.timeout:
+                    continue
+                except ConnectionResetError:
+                    continue
+                if address[0] in self._local_ips:
+                    continue
+                try:
+                    msg_type, msg_data = Protocol.parse_message(json.loads(raw.decode('utf-8')))
+                except Exception:
+                    continue  # kimliksiz/bozuk paket
+                if not isinstance(msg_data, dict) or msg_type != MessageType.DISCOVER_RESPONSE:
+                    continue
+                if self._is_self(msg_data, address[0]):
+                    continue
+                self._handle_discover_response(msg_data, address[0])
+                if found is not None:
+                    with self.devices_lock:
+                        matches = [device for device in self.devices.values() if found(device)]
+                    if matches:
+                        break
+            if farewell:
+                goodbye = json.dumps(Protocol.create_goodbye_message(
+                    device_name, get_hostname(), port, instance_id=self._instance_id,
+                )).encode('utf-8')
+                for target in targets:
+                    for port_number in self.SCAN_PORTS:
+                        try:
+                            sock.sendto(goodbye, (target, port_number))
+                        except OSError:
+                            continue
+        finally:
+            sock.close()
+        with self.devices_lock:
+            return list(self.devices.values())
+
     def _can_add_device(self, ip: str) -> bool:
         """Yeni (kimliksiz) cihaz eklenebilir mi: toplam ve IP başına üst sınır. devices_lock altında çağrılır."""
         if len(self.devices) >= self.MAX_DEVICES:
@@ -372,6 +481,7 @@ class NetworkDiscovery:
                 device = self.devices[device_key]
                 was_offline = not device.is_online
                 device.update_last_seen()
+                self._remember_fingerprint(device, data)
                 if was_offline and self.on_device_found:
                     self.on_device_found(device)
 
@@ -393,6 +503,7 @@ class NetworkDiscovery:
 
                 # Create new device
                 device = Device(ip, port, device_name, hostname)
+                self._remember_fingerprint(device, data)
 
                 # Load favorite status from database
                 try:
@@ -437,6 +548,7 @@ class NetworkDiscovery:
                     self.logger.warning(f"Cihaz sınırı aşıldı; {ip}:{port} yanıtı yok sayıldı")
                     return
                 device = Device(ip, port, device_name, hostname)
+                self._remember_fingerprint(device, data)
                 
                 # Load favorite status from database
                 try:
@@ -464,6 +576,7 @@ class NetworkDiscovery:
                     device.name = device_name
                 if hostname and hostname != "Unknown":
                     device.hostname = hostname
+                self._remember_fingerprint(device, data)
                 device.update_last_seen()
                 if was_offline and self.on_device_found:
                     self.on_device_found(device)

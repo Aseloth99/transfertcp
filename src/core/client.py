@@ -1,6 +1,7 @@
 """TCP Client for sending files"""
 
 import hashlib
+import select
 import socket
 import ssl
 import os
@@ -15,9 +16,14 @@ from collections import deque
 
 
 from .crypto import (
+    TrustStoreUnavailable,
+    confirm_trusted_peer,
     evaluate_peer,
+    find_trusted,
+    fingerprint_from_socket,
     get_local_fingerprint,
     is_encryption_enabled,
+    repin_device,
     trust_device,
     wrap_client_socket,
 )
@@ -72,6 +78,128 @@ class TextNotConfirmed(Exception):
 
 class TextSendError(Exception):
     """Metin gönderilemedi; `str(hata)` kullanıcıya dönük (Türkçe çekirdek) metindir, arayüz dilinde gösterilir."""
+
+
+IDENTITY_CHANGED_TEXT = ("Cihaz kimliği değişti. Bu bir güvenlik uyarısı olabilir; "
+                         "alıcı TransferTCP'yi yeniden kurduysa Ayarlar'dan güvenilen cihazları temizleyin.")
+CERT_PROMPT_TIMEOUT = 30 * 60.0  # pencere: sertifika değişikliği sorusu en çok bu kadar beklenir (sn); sonra "hayır"
+CERT_DECLINE_MEMORY = 60.0  # "hayır" denen sertifika bu kadar sn (her denemede yenilenir) yeniden sorulmaz
+
+
+class PeerIdentityMismatch(Exception):
+    """Alıcı beklenen (önceden güvenilen) cihaz değil (komut satırı). `reason`: "claim" (bildirdiği kimlik
+    beklenenlerden değil ya da hiç bildirmedi), "certificate" (TLS sertifikası sabitlenenden farklı),
+    "not_trusted" (kimlik artık güvenilenlerde yok) ya da "not_pinned" (kayıtta sabit sertifika yok ve --pin
+    verilmedi: kimlik doğrulanamaz).
+
+    Kalıcıdır, yeniden denenmez; hiçbir şey gönderilmeden ve alıcı güvenilenlere eklenmeden bağlantı kapanır.
+    """
+
+    def __init__(self, peer_fingerprint: Optional[str] = None, reason: str = "claim"):
+        self.peer_fingerprint = peer_fingerprint
+        self.reason = reason
+        super().__init__("Cihaz kimliği değişti: alıcı, güvenilen cihaz değil.")
+
+
+class SendCancelled(Exception):
+    """Gönderim, alıcının yanıtı beklenirken iptal edildi (kullanıcı ya da komut satırının zaman aşımı/Ctrl+C)."""
+
+    def __init__(self):
+        super().__init__("Gönderim iptal edildi")
+
+
+class EncryptionRequired(Exception):
+    """Komut satırı yalnızca TLS ile gönderir (alıcının kimliği sertifikasıyla doğrulanır); alıcı şifreli
+    bağlantıyı kabul etmedi. Kalıcıdır, yeniden denenmez; hiçbir şey gönderilmez."""
+
+    def __init__(self):
+        super().__init__("Alıcı şifreli bağlantıyı kabul etmedi; komut satırı yalnızca şifreli gönderir.")
+
+
+class PinnedPeerNotEncrypted(Exception):
+    """Pencere: alıcının sertifikası sabitlenmiş (kimliği şifreli oturumda doğrulanmıştı) ama bu oturum şifresiz
+    (karşı taraf şifrelemeyi kabul etmedi ya da bu PC'de şifreleme kapalı): sabit sertifika denetlenemez, gönderilmez.
+    Kalıcıdır, yeniden denenmez."""
+
+    MESSAGE = "Bu cihaz şifreli bağlantıyla doğrulanmıştı; şifreleme kapalı olduğu için gönderilmedi."
+
+    def __init__(self):
+        super().__init__(self.MESSAGE)
+
+
+class CertificateChangeDeclined(Exception):
+    """Pencere: güvenilen cihazın sertifikası değişti ve kullanıcı yeni sertifikaya güvenmedi (ya da soru
+    yanıtlanmadı). Dosya gönderimi iptal edilir, metin gönderilmez; yeniden denenmez."""
+
+    MESSAGE = "Sertifikası değişen cihaza gönderilmedi."
+
+    def __init__(self):
+        super().__init__(self.MESSAGE)
+
+
+class CertificateChangeRequest:
+    """Gönderim iş parçacığından arayüze: güvenilen cihazın sabitlenmiş sertifikası değişti, yeni sertifikaya güvenilip
+    gönderime devam edilsin mi? Arayüz (GUI iş parçacığında) `answer(evet_mi)` çağırır. Evet: YALNIZCA bu kaydın
+    sertifikası yenisiyle değiştirilir (`repin_device`). Aynı cihaz + sertifika için bekleyen bütün gönderimler aynı
+    soruyu paylaşır (klasördeki her dosya ayrı sorulmaz)."""
+
+    def __init__(self, fingerprint: str, cert_sha256: str, device_name: str, ip: str,
+                 on_answer: Optional[Callable[["CertificateChangeRequest"], None]] = None):
+        self.fingerprint = (fingerprint or "").lower()
+        self.cert_sha256 = (cert_sha256 or "").lower()
+        self.device_name = device_name or ip
+        self.ip = ip
+        self.event = threading.Event()
+        self.approved = False
+        self.repinned = False
+        self._on_answer = on_answer
+        self._lock = threading.Lock()
+        self._answered = False
+
+    @property
+    def key(self) -> tuple:
+        return self.fingerprint, self.cert_sha256
+
+    def answer(self, approved: bool) -> None:
+        with self._lock:
+            if self._answered:
+                return
+            self._answered = True
+        self.approved = bool(approved)
+        if self.approved:
+            try:
+                self.repinned = repin_device(self.fingerprint, self.cert_sha256)
+            except Exception:  # noqa: BLE001 - yazılamadıysa bu oturum yine sürer (bkz. TCPClient._certificate_answered)
+                self.repinned = False
+        try:
+            if self._on_answer is not None:
+                self._on_answer(self)
+        finally:
+            self.event.set()
+
+
+class SendFailure:
+    """Başarısız gönderimin özeti (komut satırı hata kodunu buradan çıkarır). İstisnanın kendisi tutulmaz: geri
+    izleme (traceback) ve onun çerçeveleri transfer nesnesiyle birlikte bellekte kalmasın."""
+
+    __slots__ = ("kind", "text", "os_category", "reason", "peer_fingerprint")
+
+    def __init__(self, kind: type, text: str, os_category: Optional[str] = None, reason: Optional[str] = None,
+                 peer_fingerprint: Optional[str] = None):
+        self.kind, self.text, self.os_category, self.reason = kind, text, os_category, reason
+        self.peer_fingerprint = peer_fingerprint
+
+    @classmethod
+    def from_error(cls, error: BaseException) -> "SendFailure":
+        try:
+            category = classify_os_error(error)
+        except Exception:
+            category = None
+        return cls(type(error), str(error), category, getattr(error, "reason", None),
+                   getattr(error, "peer_fingerprint", None))
+
+    def is_a(self, kind: type) -> bool:
+        return issubclass(self.kind, kind)
 
 
 class _ChunkReader(threading.Thread):
@@ -197,8 +325,19 @@ class TCPClient:
         # Callbacks
         self.on_transfer_started: Optional[Callable] = None
         self.on_transfer_complete: Optional[Callable] = None
+        # Pencere: sabitlenmiş sertifika değişti -> kullanıcıya sor (gönderim iş parçacığından çağrılır; arayüz
+        # `request.answer(...)` ile yanıtlar). None ise sorulmaz, "Cihaz kimliği değişti" hatası verilir.
+        self.on_certificate_changed: Optional[Callable[[CertificateChangeRequest], None]] = None
+        self._cert_lock = threading.Lock()
+        self._cert_requests: dict = {}   # (kimlik, sertifika) -> bekleyen soru
+        self._cert_declined: dict = {}   # (kimlik, sertifika) -> "hayır" kararının geçerli olduğu son an (monotonic)
+        self._cert_approved: set = set()  # onaylandı ama kayda yazılamadı (bu süreç boyunca yeniden sorulmaz)
 
     
+    def active_send_count(self) -> int:
+        """Henüz bitmemiş gönderim iş parçacıklarının sayısı (komut satırı iptalde bunların bitmesini bekler)."""
+        return len(self._active_sends)
+
     def send_file(self, transfer: Transfer) -> bool:
         """
         Send a file to remote device
@@ -231,8 +370,11 @@ class TCPClient:
             return False
         if isinstance(error, (NameError, TypeError, AttributeError)):
             return False
-        # Alıcının bildirdiği hata veya onaysız tamamlanma kalıcıdır (aynı sonucu tekrar alırız)
-        if isinstance(error, (ReceiverReportedError, CompletionNotConfirmed)):
+        # Alıcının bildirdiği hata, onaysız tamamlanma ve kimlik/şifreleme reddi kalıcıdır (aynı sonucu tekrar alırız).
+        # Okunamayan güven deposu (TrustStoreUnavailable) geçicidir (kilit): yeniden denenir.
+        if isinstance(error, (ReceiverReportedError, CompletionNotConfirmed, PeerIdentityMismatch,
+                              EncryptionRequired, PinnedPeerNotEncrypted, CertificateChangeDeclined,
+                              SendCancelled)):
             return False
         message = str(error)
         fatal = (
@@ -262,6 +404,14 @@ class TCPClient:
             return "Karşı cihazdaki TransferTCP metin almayı bilmiyor; önce onu güncelleyin."
         if isinstance(error, TextNotConfirmed):
             return "Alıcıdan onay gelmedi; metin ulaşmamış olabilir."
+        if isinstance(error, EncryptionRequired):
+            return "Alıcı şifreli bağlantıyı kabul etmedi; komut satırı yalnızca şifreli gönderir."
+        if isinstance(error, TrustStoreUnavailable):
+            return "Güvenilen cihaz listesi okunamadı."
+        if isinstance(error, PinnedPeerNotEncrypted):
+            return "Bu cihaz şifreli bağlantıyla doğrulanmıştı; şifreleme kapalı olduğu için gönderilmedi."
+        if isinstance(error, CertificateChangeDeclined):
+            return "Sertifikası değişen cihaza gönderilmedi."
         if isinstance(error, CompletionNotConfirmed):
             return ("Alıcıdan tamamlanma onayı alınamadı. Dosya karşıya ulaşmış olabilir; "
                     "lütfen alıcı cihazı kontrol edin.")
@@ -314,6 +464,7 @@ class TCPClient:
         self.logger.error(f"{transfer.filename}: son deneme tanısı: {self._diag_text(transfer)}")
         if transfer.status == TransferStatus.CANCELLED:
             return
+        transfer.failure = SendFailure.from_error(error)  # komut satırı hata kodunu buradan çıkarır
         self.transfer_manager.complete_transfer(
             transfer.transfer_id,
             success=False,
@@ -373,7 +524,8 @@ class TCPClient:
                         return
                     transfer.retry_attempt = attempt
                     if delay:
-                        transfer.status = TransferStatus.CONNECTING
+                        if not transfer.advance(TransferStatus.CONNECTING):
+                            return
                         self.logger.warning(
                             f"{transfer.filename}: bağlantı koptu, {delay}s sonra deneme "
                             f"{attempt}/{len(self._retry_delays)}"
@@ -400,14 +552,37 @@ class TCPClient:
 
 
     def _open_session(self, ip: str, port: int, trust_name: str,
-                      diag: Optional["SendAttemptDiag"] = None):
+                      diag: Optional["SendAttemptDiag"] = None,
+                      expected_fingerprints: Optional[frozenset] = None,
+                      session: Optional[dict] = None,
+                      allow_pin: bool = False):
         """Bağlan, el sıkış, (iki taraf destekliyorsa) TLS'e geç ve alıcının kimliğini denetle.
 
         Dosya ve metin gönderimi aynı yolu kullanır. (soket, ortak özellikler) döner; bir adım başarısız olursa
         soket kapatılır ve istisna aynen yükselir (mesajlar `_user_error` ile kullanıcı metnine çevrilir).
+
+        Pencere: alıcı ilk görüşte güvenilir; ilk TLS oturumunda sunduğu sertifika güvenilen kayda sabitlenir.
+        Sertifikası sabitlenmiş cihaza şifresiz gönderilmez (`PinnedPeerNotEncrypted`). Sonraki bir oturumda farklı
+        sertifika gelirse kullanıcıya sorulur (`on_certificate_changed`, arayüz iş parçacığında): evet ise yalnızca o
+        kaydın sertifikası değişir ve gönderim sürer, hayır ise `CertificateChangeDeclined`.
+
+        `expected_fingerprints` verilirse (komut satırı) daha sıkı ve hiç sormaz: TLS zorunludur
+        (`EncryptionRequired`), alıcının bildirdiği kimlik bu kümeden olmalı ve sunduğu sertifika o kimliğin
+        sabitlenmiş sertifikasıyla aynı olmalıdır; değilse `PeerIdentityMismatch` yükselir ve hiçbir şey gönderilmez.
+        Sabit sertifika yoksa da gönderilmez (`PeerIdentityMismatch`, reason "not_pinned"); yalnızca `allow_pin`
+        (--pin) ile sunulan sertifika sabitlenir (`session["pinned_now"]`). Güvenilenlere yeni kayıt eklenmez, cihaz
+        adı değişmez.
+
+        `session` (sözlük): açılan soket (`socket`; kesmede bloke iş parçacığını çözmek için) ile doğrulanan
+        kimlik (`fingerprint`, `cert_sha256`, `pinned_now`) buraya yazılır; `session["should_stop"]` (çağrılabilir)
+        doğru dönerse alıcının yanıtı (ya da kullanıcının sertifika yanıtı) beklenirken `SendCancelled` yükselir.
         """
         diag = diag if diag is not None else SendAttemptDiag()
+        session = session if session is not None else {}
+        strict = expected_fingerprints is not None
+        allowed = frozenset(str(fp).lower() for fp in (expected_fingerprints or ()))
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        session["socket"] = sock
         try:
             sock.settimeout(CONNECT_TIMEOUT)  # Hızlı LAN bağlantı zaman aşımı: 21 sn Windows takılmasını önler
             self.logger.info(f"Connecting to {ip}:{port}")
@@ -419,7 +594,7 @@ class TCPClient:
             # Send handshake with encryption capabilities (STARTTLS negotiation)
             device_name = self.config.get('general', 'device_name', get_hostname())
             hostname = get_hostname()
-            supports_enc = is_encryption_enabled()
+            supports_enc = True if strict else is_encryption_enabled()
             local_fp = get_local_fingerprint()
 
             handshake = Protocol.create_handshake(
@@ -432,7 +607,9 @@ class TCPClient:
             )
             self._send_message(sock, handshake)
 
-            # Wait for handshake ack
+            # Wait for handshake ack (alıcı kullanıcısına onay sorabilir: beklerken iptal hemen fark edilir)
+            if not self._wait_readable(sock, session.get("should_stop")):
+                raise SendCancelled()
             response = self._receive_message(sock)
             if not response:
                 raise Exception("El sıkışma yanıtı alınamadı")
@@ -445,30 +622,61 @@ class TCPClient:
             if not Protocol.is_compatible_version(response):
                 raise Exception("Transfer reddedildi: unsupported_version")
 
+            peer_claim = str(data.get('fingerprint') or '').lower()
+            remote_supports_enc = bool(data.get('supports_encryption', False))
+            if strict:
+                if peer_claim not in allowed:
+                    raise PeerIdentityMismatch(peer_claim or None, "claim")
+                if not remote_supports_enc:
+                    raise EncryptionRequired()
+
             # Karşı taraf proto/features ilan etmiyorsa (eski sürüm) boş küme: eski davranış
             features = Protocol.negotiate_features(data)
             self.logger.info(f"Peer proto={data.get('proto', 1)}, features={sorted(features)}")
 
-            remote_supports_enc = bool(data.get('supports_encryption', False))
             use_tls = supports_enc and remote_supports_enc
             diag.stage = "tls" if use_tls else "plain"
             if use_tls:
                 sock = wrap_client_socket(sock)
+                session["socket"] = sock
                 configure_socket(sock, TRANSFER_TIMEOUT)
                 self.logger.info("TLS 1.3 session established")
             else:
                 configure_socket(sock, TRANSFER_TIMEOUT)
                 self.logger.info("Transferring over plain TCP (remote device does not support TLS or encryption disabled)")
 
-            peer_fp = data.get('fingerprint')
-            if peer_fp:
-                status, _previous = evaluate_peer(peer_fp, ip)
+            cert = (fingerprint_from_socket(sock) or "").lower() if use_tls else ""
+            if strict:
+                if not cert:
+                    raise PeerIdentityMismatch(peer_claim, "certificate")
+                verdict = confirm_trusted_peer(peer_claim, cert, ip, allow_pin=allow_pin)
+                if verdict == "mismatch":
+                    self.logger.warning(f"{ip}: TLS sertifikası sabitlenenden farklı; gönderilmedi")
+                    raise PeerIdentityMismatch(peer_claim, "certificate")
+                if verdict == "missing":
+                    raise PeerIdentityMismatch(peer_claim, "not_trusted")
+                if verdict == "not_pinned":
+                    self.logger.warning(f"{ip}: güvenilen cihazın sabit sertifikası yok (--pin verilmedi); gönderilmedi")
+                    raise PeerIdentityMismatch(peer_claim, "not_pinned")
+                session.update(fingerprint=peer_claim, cert_sha256=cert, pinned_now=verdict == "pinned")
+                return sock, features
+
+            if peer_claim:
+                status, _previous = evaluate_peer(peer_claim, ip)
                 if status == "mismatch":
-                    raise Exception(
-                        "Cihaz kimliği değişti. Bu bir güvenlik uyarısı olabilir; "
-                        "alıcı TransferTCP'yi yeniden kurduysa Ayarlar'dan güvenilen cihazları temizleyin."
-                    )
-                trust_device(peer_fp, trust_name or ip, ip)
+                    raise Exception(IDENTITY_CHANGED_TEXT)
+                # Sıkı okuma: kilitli dosya "kayıt yok" sanılıp sabit sertifika denetimi atlanmasın (geçici; yeniden denenir)
+                record = find_trusted(peer_claim, strict=True)
+                pinned = str((record or {}).get("cert_sha256") or "").lower()
+                if pinned and not use_tls:
+                    self.logger.warning(f"{ip}: sertifikası sabitlenmiş cihaz şifresiz oturum açtı; gönderilmedi")
+                    raise PinnedPeerNotEncrypted()
+                if pinned and pinned != cert:
+                    if not cert:
+                        raise Exception(IDENTITY_CHANGED_TEXT)
+                    self._confirm_certificate_change(peer_claim, cert, trust_name or ip, ip,
+                                                     session.get("should_stop"))
+                trust_device(peer_claim, trust_name or ip, ip, cert_sha256=cert or None)
             return sock, features
         except BaseException:
             try:
@@ -477,11 +685,102 @@ class TCPClient:
                 pass
             raise
 
-    def send_text(self, ip: str, port: int, device_name: str, text: str) -> str:
+    def _confirm_certificate_change(self, fingerprint: str, cert: str, device_name: str, ip: str,
+                                    should_stop: Optional[Callable[[], bool]] = None) -> None:
+        """Pencere: sabitlenmiş sertifika değişti. Kullanıcıya sorar ve yanıtı bekler; onaylanırsa döner.
+
+        Aynı (kimlik, sertifika) için bekleyen gönderimler tek soruyu paylaşır; "hayır" `CERT_DECLINE_MEMORY` sn
+        hatırlanır (klasörün kalan dosyaları yeniden sormadan iptal olur). Hayır / yanıtsız: `CertificateChangeDeclined`;
+        beklerken gönderim iptal edilirse `SendCancelled`; soracak arayüz yoksa "Cihaz kimliği değişti" hatası."""
+        key = ((fingerprint or "").lower(), (cert or "").lower())
+        callback = self.on_certificate_changed
+        with self._cert_lock:
+            if key in self._cert_approved:
+                return
+            until = self._cert_declined.get(key)
+            if until is not None and time.monotonic() < until:
+                raise CertificateChangeDeclined()  # süreyi uzatmaz: yanlışlıkla "hayır" diyen 60 sn sonra yeniden sorulur
+            if callback is None:
+                self.logger.warning(f"{ip}: TLS sertifikası sabitlenenden farklı; soracak arayüz yok, gönderilmedi")
+                raise Exception(IDENTITY_CHANGED_TEXT)
+            request = self._cert_requests.get(key)
+            owner = request is None
+            if owner:
+                request = CertificateChangeRequest(key[0], key[1], device_name, ip, on_answer=self._certificate_answered)
+                self._cert_requests[key] = request
+        if owner:
+            self.logger.warning(f"{ip}: TLS sertifikası sabitlenenden farklı; kullanıcıya soruluyor")
+            try:
+                callback(request)
+            except Exception as error:  # noqa: BLE001 - sorulamadıysa "hayır"
+                self.logger.error(f"Sertifika değişikliği sorulamadı: {error}")
+                request.answer(False)
+        deadline = time.monotonic() + CERT_PROMPT_TIMEOUT
+        while not request.event.wait(0.25):
+            if should_stop is not None and should_stop():
+                raise SendCancelled()
+            if time.monotonic() >= deadline:
+                self.logger.warning(f"{ip}: sertifika değişikliği sorusu yanıtlanmadı; gönderilmedi")
+                with self._cert_lock:
+                    self._cert_declined[key] = time.monotonic() + CERT_DECLINE_MEMORY
+                raise CertificateChangeDeclined()
+        if not request.approved:
+            raise CertificateChangeDeclined()
+        self.logger.info(f"{ip}: yeni sertifika kullanıcı onayıyla kabul edildi")
+
+    def _certificate_answered(self, request: CertificateChangeRequest) -> None:
+        """Sertifika sorusu yanıtlandı (arayüz iş parçacığında): bekleyen soru kaldırılır, karar hatırlanır."""
+        with self._cert_lock:
+            if self._cert_requests.get(request.key) is request:
+                del self._cert_requests[request.key]
+            if request.approved:
+                self._cert_declined.pop(request.key, None)
+                if not request.repinned:  # kayda yazılamadı: bu süreçte aynı sertifika yeniden sorulmasın
+                    self._cert_approved.add(request.key)
+            else:
+                self._cert_declined[request.key] = time.monotonic() + CERT_DECLINE_MEMORY
+
+    def verify_identity(self, ip: str, port: int, allowed: frozenset, allow_pin: bool = False) -> dict:
+        """Komut satırı: yalnızca bağlanıp alıcının kimliğini doğrular (TLS + sabitlenmiş sertifika), hiçbir şey
+        göndermeden kapatır. Doğrulanan kimliği döndürür (`fingerprint`, `cert_sha256`, `pinned_now`)."""
+        session: dict = {}
+        sock, _features = self._open_session(ip, port, "", expected_fingerprints=frozenset(allowed), session=session,
+                                             allow_pin=allow_pin)
+        try:
+            sock.close()
+        except OSError:
+            pass
+        session.pop("socket", None)
+        return session
+
+    def is_sending(self, transfer_id: str) -> bool:
+        """Bu aktarımın gönderim iş parçacığı hâlâ çalışıyor mu?"""
+        return transfer_id in self._active_sends
+
+    @staticmethod
+    def abort(target) -> bool:
+        """Kesmede (komut satırı) iptal edilmiş ama bloke kalmış gönderimin soketini işletim sistemi düzeyinde
+        kapatır: bekleyen okuma/yazma hemen döner ve iş parçacığı biter. `target`: aktarım ya da `send_text`e
+        verilen oturum sözlüğü. Soketin TLS durumuna dokunulmaz (o nesneyi kullanan iş parçacığıyla yarışmamak
+        için `socket.socket.shutdown`); alıcıya iptal iletisini gönderim iş parçacığı kendisi yollar."""
+        session = target if isinstance(target, dict) else (getattr(target, "session", None) or {})
+        sock = session.get("socket")
+        if sock is None:
+            return False
+        try:
+            socket.socket.shutdown(sock, socket.SHUT_RDWR)
+            return True
+        except OSError:
+            return False
+
+    def send_text(self, ip: str, port: int, device_name: str, text: str,
+                  expected_fingerprints: Optional[frozenset] = None, session: Optional[dict] = None,
+                  allow_pin: bool = False) -> str:
         """Kısa metni/bağlantıyı karşıya iletir ve alındı onayını bekler (tek deneme, çağıran iş parçacığında).
 
         Başarıda ileti kimliğini döner. Hata olursa `TextSendError` yükselir; `str(hata)` kullanıcıya dönük metindir.
         Onay gelmezse hata sayılır (metin karşıya ulaşmış olabilir; kullanıcı isterse yeniden gönderir).
+        `expected_fingerprints` / `session` / `allow_pin`: bkz. `_open_session` (komut satırı).
         """
         problem = Protocol.validate_text_message({'message_id': 'x', 'text': text})
         if problem:
@@ -489,10 +788,13 @@ class TCPClient:
         message_id = uuid.uuid4().hex
         sock = None
         try:
-            sock, features = self._open_session(ip, port, device_name)
+            sock, features = self._open_session(ip, port, device_name, expected_fingerprints=expected_fingerprints,
+                                                session=session, allow_pin=allow_pin)
             if Protocol.FEATURE_TEXT not in features:
                 raise TextNotSupported()
             self._send_message(sock, Protocol.create_text_message(message_id, text))
+            if not self._wait_readable(sock, (session or {}).get("should_stop")):
+                raise SendCancelled()
             response = self._receive_message(sock)
             if not response:
                 raise TextNotConfirmed()
@@ -519,18 +821,36 @@ class TCPClient:
         transfer._attempt_diag = diag  # kopmada günlüğe yazılacak tanı (bkz. _diag_text)
         sock = None
         reader: Optional[_ChunkReader] = None
+        session = transfer.session = {"should_stop": lambda: transfer.status == TransferStatus.CANCELLED}
         try:
-            transfer.status = TransferStatus.CONNECTING
+            # İptal (kullanıcı, komut satırının zaman aşımı/Ctrl+C) başka iş parçacığından gelir: ezilmemeli
+            if not transfer.advance(TransferStatus.CONNECTING):
+                return
             transfer.bytes_transferred = 0
             transfer.speed = 0.0
 
             target_port = getattr(transfer, "device_port", None) or self.config.get('transfer', 'port', DEFAULT_TRANSFER_PORT)
-            sock, features = self._open_session(
-                transfer.device_ip, target_port, transfer.device_name or transfer.device_ip, diag
-            )
+            try:
+                sock, features = self._open_session(
+                    transfer.device_ip, target_port, transfer.device_name or transfer.device_ip, diag,
+                    expected_fingerprints=getattr(transfer, "expected_fingerprints", None),
+                    session=session,
+                    allow_pin=bool(getattr(transfer, "allow_pin", False)),
+                )
+            except CertificateChangeDeclined:
+                # Pencere: kullanıcı değişen sertifikaya güvenmedi -> bu gönderim iptal (hiçbir şey gönderilmedi)
+                self.logger.info(f"{transfer.filename}: sertifikası değişen cihaza gönderilmedi (iptal)")
+                self.transfer_manager.cancel_transfer(transfer.transfer_id)
+                return
+            # Önceki bir denemede sabitlendiyse (sonra bağlantı koptu) yeniden denemede doğrulanan sonuç bunu ezmesin
+            transfer.identity_pinned_now = bool(getattr(transfer, "identity_pinned_now", False))
+            transfer.identity_pinned_now |= bool(session.get("pinned_now"))
             use_tls = isinstance(sock, ssl.SSLSocket)
             self.logger.info("Handshake successful")
-            transfer.status = TransferStatus.CONNECTING
+            if not transfer.advance(TransferStatus.CONNECTING):
+                # El sıkışma sürerken iptal edildi: alıcıya dosya bilgisi bile gitmeden bağlantı kapanır
+                self.logger.info(f"Transfer cancelled during the handshake: {transfer.filename}")
+                return
             transfer.checksum = ""
 
             use_sha = Protocol.FEATURE_SHA256 in features
@@ -568,6 +888,9 @@ class TCPClient:
             
             # Wait for file info ack (with better error handling)
             self.logger.info("Waiting for file info acknowledgment...")
+            if not self._wait_readable(sock, session["should_stop"]):
+                self._send_cancel_notice(sock, transfer)
+                return
             response = self._receive_message(sock)
             if not response:
                 raise Exception("Dosya bilgisi yanıtı alınamadı (zaman aşımı veya bağlantı kapandı)")
@@ -711,7 +1034,7 @@ class TCPClient:
 
                     # Wait for chunk ack (with better error handling)
                     try:
-                        response = self._receive_message(sock)
+                        response = self._receive_chunk_ack(sock, transfer)
                         if not response:
                             if transfer.status == TransferStatus.CANCELLED:
                                 break
@@ -721,6 +1044,7 @@ class TCPClient:
                         msg_type, ack_data = Protocol.parse_message(response)
                         if msg_type == MessageType.CANCEL:
                             self.logger.info(f"Transfer cancelled by remote receiver: {transfer.filename}")
+                            transfer.cancelled_by = "receiver"
                             transfer.cancel()
                             self.transfer_manager.complete_transfer(
                                 transfer.transfer_id,
@@ -859,6 +1183,9 @@ class TCPClient:
                 )
                 raise Exception("Ağ bağlantısı koptu")
         finally:
+            # Oturum kaydında yalnızca doğrulanan kimlik kalır (kapanan soket ve iptal denetimi tutulmaz)
+            session.pop("socket", None)
+            session.pop("should_stop", None)
             if reader is not None:
                 reader.stop()
             if sock:
@@ -871,6 +1198,41 @@ class TCPClient:
                 except OSError:
                     pass
     
+    def _receive_chunk_ack(self, sock, transfer: Transfer):
+        """Parça onayını bekler (en çok soketin zaman aşımı kadar). Beklerken aktarım iptal edilirse alıcıya CANCEL
+        gönderir ve None döner: onay vermeyen (takılan) bir alıcıda iptal, uzun zaman aşımını beklemez ve alıcı yarım
+        dosyayı siler. Soketi yalnızca bu iş parçacığı kullanır (TLS nesnesi iş parçacıkları arasında paylaşılmaz)."""
+        if not self._wait_readable(sock, lambda: transfer.status == TransferStatus.CANCELLED):
+            self._send_cancel_notice(sock, transfer)
+            return None
+        return self._receive_message(sock)
+
+    def _send_cancel_notice(self, sock, transfer: Transfer) -> None:
+        try:
+            self._send_message(sock, Protocol.create_cancel(transfer.transfer_id))
+            self.logger.info("Sent cancel notice to receiver (while waiting for its answer)")
+        except Exception as error:
+            self.logger.debug(f"Failed to send cancel notice: {error}")
+
+    @staticmethod
+    def _wait_readable(sock, should_stop: Optional[Callable[[], bool]] = None) -> bool:
+        """Okunacak veri gelene kadar bekler (True); `should_stop()` doğru olursa False döner. En çok soketin zaman
+        aşımı kadar bekler, sonra `socket.timeout` (engelleyici okumayla aynı süre). 0,25 sn'lik adımlarla beklenir:
+        başka iş parçacığından gelen iptal hemen fark edilir (Windows'ta bekleyen okuma, soketi başka iş
+        parçacığından kapatmakla uyanmaz)."""
+        limit = sock.gettimeout()
+        deadline = time.monotonic() + limit if limit else None
+        while True:
+            try:
+                if (hasattr(sock, "pending") and sock.pending()) or select.select([sock], [], [], 0.25)[0]:
+                    return True
+            except (OSError, ValueError):
+                return True  # soket bozuk/kapalı: gerçek hatayı okuma bildirsin
+            if should_stop is not None and should_stop():
+                return False
+            if deadline is not None and time.monotonic() >= deadline:
+                raise socket.timeout("timed out")
+
     def _await_completion(self, sock: socket.socket, transfer: Transfer, strict: bool) -> None:
         """TRANSFER_COMPLETE'ten sonra alıcının nihai yanıtını bekler.
 
@@ -909,6 +1271,7 @@ class TCPClient:
             if msg_type == MessageType.TRANSFER_ERROR:
                 raise ReceiverReportedError(data.get('error'))
             if msg_type == MessageType.CANCEL:
+                transfer.cancelled_by = "receiver"
                 raise ReceiverReportedError("Transfer alıcı tarafından iptal edildi")
             if msg_type in (MessageType.PAUSE, MessageType.RESUME, MessageType.PING, MessageType.PONG):
                 continue

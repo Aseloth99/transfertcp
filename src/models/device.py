@@ -26,6 +26,8 @@ class Device:
         self.is_favorite = False
         self.custom_name: Optional[str] = None
         self.is_manual = False
+        # Keşif yanıtındaki cihaz kimliği (küçük harf onaltılık; bildirmeyen eski sürümde None)
+        self.fingerprint: Optional[str] = None
         
     def __str__(self) -> str:
         """String representation"""

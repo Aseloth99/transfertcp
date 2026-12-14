@@ -111,6 +111,13 @@ _install_registry_guard()
 
 
 def _cleanup() -> None:
+    # Açık SQLite bağlantısı (Windows'ta dosya kilidi) sandbox'ın silinmesini engellemesin
+    database = sys.modules.get("src.models.database")
+    if database is not None and getattr(database, "_db_instance", None) is not None:
+        try:
+            database._db_instance.close()
+        except Exception:
+            pass
     try:
         import logging
         log = logging.getLogger("TransferTCP")
@@ -499,6 +506,15 @@ class RawPeer:
             pass
 
 
+def make_identity(directory: Optional[str] = None) -> tuple:
+    """Başka bir cihazın (ör. kimlik taklitçisinin) kendi TLS sertifikası: (sertifika, anahtar) yolları."""
+    from src.core import crypto
+    base = directory or fresh_dir("identity")
+    cert, key = os.path.join(base, "other.crt"), os.path.join(base, "other.key")
+    crypto._generate_identity(cert, key)
+    return cert, key
+
+
 # --------------------------------------------------------------------------- sahte alici (istemci testleri icin)
 
 class FakeReceiver:
@@ -534,6 +550,31 @@ class FakeReceiver:
             if not size:
                 return None
             return recv_exact(self.sock, struct.unpack("!I", size)[0])
+
+        def start_tls(self, identity: Optional[tuple] = None) -> None:
+            """STARTTLS'in alıcı tarafı (HANDSHAKE_ACK'ten hemen sonra). `identity` = (sertifika, anahtar) yolları;
+            verilmezse bu PC'nin gerçek kimlik sertifikası (sandbox'taki) kullanılır."""
+            import ssl
+            from src.core import crypto
+            if identity is None:
+                self.sock = crypto.wrap_server_socket(self.sock)
+            else:
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                ctx.minimum_version = ctx.maximum_version = ssl.TLSVersion.TLSv1_3
+                ctx.load_cert_chain(certfile=identity[0], keyfile=identity[1])
+                self.sock = ctx.wrap_socket(self.sock, server_side=True)
+            self.sock.settimeout(15)
+
+        def accept_tls(self, fingerprint: Optional[str], features=None, identity: Optional[tuple] = None) -> dict:
+            """El sıkışmayı okur, şifreli oturumu kabul eden onayı (`fingerprint` kimliğiyle) gönderir ve TLS'e geçer.
+            Göndericinin el sıkışma verisini döndürür."""
+            _msg_type, data = self.recv()
+            self.send(self.Protocol.create_handshake_ack(
+                fingerprint, True, self.Protocol.PROTO_VERSION,
+                self.Protocol.LOCAL_FEATURES if features is None else features,
+            ))
+            self.start_tls(identity)
+            return data
 
         def close(self) -> None:
             try:

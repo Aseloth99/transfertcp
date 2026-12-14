@@ -4,7 +4,15 @@ from sys import argv, exit
 import sys
 import os
 from os.path import exists
-from PyQt6.QtWidgets import QApplication
+
+# Komut satırı (--cli; betikler ve yapay zekâ ajanları için): pencere, tepsi, tek kopya kilidi, Katılımsız kurulum ve
+# güncelleme yok; Qt pencere modülleri hiç yüklenmez (bkz. src/cli.py). Bu yüzden PyQt içe aktarımlarından ÖNCE.
+if __name__ == "__main__" and len(argv) > 1 and argv[1] == "--cli":
+    from src import cli as _cli
+
+    exit(_cli.main(argv[2:]))
+
+from PyQt6.QtWidgets import QApplication  # noqa: E402
 
 from src.app import Application
 from src.utils.helpers import get_application_path, get_asset_path

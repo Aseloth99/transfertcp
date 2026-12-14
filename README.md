@@ -80,7 +80,7 @@ python -m pip install -r requirements.txt
 python main.py
 ```
 
-`python main.py --minimized` starts the app hidden in the tray.
+`python main.py --minimized` starts the app hidden in the tray. For scripts, see [Command line](#command-line-for-scripts-and-ai).
 
 ## Usage
 
@@ -120,7 +120,7 @@ The configuration file is `config.json` in the per-user application folder (`%AP
 | Transfers | TCP, port 38520 by default (changeable in Settings). |
 | Discovery | UDP broadcast, port 38521; if it is busy the app falls back to 38522, then 38523. |
 | Encryption | After a JSON handshake that negotiates capabilities, the connection is upgraded to TLS 1.3 when both sides allow it. |
-| Trust | Each device presents a fingerprint, a SHA-256 hash of local hardware and OS identifiers. It is advertised during discovery and shown in the trust dialog. The first contact needs your approval; a device whose identity changes is flagged. |
+| Trust | Each device presents a fingerprint, a SHA-256 hash of local hardware and OS identifiers. It is advertised during discovery and shown in the trust dialog. The first contact needs your approval; a device whose identity changes is flagged. When sending, TransferTCP also remembers a trusted device's TLS certificate from the first encrypted transfer. If a different certificate shows up later, it asks before sending (a reinstall or another Windows account on that PC changes it too), and it never sends to that device without encryption. |
 
 TLS uses a self-signed certificate generated on first run and no certificate authority, so protection rests on you approving the fingerprint the first time. Treat it as a tool for networks you trust. Turning encryption off in Settings sends data in plain TCP.
 
@@ -131,6 +131,31 @@ TLS uses a self-signed certificate generated on first run and no certificate aut
 - With **Install Updates Automatically** the update is installed silently while the app is idle (no active transfers, no open dialog, main window hidden or minimized), and only if the server supplied a checksum. Otherwise the update button opens a dialog with the release notes.
 - In-app installation works for the packaged Windows executable. A copy running from source only reports that an update exists.
 - The server can also publish a one-line notice. It appears at the top of the window and can be dismissed with its close button.
+
+## Command line (for scripts and AI)
+
+`TransferTCP.exe --cli <command> [options]` sends files, folders and text to devices this PC already trusts, and lists devices, without opening a window: no tray icon, no notifications, no update check. It also works while the window is open. From source: `python main.py --cli <command>`.
+
+Every line on stdout is one JSON object: progress lines `{"event":"progress",...}` and, last, exactly one result, `{"ok":true,...}` or `{"ok":false,"error":{"code":"...","message":"..."}}`. Keys are English. Exit codes: `0` success, `1` the job failed, `2` wrong command, option or value. `--result FILE` also writes the result to a JSON file.
+
+| Command | What it does |
+| --- | --- |
+| `devices` | Trusted devices and the devices found on the network now, with `online`, `ip` and `can_send`. `--wait SECONDS` sets the search time (default 3; `0` lists the trusted devices without searching) |
+| `send <file or folder>... --to DEVICE` | Sends files and folders; a folder keeps its own name as the top folder. `--timeout SECONDS` gives up and cancels what is unfinished |
+| `send-text "<text>" --to DEVICE` | Sends a short text or link; `--stdin` reads it from stdin |
+| `status` | This PC's device name, fingerprint, addresses, port, download folder, and whether the window app is running (so it can receive) |
+| `help [command]` | Every command, option and example, as JSON |
+| `version` | The app version |
+
+```powershell
+PS> $r = .\TransferTCP.exe --cli send "D:\Reports" --to Laptop | Select-Object -Last 1 | ConvertFrom-Json
+PS> $r.ok, $r.totals.ok, $r.device.ip
+True
+14
+192.168.1.20
+```
+
+Only devices this PC already trusts can be targets: a device becomes trusted after one transfer in the window, in either direction, once it is accepted. The command line never pairs, accepts or receives; receiving stays in the window. `--to` takes a device name (a name you gave it in the window works too), its `id` from `devices`, or its IP address; `IP:PORT` connects without searching the network, for other subnets or VPNs. The command line sends only over TLS; if the receiver has encryption turned off, nothing is sent and the result reports `encryption_required`. Before anything is sent, the receiver must present the trusted device's identity and the TLS certificate remembered for it; otherwise nothing is sent and the result reports `identity_mismatch`. The command line never asks and never replaces a remembered certificate. A certificate is remembered when you send to that device once from the window. If none is remembered yet, nothing is sent and the result reports `identity_not_pinned`: send to it once from the window, or add `--pin` to trust the certificate it presents now (the result then says `identity_pinned_now: true`). With `IP:PORT` at an address where no trusted device was last seen, only devices with a remembered certificate are accepted, or, with `--pin`, the single trusted device without one. A name you gave a device in the window belongs to its address, as in the window, and is used only if that trusted device answers there. The command line never adds devices to the trusted list. TransferTCP must be running on the receiving computer. Each entry in `files` reports `ok`, `failed` (with `error_code` and `error`) or `cancelled`; while a send runs, `file_progress` lines carry bytes, percentage, speed and remaining time. A dropped connection is retried for about a minute, as in the window. Non-ASCII characters on stdout are written as `\uXXXX` escapes, so Windows PowerShell 5.1 reads them correctly. In `cmd.exe`, use `start /wait` or pipe the output so the shell waits for the result. To stop a send, end the process or press `Ctrl+C` in the terminal: unfinished files are cancelled, the receiver is told, and the result reports `cancelled`. If the receiving computer cancels, the result reports `cancelled_by_receiver` (exit code `1`).
 
 ## Architecture
 
@@ -167,6 +192,7 @@ flowchart LR
 ```text
 main.py                  entry point: single-instance lock, DPI, crash log, start/stop wiring
 src/
+  cli.py                 command line (--cli): devices, send, send-text, status
   app.py                 Application controller: connects core components and GUI
   core/
     discovery.py         UDP presence broadcasts, device table, manual devices
@@ -188,6 +214,7 @@ src/
     remote_notice.py     Server notice parsing
     startup.py           Start at login (Windows Run key; macOS and Linux via autostart_unix.py)
     notify.py            Desktop notifications
+    cli_io.py            --cli plumbing: JSON Lines output, argument parsing, console attach
 tests/                   unittest suite (isolated user folders, loopback sockets, no real registry writes)
 assets/                  Icons and QSS themes (dark, light)
 ```

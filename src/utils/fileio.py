@@ -60,6 +60,23 @@ def restrict_permissions(path: str, mode: int, platform: Optional[str] = None) -
     return True
 
 
+_SHARING_ERRORS = (5, 32)  # Windows: ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION
+
+
+def replace_with_retry(source: str, target: str, attempts: int = 10, delay: float = 0.1) -> None:
+    """`os.replace`; Windows'ta hedef o an başka bir süreçte açıksa (okuyan pencere, antivirüs, yedekleme) kısa
+    aralıklarla yeniden dener. Yine olmazsa son hata yükselir."""
+    for attempt in range(attempts):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError as error:
+            if not is_windows() or getattr(error, "winerror", None) not in _SHARING_ERRORS \
+                    or attempt == attempts - 1:
+                raise
+            time.sleep(delay)
+
+
 def atomic_write_bytes(path: str, payload: bytes, *, mode: Optional[int] = None) -> None:
     """tmp dosyaya yaz + flush + fsync + os.replace (yarım yazılmış hedef bırakmaz).
 
@@ -89,7 +106,7 @@ def atomic_write_bytes(path: str, payload: bytes, *, mode: Optional[int] = None)
                 os.fsync(handle.fileno())
             except OSError:
                 pass
-        os.replace(tmp_path, path)
+        replace_with_retry(tmp_path, path)
     except BaseException:
         try:
             if os.path.exists(tmp_path):

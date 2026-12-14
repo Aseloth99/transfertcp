@@ -95,6 +95,7 @@ class Application(QObject):
     transfer_progress_signal = pyqtSignal(object)  # Transfer
     transfer_complete_signal = pyqtSignal(object)
     approval_requested = pyqtSignal(object)
+    certificate_change_requested = pyqtSignal(object)  # client.CertificateChangeRequest (gönderim iş parçacığından)
     text_received_signal = pyqtSignal(object)  # _TextDelivery (gelen metin + gösterildi mi)
     TEXT_SHOW_WAIT = 5.0  # sunucu iş parçacığı arayüzün metni göstermesini en çok bu kadar bekler
     manual_probe_failed = pyqtSignal(str, int)  # ip, port
@@ -218,6 +219,9 @@ class Application(QObject):
         self.transfer_progress_signal.connect(self._handle_transfer_progress_gui)
         self.transfer_complete_signal.connect(self._handle_transfer_complete_gui)
         self.approval_requested.connect(self._handle_device_approval_gui, Qt.ConnectionType.QueuedConnection)
+        self.certificate_change_requested.connect(
+            self._handle_certificate_change_gui, Qt.ConnectionType.QueuedConnection
+        )
 
         # Discovery callbacks (will emit signals instead of direct GUI updates)
         self.discovery.on_device_found = self._on_device_found_callback
@@ -237,6 +241,7 @@ class Application(QObject):
 
         # Client callbacks (will use signals for thread-safety)
         self.tcp_client.on_transfer_started = self._on_transfer_started
+        self.tcp_client.on_certificate_changed = self._on_certificate_changed_callback
         # Note: on_complete is handled centrally by self.transfer_manager.on_complete
         self.tcp_client.on_transfer_complete = None
 
@@ -549,22 +554,13 @@ class Application(QObject):
         if folder_path and isdir(folder_path):
             import time
             import uuid
-            from src.utils.helpers import scan_folder
-            scanned_files = scan_folder(folder_path)
+            from src.utils.helpers import folder_relative_paths
 
-            # Add folder name to relative paths to preserve root folder structure
+            # Göreli yollar kök klasörün adıyla başlar ("Holiday/image.jpg"); komut satırı da aynı yardımcıyı kullanır
             folder_name = basename(folder_path)
             folder_id = f"{folder_name}_{uuid.uuid4().hex[:8]}"
             folder_key = f"send_{folder_id}"
-            for full_path, rel_path in scanned_files:
-                # Prepend the root folder name to the relative path
-                # e.g. "image.jpg" -> "Holiday/image.jpg"
-                # (kablo biçimi her zaman '/': Linux/macOS'ta '\' dosya adı karakteri olabilir, çevrilmez)
-                if rel_path == '.':
-                    new_rel_path = f"{folder_name}/{basename(full_path)}"
-                else:
-                    new_rel_path = f"{folder_name}/{rel_path}"
-                relative_paths_map[full_path] = new_rel_path
+            relative_paths_map = folder_relative_paths(folder_path)
 
             # Track folder transfer
             self._folder_transfers[folder_key] = {
@@ -1196,6 +1192,36 @@ class Application(QObject):
         box.exec()
         request.approved = bool(box.approved)
         request.event.set()
+
+    def _on_certificate_changed_callback(self, request):
+        """Gönderim iş parçacığından: güvenilen cihazın sertifikası değişti; soru arayüz iş parçacığına iletilir
+        (gönderim iş parçacığı yanıtı `request.event` ile bekler)."""
+        self.certificate_change_requested.emit(request)
+
+    def _handle_certificate_change_gui(self, request):
+        """Güvenilen cihazın sabitlenmiş sertifikası değişti (gönderirken): kullanıcıya uygulamanın kendi soru
+        kutusuyla sorulur. Evet: yalnızca o cihazın kaydındaki sertifika yenisiyle değişir ve gönderim sürer.
+        Hayır (varsayılan; Enter/Esc): o gönderim iptal edilir. Ne olursa olsun yanıt verilir ki gönderim takılmasın."""
+        from src.gui.trust_dialog import ask_confirm
+
+        approved = False
+        try:
+            lang = get_active_language(self.config)
+            try:
+                self._show_window()
+            except Exception:
+                pass
+            approved = ask_confirm(
+                self.window,
+                t("cert_changed_title", lang),
+                t("cert_changed_text", lang).format(name=request.device_name),
+                t("yes", lang),
+                t("no", lang),
+            )
+        except Exception as error:
+            self.logger.error(f"Sertifika değişikliği sorusu gösterilemedi: {error}")
+        finally:
+            request.answer(bool(approved))
 
     def _on_update_check_message(self, level: str, title: str, message: str):
         """Manuel denetim sonucu için pop-up açılmaz: ayarlardaki durum satırı gösterir; burada yalnızca günlüğe yazılır."""

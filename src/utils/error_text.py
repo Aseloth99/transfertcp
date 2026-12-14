@@ -45,6 +45,12 @@ _EXACT_EN: dict[str, str] = {
     "Bağlantı kurulamadı. Alıcı cihazla iletişim sağlanamadı.":
         "Could not connect. Communication with the receiving device failed.",
     "Transfer alıcı tarafından iptal edildi": "The transfer was cancelled by the receiver",
+    "Alıcı şifreli bağlantıyı kabul etmedi; komut satırı yalnızca şifreli gönderir.":
+        "The receiver does not accept an encrypted connection; the command line sends only encrypted.",
+    "Güvenilen cihaz listesi okunamadı.": "The list of trusted devices could not be read.",
+    "Bu cihaz şifreli bağlantıyla doğrulanmıştı; şifreleme kapalı olduğu için gönderilmedi.":
+        "This device was verified over an encrypted connection; nothing was sent because encryption is off.",
+    "Sertifikası değişen cihaza gönderilmedi.": "Nothing was sent to the device whose certificate changed.",
     "El sıkışma yanıtı alınamadı": "No handshake response received",
     "Geçersiz el sıkışma yanıtı": "Invalid handshake response",
     "Dosya bilgisi yanıtı alınamadı (zaman aşımı veya bağlantı kapandı)":

@@ -80,7 +80,7 @@ python -m pip install -r requirements.txt
 python main.py
 ```
 
-`python main.py --minimized` uygulamayı tepside gizli başlatır.
+`python main.py --minimized` uygulamayı tepside gizli başlatır. Betikler için [Komut satırı](#komut-satırı-betikler-ve-yapay-zekâ-için) bölümüne bakın.
 
 ## Kullanım
 
@@ -120,7 +120,7 @@ Yapılandırma dosyası, kullanıcıya özel uygulama klasöründeki `config.jso
 | Aktarım | TCP, varsayılan port 38520 (Ayarlar'dan değiştirilebilir). |
 | Cihaz bulma | UDP yayını, port 38521; meşgulse sırayla 38522 ve 38523'e geçilir. |
 | Şifreleme | Yetenekleri anlaşan bir JSON el sıkışmasından sonra, iki taraf da izin veriyorsa bağlantı TLS 1.3'e yükseltilir. |
-| Güven | Her cihaz bir parmak izi sunar: yerel donanım ve işletim sistemi tanımlayıcılarının SHA-256 özeti. Cihaz bulma sırasında ağda duyurulur ve güven penceresinde gösterilir. İlk temas onayınızı ister; kimliği değişen cihaz uyarılır. |
+| Güven | Her cihaz bir parmak izi sunar: yerel donanım ve işletim sistemi tanımlayıcılarının SHA-256 özeti. Cihaz bulma sırasında ağda duyurulur ve güven penceresinde gösterilir. İlk temas onayınızı ister; kimliği değişen cihaz uyarılır. Gönderirken TransferTCP, güvenilen cihazın TLS sertifikasını ilk şifreli aktarımda hatırlar. Sonra farklı bir sertifika görürse göndermeden önce sorar (o bilgisayarda yeniden kurulum ya da başka bir Windows hesabı da sertifikayı değiştirir) ve o cihaza hiçbir zaman şifresiz göndermez. |
 
 TLS, ilk çalıştırmada üretilen kendinden imzalı bir sertifika kullanır ve bir sertifika otoritesi yoktur; koruma, parmak izini ilk seferde sizin onaylamanıza dayanır. Güvendiğiniz ağlar için bir araç olarak düşünün. Ayarlar'dan şifrelemeyi kapatırsanız veri düz TCP ile gider.
 
@@ -131,6 +131,31 @@ TLS, ilk çalıştırmada üretilen kendinden imzalı bir sertifika kullanır ve
 - **Güncellemeleri Otomatik Kur** açıkken güncelleme, uygulama boştayken (süren aktarım yok, açık pencere ya da diyalog yok, ana pencere gizli ya da simge durumunda) sessizce kurulur ve yalnızca sunucu bir sağlama toplamı verdiyse. Aksi halde güncelleme düğmesi sürüm notlarıyla bir pencere açar.
 - Uygulama içi kurulum, paketlenmiş Windows çalıştırılabilir dosyası için çalışır. Kaynaktan çalışan kopya yalnızca güncelleme olduğunu bildirir.
 - Sunucu ayrıca tek satırlık bir duyuru yayımlayabilir. Pencerenin üstünde görünür ve kapatma düğmesiyle kapatılır.
+
+## Komut satırı (betikler ve yapay zekâ için)
+
+`TransferTCP.exe --cli <komut> [seçenekler]` bu bilgisayarın zaten güvendiği cihazlara dosya, klasör ve metin gönderir ve cihazları listeler; pencere açılmaz, tepsi simgesi, bildirim ve güncelleme denetimi yoktur. Pencere açıkken de çalışır. Kaynaktan: `python main.py --cli <komut>`.
+
+stdout'taki her satır tek bir JSON nesnesidir: ilerleme satırları `{"event":"progress",...}` ve en sonda tek bir sonuç, `{"ok":true,...}` ya da `{"ok":false,"error":{"code":"...","message":"..."}}`. Anahtarlar İngilizcedir. Çıkış kodları: `0` başarılı, `1` iş başarısız, `2` yanlış komut, seçenek ya da değer. `--result DOSYA` sonucu ayrıca bir JSON dosyasına yazar.
+
+| Komut | Ne yapar |
+| --- | --- |
+| `devices` | Güvenilen cihazlar ve şu an ağda bulunan cihazlar; `online`, `ip` ve `can_send` alanlarıyla. `--wait SANİYE` arama süresidir (varsayılan 3; `0` aramadan yalnızca güvenilenleri listeler) |
+| `send <dosya ya da klasör>... --to CİHAZ` | Dosya ve klasör gönderir; klasör kendi adıyla en üst klasör olur. `--timeout SANİYE` sürede bitmeyeni iptal eder |
+| `send-text "<metin>" --to CİHAZ` | Kısa bir metin ya da bağlantı gönderir; `--stdin` metni stdin'den okur |
+| `status` | Bu bilgisayarın cihaz adı, parmak izi, adresleri, portu, indirme klasörü ve pencereli uygulamanın açık olup olmadığı (yani alabilir mi) |
+| `help [komut]` | Tüm komutlar, seçenekler ve örnekler (JSON) |
+| `version` | Uygulama sürümü |
+
+```powershell
+PS> $r = .\TransferTCP.exe --cli send "D:\Raporlar" --to Laptop | Select-Object -Last 1 | ConvertFrom-Json
+PS> $r.ok, $r.totals.ok, $r.device.ip
+True
+14
+192.168.1.20
+```
+
+Yalnızca bu bilgisayarın zaten güvendiği cihazlara gönderilir: bir cihaz, pencerede iki yönden birinde bir kez aktarım yapılıp kabul edilince güvenilir olur. Komut satırı eşleştirme, kabul ve alma yapmaz; alma pencerede kalır. `--to` cihaz adını (pencerede verdiğiniz ad da olur), `devices` çıktısındaki `id` değerini ya da IP adresini alır; `IP:PORT` ağda aramadan doğrudan bağlanır (başka alt ağ ya da VPN için). Komut satırı yalnızca TLS ile gönderir; alıcıda şifreleme kapalıysa hiçbir şey gönderilmez ve sonuç `encryption_required` bildirir. Hiçbir şey gönderilmeden önce alıcı, güvenilen cihazın kimliğini ve o cihaz için hatırlanan TLS sertifikasını sunmalıdır; sunmazsa hiçbir şey gönderilmez ve sonuç `identity_mismatch` bildirir. Komut satırı hiçbir zaman sormaz ve hatırlanan sertifikayı değiştirmez. Sertifika, o cihaza pencereden bir kez gönderdiğinizde hatırlanır. Henüz hatırlanmadıysa hiçbir şey gönderilmez ve sonuç `identity_not_pinned` bildirir: cihaza pencereden bir kez gönderin ya da sunduğu sertifikaya şimdi güvenmek için `--pin` ekleyin (sonuç o zaman `identity_pinned_now: true` der). Hiçbir güvenilen cihazın son görülmediği bir adrese `IP:PORT` ile gönderirken yalnızca sertifikası hatırlanan cihazlar kabul edilir; `--pin` ile de sertifikası hatırlanmayan tek güvenilen cihaz. Pencerede bir cihaza verdiğiniz ad, pencerede olduğu gibi o cihazın adresine aittir; yalnızca o güvenilen cihaz orada yanıt verirse kullanılır. Komut satırı güvenilen cihazlar listesine cihaz eklemez. Alıcı bilgisayarda TransferTCP açık olmalıdır. `files` içindeki her girdi `ok`, `failed` (`error_code` ve `error` ile) ya da `cancelled` bildirir; gönderim sürerken `file_progress` satırları baytı, yüzdeyi, hızı ve kalan süreyi taşır. Kopan bağlantı, pencerede olduğu gibi yaklaşık bir dakika yeniden denenir. stdout'taki ASCII dışı karakterler `\uXXXX` kaçışıyla yazılır; Windows PowerShell 5.1 de doğru okur. `cmd.exe`'de kabuğun sonucu beklemesi için `start /wait` kullanın ya da çıktıyı bir boruya verin. Gönderimi durdurmak için süreci sonlandırın ya da terminalde `Ctrl+C`'ye basın: bitmemiş dosyalar iptal edilir, alıcıya bildirilir ve sonuç `cancelled` bildirir. Alıcı bilgisayar iptal ederse sonuç `cancelled_by_receiver` bildirir (çıkış kodu `1`).
 
 ## Mimari
 
@@ -167,6 +192,7 @@ flowchart LR
 ```text
 main.py                  giriş noktası: tek kopya kilidi, DPI, çökme günlüğü, başlatma/durdurma bağlantıları
 src/
+  cli.py                 komut satırı (--cli): devices, send, send-text, status
   app.py                 Uygulama denetleyicisi: çekirdek bileşenleri ve arayüzü bağlar
   core/
     discovery.py         UDP varlık yayınları, cihaz tablosu, elle eklenen cihazlar
@@ -188,6 +214,7 @@ src/
     remote_notice.py     Sunucu duyurusunun ayrıştırılması
     startup.py           Açılışta başlatma (Windows Run anahtarı; macOS ve Linux autostart_unix.py ile)
     notify.py            Masaüstü bildirimleri
+    cli_io.py            --cli altyapısı: JSON Lines çıktısı, argüman ayrıştırma, konsola bağlanma
 tests/                   unittest paketi (yalıtılmış kullanıcı klasörleri, loopback soketleri, gerçek kayıt defterine yazma yok)
 assets/                  Simgeler ve QSS temaları (koyu, açık)
 ```

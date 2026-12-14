@@ -143,6 +143,10 @@ LOCALES: dict[str, dict[str, str]] = {
         "trust_reject": "Reddet",
         "trust_toast_title": "Gelen Transfer İsteği",
         "trust_timeout": "Cihaz onayı zaman aşımına uğradı.",
+        "cert_changed_title": "Sertifika Değişti",
+        "cert_changed_text": "{name} cihazının sertifikası değişti. Bu, cihazda yeniden kurulum veya farklı bir "
+                             "Windows hesabı olabilir; ya da başka bir cihaz onun gibi davranıyor olabilir. Yeni "
+                             "sertifikaya güvenip göndermeye devam edilsin mi?",
         "eta_seconds": "{n} sn",
         "eta_minutes": "{m} dk {s} sn",
         "eta_hours": "{h} sa {m} dk",
@@ -477,6 +481,10 @@ LOCALES: dict[str, dict[str, str]] = {
         "trust_reject": "Reject",
         "trust_toast_title": "Incoming Transfer Request",
         "trust_timeout": "Device approval timed out.",
+        "cert_changed_title": "Certificate Changed",
+        "cert_changed_text": "The certificate of {name} has changed. This may be a reinstall on that device or a "
+                             "different Windows account, or another device may be pretending to be it. Trust the new "
+                             "certificate and continue sending?",
         "eta_seconds": "{n}s",
         "eta_minutes": "{m}m {s}s",
         "eta_hours": "{h}h {m}m",

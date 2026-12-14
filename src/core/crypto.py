@@ -7,6 +7,7 @@ import json
 import os
 import ssl
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -27,12 +28,20 @@ CERT_DIRNAME = "certs"
 CERT_FILENAME = "identity.crt"
 KEY_FILENAME = "identity.key"
 TRUST_FILENAME = "trusted_devices.json"
+# Listeye yazacak (sıkı) okumada dosya kısa süre kilitliyse (antivirüs, yedekleme, başka bir TransferTCP yazarken)
+# bu aralıklarla yeniden denenir (sn); ancak sonra `TrustStoreUnavailable`.
+STRICT_READ_RETRIES = (0.05, 0.1, 0.2, 0.4)
 
 _identity_lock = threading.Lock()
 _trust_lock = threading.Lock()
 _cached_paths: Optional[Tuple[str, str]] = None
 _cached_fingerprint: Optional[str] = None
 _cached_hardware_id: Optional[str] = None
+
+
+class TrustStoreUnavailable(Exception):
+    """Güvenilen cihaz listesi var ama okunamadı (kilitli, izin yok, bozuk ve yedeklenemedi). Bu durumda listeye
+    yazılmaz: boş sanılıp üzerine kaydedilirse bütün güvenilen cihazlar silinirdi."""
 
 
 class ApprovalRequest:
@@ -376,20 +385,29 @@ def _make_context(server_side: bool) -> ssl.SSLContext:
     return ctx
 
 
+def _handshake(wrapped):
+    """TLS el sıkışması; başarısızsa sarılmış soket kapatılır (soketin tanıtıcısı artık onda: çağıranın elindeki
+    eski soket nesnesini kapatmak onu kapatmaz, sızardı)."""
+    wrapped.settimeout(30)
+    try:
+        wrapped.do_handshake()
+    except BaseException:
+        try:
+            wrapped.close()
+        except OSError:
+            pass
+        raise
+    return wrapped
+
+
 def wrap_server_socket(sock):
     ctx = _make_context(server_side=True)
-    wrapped = ctx.wrap_socket(sock, server_side=True, do_handshake_on_connect=False)
-    wrapped.settimeout(30)
-    wrapped.do_handshake()
-    return wrapped
+    return _handshake(ctx.wrap_socket(sock, server_side=True, do_handshake_on_connect=False))
 
 
 def wrap_client_socket(sock):
     ctx = _make_context(server_side=False)
-    wrapped = ctx.wrap_socket(sock, server_side=False, do_handshake_on_connect=False)
-    wrapped.settimeout(30)
-    wrapped.do_handshake()
-    return wrapped
+    return _handshake(ctx.wrap_socket(sock, server_side=False, do_handshake_on_connect=False))
 
 
 def _trust_path() -> str:
@@ -398,26 +416,54 @@ def _trust_path() -> str:
     return os.path.join(folder, TRUST_FILENAME)
 
 
-def _load_trust() -> Dict[str, Any]:
+def _read_trust_file(path: str) -> Dict[str, Any]:
+    with open(path, "r", encoding="utf-8") as handle:
+        data = json.load(handle)
+    if not isinstance(data, dict) or not isinstance(data.get("devices"), list):
+        raise ValueError("güven deposu beklenen biçimde değil")
+    return data
+
+
+def _is_transient_lock(error: BaseException) -> bool:
+    """Geçici kilit mi: izin hatası (Windows'ta dosya değiştirilirken de bu gelir) ya da paylaşım/kilit ihlali."""
+    return isinstance(error, PermissionError) or getattr(error, "winerror", None) in (32, 33)
+
+
+def _load_trust(strict: bool = False) -> Dict[str, Any]:
+    """Güvenilen cihaz listesi. Dosya yoksa boş liste.
+
+    Okunamazsa (kilitli, izin yok) okuyucular boş liste alır; `strict=True` (listeye yazacak olanlar)
+    `TrustStoreUnavailable` alır: boş sanılan liste kaydedilip güvenilen cihazlar silinmesin. Sıkı okuma, geçici
+    kilitte (izin hatası, paylaşım ihlali) önce `STRICT_READ_RETRIES` aralıklarıyla yeniden dener. Bozuk dosya
+    yedeklenir; yedek alındıysa yeni liste yazılabilir (eski içerik yedekte), alınamadıysa yazılmaz.
+    """
     path = _trust_path()
     if not os.path.isfile(path):
         return {"devices": []}
-    try:
-        with open(path, "r", encoding="utf-8") as handle:
-            data = json.load(handle)
-        if not isinstance(data, dict) or not isinstance(data.get("devices"), list):
-            raise ValueError("güven deposu beklenen biçimde değil")
-        return data
-    except ValueError as corrupt:  # JSONDecodeError / UnicodeDecodeError / biçim hatası
-        # Boş liste dönüp sonraki kayıtta bozuk dosyayı sessizce ezmek yerine yedekle
-        backup = backup_corrupt_file(path)
-        get_logger().error(
-            f"Güvenilen cihaz listesi bozuk ({corrupt}); "
-            f"{'yedeklendi: ' + backup if backup else 'yedeklenemedi'}"
-        )
-        return {"devices": []}
-    except Exception:
-        return {"devices": []}
+    delays = STRICT_READ_RETRIES if strict else ()
+    attempt = 0
+    while True:
+        try:
+            return _read_trust_file(path)
+        except ValueError as corrupt:  # JSONDecodeError / UnicodeDecodeError / biçim hatası
+            # Boş liste dönüp sonraki kayıtta bozuk dosyayı sessizce ezmek yerine yedekle
+            backup = backup_corrupt_file(path)
+            get_logger().error(
+                f"Güvenilen cihaz listesi bozuk ({corrupt}); "
+                f"{'yedeklendi: ' + backup if backup else 'yedeklenemedi'}"
+            )
+            if strict and not backup:
+                raise TrustStoreUnavailable(f"güvenilen cihaz listesi bozuk ve yedeklenemedi: {corrupt}") from None
+            return {"devices": []}
+        except Exception as unreadable:
+            if attempt < len(delays) and _is_transient_lock(unreadable):
+                time.sleep(delays[attempt])
+                attempt += 1
+                continue
+            get_logger().error(f"Güvenilen cihaz listesi okunamadı: {unreadable}")
+            if strict:
+                raise TrustStoreUnavailable(f"güvenilen cihaz listesi okunamadı: {unreadable}") from None
+            return {"devices": []}
 
 
 def _save_trust(data: Dict[str, Any]) -> None:
@@ -425,17 +471,20 @@ def _save_trust(data: Dict[str, Any]) -> None:
     atomic_write_json(_trust_path(), data, mode=PRIVATE_FILE_MODE)
 
 
-def list_trusted_devices() -> List[Dict[str, Any]]:
+def list_trusted_devices(strict: bool = False) -> List[Dict[str, Any]]:
+    """`strict=True`: liste okunamazsa boş liste yerine `TrustStoreUnavailable`."""
     with _trust_lock:
-        return list(_load_trust().get("devices", []))
+        return list(_load_trust(strict).get("devices", []))
 
 
-def find_trusted(fingerprint: str) -> Optional[Dict[str, Any]]:
+def find_trusted(fingerprint: str, strict: bool = False) -> Optional[Dict[str, Any]]:
+    """`strict=True`: liste okunamazsa "kayıt yok" yerine `TrustStoreUnavailable` (sabitlenmiş sertifika denetimi
+    kilitli bir dosya yüzünden atlanmasın)."""
     if not fingerprint:
         return None
     fp = fingerprint.lower()
     with _trust_lock:
-        for device in _load_trust().get("devices", []):
+        for device in _load_trust(strict).get("devices", []):
             if str(device.get("fingerprint", "")).lower() == fp:
                 return device
     return None
@@ -451,29 +500,122 @@ def find_trusted_by_ip(ip: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-def trust_device(fingerprint: str, device_name: str, ip: str) -> None:
+def trust_device(fingerprint: str, device_name: str, ip: str, cert_sha256: Optional[str] = None) -> bool:
+    """Cihazı güvenilenlere ekler ya da kaydını (ad, IP, son görülme) günceller.
+
+    `cert_sha256`: bu oturumda karşının sunduğu TLS sertifikasının özeti. Kayıtta sabitlenmiş sertifika yoksa
+    sabitlenir (ilk görüşte güven); varsa DEĞİŞTİRİLMEZ (farkı çağıran denetler; değiştirmek yalnızca kullanıcı
+    onayıyla `repin_device` ile).
+    Liste okunamazsa hiçbir şey yazılmaz ve False döner (bu oturum yine sürer).
+    """
     if not fingerprint:
-        return
+        return False
     fp = fingerprint.lower()
     now = datetime.now(timezone.utc).isoformat()
     with _trust_lock:
-        data = _load_trust()
+        try:
+            data = _load_trust(strict=True)
+        except TrustStoreUnavailable as unavailable:
+            get_logger().error(f"Güvenilen cihaz kaydı atlandı: {unavailable}")
+            return False
         devices = data.setdefault("devices", [])
         for device in devices:
             if str(device.get("fingerprint", "")).lower() == fp:
                 device["device_name"] = device_name or device.get("device_name") or "Unknown"
                 device["ip"] = ip or device.get("ip") or ""
                 device["last_seen"] = now
+                if cert_sha256 and not device.get("cert_sha256"):
+                    device["cert_sha256"] = cert_sha256.lower()
                 _save_trust(data)
-                return
-        devices.append({
+                return True
+        record = {
             "fingerprint": fp,
             "device_name": device_name or "Unknown",
             "ip": ip or "",
             "trusted_at": now,
             "last_seen": now,
-        })
+        }
+        if cert_sha256:
+            record["cert_sha256"] = cert_sha256.lower()
+        devices.append(record)
         _save_trust(data)
+        return True
+
+
+def pin_conflicts(fingerprint: str, cert_sha256: Optional[str]) -> bool:
+    """Bu kimlik için sabitlenmiş bir sertifika var ve sunulan sertifika ondan farklı mı?"""
+    if not fingerprint or not cert_sha256:
+        return False
+    record = find_trusted(fingerprint)
+    pinned = str((record or {}).get("cert_sha256") or "").lower()
+    return bool(pinned) and pinned != cert_sha256.lower()
+
+
+def confirm_trusted_peer(fingerprint: str, cert_sha256: str, ip: str, allow_pin: bool = False) -> str:
+    """Komut satırı: alıcının TLS sertifikasını güvenilen kayıttaki sabitlenmiş sertifikayla karşılaştırır.
+
+    Döner: "verified" (aynı), "mismatch" (farklı), "missing" (bu kimlik güvenilenlerde yok), "not_pinned" (kayıtta
+    sabit sertifika yok ve `allow_pin` kapalı: doğrulanamaz, hiçbir şey yazılmaz) ya da "pinned" (sabit sertifika
+    yoktu, `allow_pin` ile şimdi sabitlendi: ilk görüşte güven, yalnızca açıkça istenince).
+
+    Yalnızca VAR OLAN kayıt güncellenir ve yalnızca bir şey değiştiyse yazılır (sertifika yeni sabitlendi ya da IP
+    değişti; her bağlantıda değil: 1000 dosyalık klasör 1000 kez yazmasın). Cihaz adı değişmez, yeni kayıt eklenmez.
+    Liste okunamazsa ya da yeni sabitlenen sertifika kaydedilemezse `TrustStoreUnavailable`.
+    """
+    fp = (fingerprint or "").lower()
+    cert = (cert_sha256 or "").lower()
+    with _trust_lock:
+        data = _load_trust(strict=True)
+        record = next((d for d in data.get("devices", []) if str(d.get("fingerprint", "")).lower() == fp), None)
+        if record is None or not fp:
+            return "missing"
+        pinned = str(record.get("cert_sha256") or "").lower()
+        if pinned and pinned != cert:
+            return "mismatch"
+        if not pinned and (not allow_pin or not cert):
+            return "not_pinned"
+        changed = False
+        if not pinned:
+            record["cert_sha256"] = cert
+            changed = True
+        if ip and record.get("ip") != ip:
+            record["ip"] = ip
+            changed = True
+        if changed:
+            record["last_seen"] = datetime.now(timezone.utc).isoformat()
+            try:
+                _save_trust(data)
+            except OSError as error:
+                if not pinned:  # sabitlenmedi: doğrulanmış sayılmasın
+                    raise TrustStoreUnavailable(f"sertifika kaydedilemedi: {error}") from None
+                get_logger().warning(f"Güvenilen cihazın yeni adresi kaydedilemedi: {error}")
+        return "verified" if pinned else "pinned"
+
+
+def repin_device(fingerprint: str, cert_sha256: str) -> bool:
+    """Pencere, kullanıcı onayıyla: YALNIZCA bu kaydın sabitlenmiş sertifikasını yenisiyle değiştirir (yeniden kurulum,
+    aynı PC'de başka Windows hesabı). Diğer kayıtlara dokunulmaz, yeni kayıt eklenmez. Yazıldıysa True."""
+    fp = (fingerprint or "").lower()
+    cert = (cert_sha256 or "").lower()
+    if not fp or not cert:
+        return False
+    with _trust_lock:
+        try:
+            data = _load_trust(strict=True)
+        except TrustStoreUnavailable as unavailable:
+            get_logger().error(f"Yeni sertifika kaydedilemedi: {unavailable}")
+            return False
+        for device in data.get("devices", []):
+            if str(device.get("fingerprint", "")).lower() == fp:
+                device["cert_sha256"] = cert
+                device["last_seen"] = datetime.now(timezone.utc).isoformat()
+                try:
+                    _save_trust(data)
+                except OSError as error:
+                    get_logger().error(f"Yeni sertifika kaydedilemedi: {error}")
+                    return False
+                return True
+    return False
 
 
 def clear_trusted_devices() -> int:
