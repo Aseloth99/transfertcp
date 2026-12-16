@@ -278,7 +278,7 @@ class SilentFailureBalloonTest(unittest.TestCase):
              mock.patch.object(app_module, "get_active_language", return_value="en"):
             APP._notify_silent_failure(app, "x")
         toast.assert_called_once()
-        self.assertIn("automatic update", toast.call_args.args[1].lower())
+        self.assertIn("update could not be completed", toast.call_args.args[1].lower())
 
 
 class TrayUpdateRowTest(unittest.TestCase):
@@ -380,8 +380,9 @@ class _DialogStub(support.FakeUpdateDialog):
         super().__init__()
         _DialogStub.last = self
         self.kwargs = kwargs
-        for name in ("update_accepted", "update_deferred", "update_cancelled"):
-            setattr(self, name, types.SimpleNamespace(connect=lambda f: None))
+        self.connected = {}
+        for name in ("update_accepted", "update_deferred", "update_cancelled", "update_backgrounded"):
+            setattr(self, name, types.SimpleNamespace(connect=lambda f, n=name: self.connected.setdefault(n, []).append(f)))
 
     def exec(self):
         self.calls.append("exec")
@@ -432,8 +433,17 @@ class OpenDialogTest(unittest.TestCase):
     def test_dialog_opened_during_a_background_download_shows_the_downloading_state(self):
         app = make_update_app()
         app._update_phase = "downloading"
+        app._silent_update = True
         self.open(app)
         self.assertIn("downloading", _DialogStub.last.calls)
+        self.assertFalse(app._silent_update, "katılan pencere: sonuç artık pencerede (ertelenme notu, satır içi hata)")
+
+    def test_closing_and_cancelling_are_wired_to_different_handlers(self):
+        app = make_update_app()
+        self.open(app)
+        wired = {name: [getattr(f, "__func__", f) for f in slots] for name, slots in _DialogStub.last.connected.items()}
+        self.assertEqual(wired["update_backgrounded"], [APP._background_update_download])
+        self.assertEqual(wired["update_cancelled"], [APP._cancel_update_download])
 
 
 class TitleBarHasNoPillTest(unittest.TestCase):

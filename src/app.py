@@ -148,6 +148,10 @@ class Application(QObject):
         self._pending_update = None
         self._manual_update_request = False
         self._silent_update = False          # kullanıcı onayı beklemeden (otomatik/zorunlu) yürüyen güncelleme
+        self._update_requested = False       # indirmeyi kullanıcı başlattı ("Şimdi Güncelle")
+        # "Şimdi Güncelle" denip pencere kapatıldı: aktarım yüzünden ertelenen kurulum, aktarımlar bitince (otomatik kurulum
+        # kapalı olsa da) yapılır
+        self._install_when_ready = False
         self._auto_update_timer = None
         self.download_thread = None
         self.install_thread = None
@@ -944,7 +948,9 @@ class Application(QObject):
             if not active_transfers and hasattr(self, '_pending_update') and self._pending_update:
                 # All transfers complete, check if we should auto-start pending update
                 update_info = self._pending_update
-                if update_info.get('is_mandatory', False) and update_has_checksum(update_info.get('checksum')):
+                if self._resume_requested_install():
+                    pass
+                elif update_info.get('is_mandatory', False) and update_has_checksum(update_info.get('checksum')):
                     # Auto-start the pending update
                     self.logger.info("All transfers complete, starting pending update")
                     self._start_silent_update()
@@ -1264,8 +1270,10 @@ class Application(QObject):
         tepsinin en üstünde ("Güncelle · vX") görünür; "otomatik kur" açıksa uygulama kullanılmıyorken kendiliğinden kurulur."""
         ready = getattr(self, '_ready_update', None)
         if ready and ready.get('version') != version:
-            # Daha yeni bir sürüm sunuldu: indirilmiş eski paket kurulmasın
+            # Daha yeni bir sürüm sunuldu: indirilmiş eski paket kurulmasın; eski sürüm için verilen "Şimdi Güncelle"
+            # isteği de yenisine geçmez (yenisi aktarım sonrası boşta olmayı bekler)
             self._ready_update = None
+            self._install_when_ready = False
             if not self._update_in_progress():
                 self.update_installer.cleanup()
         self._pending_update = {
@@ -1378,7 +1386,20 @@ class Application(QObject):
             self.logger.warning("Sessiz güncelleme atlandı: sunucu sağlama toplamı vermedi")
             return
         self._silent_update = True
+        self._update_requested = False
         self._start_update_download(info['version'], info['download_url'], info['file_size'], info['checksum'])
+
+    def _resume_requested_install(self) -> bool:
+        """Aktarımlar bitti: kullanıcının istediği ama aktarım yüzünden ertelenen kurulum şimdi yapılır (hazır paketle)."""
+        info = self._pending_update
+        ready = getattr(self, '_ready_update', None)
+        if not (getattr(self, '_install_when_ready', False) and info and ready
+                and ready.get('version') == info.get('version')) or self._update_in_progress():
+            return False
+        self.logger.info("Aktarımlar bitti: ertelenen (istenen) güncelleme kuruluyor")
+        self._silent_update = self.update_dialog is None
+        self._start_update_download(info['version'], info['download_url'], info['file_size'], info['checksum'])
+        return True
 
     def _notify_silent_failure(self, error_message: str):
         """Arka plan güncellemesi başarısız: pop-up yok; günlük + tepsi balonu (düğme yeniden denemek için durur)."""
@@ -1419,9 +1440,12 @@ class Application(QObject):
         dialog.update_accepted.connect(self._on_dialog_update_accepted)
         dialog.update_deferred.connect(self._defer_update)
         dialog.update_cancelled.connect(self._cancel_update_download)
+        dialog.update_backgrounded.connect(self._background_update_download)
         # Süren bir (sessiz) indirme/kurulum varsa pencere doğru durumda açılsın
         phase = getattr(self, '_update_phase', 'idle')
         if phase == "downloading":
+            # Pencere süren indirmeye katıldı: sonuç (hata, aktarım yüzünden erteleme) artık pencerede görünür
+            self._silent_update = False
             dialog.show_downloading_state()
         elif phase == "installing":
             dialog.show_installing_state()
@@ -1443,6 +1467,7 @@ class Application(QObject):
         if not info:
             return
         self._silent_update = False
+        self._update_requested = True
         self._start_update_download(info['version'], info['download_url'], info['file_size'], info['checksum'])
 
     def _blocked_text(self, count: int) -> str:
@@ -1542,6 +1567,7 @@ class Application(QObject):
         ("Tekrar dene" ile) gösterilir; arka plan güncellemesinde günlük + tepsi balonu."""
         silent = bool(getattr(self, '_silent_update', False))
         self._silent_update = False
+        self._install_when_ready = False
         dialog = self.update_dialog
         if dialog is not None:
             lang = get_active_language(self.config)
@@ -1564,11 +1590,12 @@ class Application(QObject):
     def _postpone_install_for_transfers(self, count: int):
         """Kurmadan hemen önce bir aktarım başlamış: kurma, (hazır paketle) beklemeye dön."""
         self._update_phase = "idle"
-        if getattr(self, '_silent_update', False):
-            self._silent_update = False
-            self.logger.info("Sessiz güncelleme ertelendi: aktarım başladı (paket hazır, aktarımlar bitince kurulacak)")
-        elif self.update_dialog is not None:
+        self._silent_update = False
+        if self.update_dialog is not None:
+            # (Önce pencere: arka planda başlayıp sonra açılan pencere de "indirme tamam"da takılı kalmasın)
             self.update_dialog.show_notice(self._blocked_text(count))
+        else:
+            self.logger.info("Güncelleme ertelendi: aktarım başladı (paket hazır, aktarımlar bitince kurulacak)")
 
     def _start_installation(self):
         """Start installation process"""
@@ -1580,6 +1607,7 @@ class Application(QObject):
             return
 
         self.logger.info("Starting installation...")
+        self._install_when_ready = False
         self._update_phase = "installing"
         if self.update_dialog:
             self.update_dialog.show_installing_state()
@@ -1640,6 +1668,7 @@ class Application(QObject):
     def _defer_update(self):
         """Handle user deferring update"""
         self.logger.info("User deferred update")
+        self._install_when_ready = False
         if hasattr(self, '_pending_update') and self._pending_update:
             self.config.set(
                 'advanced',
@@ -1654,10 +1683,20 @@ class Application(QObject):
             return
         self._open_update_dialog()
 
+    def _background_update_download(self):
+        """İndirme sürerken pencere kapatıldı (Esc / X): indirme sürer, bitince kurulur. Pencere olmadığından hata
+        artık tepsi balonuyla bildirilir (sessiz güncelleme gibi)."""
+        self.logger.info("Update dialog closed: download continues in the background")
+        if getattr(self, '_update_phase', 'idle') == 'downloading':
+            self._silent_update = True
+            # Kullanıcı "Şimdi Güncelle" dediyse aktarım yüzünden ertelenen kurulum aktarımlar bitince yapılır
+            self._install_when_ready = bool(getattr(self, '_update_requested', False))
+
     def _cancel_update_download(self):
-        """Handle user cancelling update download (düğme, Esc ya da X)"""
+        """Handle user cancelling update download (İptal düğmesi)"""
         self.logger.info("User cancelled update download")
         self._update_phase = "idle"
+        self._install_when_ready = False
         # İndirme döngüsü bayrağı görüp kendi dosyasını siler (açık dosyayı buradan silmeyi denemeyiz)
         self.update_installer.cancel_download()
         version = getattr(self, '_downloading_version', None)

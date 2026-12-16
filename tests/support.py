@@ -265,7 +265,8 @@ APP_UPDATE_METHODS = (
     "_on_install_failed", "_on_install_complete", "_quit_for_update", "_start_silent_update",
     "_notify_silent_failure", "_is_idle_for_update", "_auto_update_enabled", "_try_auto_update",
     "_on_dialog_update_accepted", "_cancel_update_download", "_defer_update", "_on_update_available",
-    "_schedule_auto_update", "_open_update_dialog", "show_pending_update",
+    "_schedule_auto_update", "_open_update_dialog", "show_pending_update", "_background_update_download",
+    "_resume_requested_install",
 )
 
 

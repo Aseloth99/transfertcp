@@ -38,6 +38,7 @@ class DialogCase(unittest.TestCase):
         dlg.update_accepted.connect(lambda: self.events.append("accepted"))
         dlg.update_deferred.connect(lambda: self.events.append("deferred"))
         dlg.update_cancelled.connect(lambda: self.events.append("cancelled"))
+        dlg.update_backgrounded.connect(lambda: self.events.append("backgrounded"))
         return dlg
 
     @staticmethod
@@ -153,21 +154,33 @@ class DownloadingStateTest(DialogCase):
         self.assertEqual(self.events, ["cancelled"], "indirme iptali 'daha sonra' sayılmaz")
         self.assertFalse(dlg.isVisible())
 
-    def test_escape_during_download_cancels_and_closes(self):
+    def test_escape_during_download_closes_and_the_download_goes_on(self):
+        # Kullanıcı pencereyi kapatınca indirmenin kesildiğini fark etti: Esc / X artık iptal değil.
         dlg = self.dialog()
         dlg.show_downloading_state()
         with no_message_boxes():
             QApplication.sendEvent(dlg, QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier))
-        self.assertEqual(self.events, ["cancelled"])
+        self.assertEqual(self.events, ["backgrounded"])
         self.assertFalse(dlg.isVisible())
 
-    def test_the_window_close_button_during_download_cancels_and_closes(self):
+    def test_the_window_close_button_during_download_closes_and_the_download_goes_on(self):
         dlg = self.dialog()
         dlg.show_downloading_state()
         with no_message_boxes():
             dlg.close()
-        self.assertEqual(self.events, ["cancelled"])
+        self.assertEqual(self.events, ["backgrounded"])
         self.assertFalse(dlg.isVisible())
+
+    def test_the_window_says_it_can_be_closed_only_while_downloading(self):
+        dlg = self.dialog()
+        self.assertTrue(dlg.background_hint.isHidden())
+        dlg.show_downloading_state()
+        self.assertFalse(dlg.background_hint.isHidden())
+        self.assertEqual(dlg.background_hint.text(), t("update_background_hint", "tr"))
+        for leave in (lambda: dlg.show_error("x"), lambda: dlg.show_notice("y"), dlg.show_installing_state):
+            dlg.show_downloading_state()
+            leave()
+            self.assertTrue(dlg.background_hint.isHidden(), leave)
 
     def test_progress_after_the_dialog_left_the_downloading_state_is_ignored(self):
         dlg = self.dialog()

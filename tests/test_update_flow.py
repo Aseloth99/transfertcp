@@ -112,6 +112,13 @@ class DownloadFailedTest(unittest.TestCase):
         self.assertEqual(app._pending_update["version"], "1.2.3")
         self.assertFalse(app._silent_update)
 
+    def test_transfer_completion_resumes_a_requested_postponed_install_first(self) -> None:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "app.py"), encoding="utf-8") as handle:
+            source = handle.read()
+        block = source[source.index("# All transfers complete, check if we should auto-start pending update"):]
+        block = block[:block.index("elif self._auto_update_enabled()")]
+        self.assertIn("if self._resume_requested_install():", block)
+
     def test_transfer_completion_starting_a_mandatory_update_does_not_clear_it(self) -> None:
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "app.py"), encoding="utf-8") as handle:
             source = handle.read()
@@ -131,20 +138,115 @@ class CancelTest(unittest.TestCase):
         self.assertEqual(app.config.get("advanced", "declined_update_version"), "1.2.3",
                          "iptal edilen güncelleme arkadan kendiliğinden yeniden indirilmesin")
 
-    def test_closing_the_dialog_during_download_cancels_and_does_not_restart_the_app(self) -> None:
-        """Gerçek pencere: indirme sürerken X/Esc -> update_cancelled; sonra indirme tamamlansa da kurulum olmaz."""
-        from PyQt6.QtWidgets import QApplication
+    def _real_dialog(self, app):
         from src.gui.update_dialog import UpdateDialog
 
         support.qt_app()
-        app = make_update_app()
         dialog = UpdateDialog("1.2.3", "n", False, None, "tr", 1000)
         self.addCleanup(dialog.deleteLater)
         dialog.update_cancelled.connect(lambda: app._cancel_update_download())
+        dialog.update_backgrounded.connect(lambda: app._background_update_download())
         app._update_phase = "downloading"
         app._downloading_version = "1.2.3"
         dialog.show_downloading_state()
+        return dialog
+
+    def test_closing_the_dialog_during_download_keeps_it_going_and_installs_when_done(self) -> None:
+        """Gerçek pencere: indirme sürerken X/Esc -> indirme sürer (kullanıcı "Şimdi Güncelle" demişti), bitince kurulur."""
+        from PyQt6.QtWidgets import QApplication
+
+        app = make_update_app()
+        dialog = self._real_dialog(app)
+        dialog.reject()  # Esc / X
+        QApplication.processEvents()
+        app.update_installer.cancel_download.assert_not_called()
+        self.assertEqual(app._update_phase, "downloading")
+        self.assertIsNone(app.config.get("advanced", "declined_update_version"), "kapatmak ret değil")
+        self.assertTrue(app._silent_update, "pencere yok: hata olursa tepsi balonu")
+        with mock.patch.object(app_module.QTimer, "singleShot") as single_shot:
+            APP._on_download_complete(app, "C:/x/update.pkg")
+        single_shot.assert_called_once_with(300, app._start_installation)
+
+    def test_a_failure_after_closing_the_dialog_is_a_tray_balloon(self) -> None:
+        from PyQt6.QtWidgets import QApplication
+
+        app = make_update_app()
+        dialog = self._real_dialog(app)
+        dialog.reject()  # Esc / X (görünmeyen pencerede close() reject'e ulaşmaz)
+        QApplication.processEvents()
+        app.update_dialog = None
+        with no_modal():
+            APP._on_download_failed(app, "ağ koptu")
+        app.tray_icon.show_message.assert_called_once()
+
+    def test_a_closed_window_update_postponed_by_a_transfer_installs_when_transfers_end(self) -> None:
+        # "Şimdi Güncelle", X, bir aktarım başladı, indirme bitti: kurulum ertelenir. Aktarımlar bitince (otomatik kurulum
+        # kapalı olsa da) kurulur; eskiden yalnızca günlüğe yazılıp kalıyordu.
+        from PyQt6.QtWidgets import QApplication
+
+        active = [object()]
+        app = make_update_app()
+        app.transfer_manager.get_active_transfers = lambda: list(active)
+        app._update_requested = True  # (pencerede "Şimdi Güncelle")
+        dialog = self._real_dialog(app)
+        dialog.reject()  # Esc / X
+        QApplication.processEvents()
+        app.update_dialog = None
+        self.assertTrue(app._install_when_ready)
+        import tempfile
+        handle, package = tempfile.mkstemp(suffix=".pkg")
+        os.close(handle)
+        self.addCleanup(lambda: os.path.exists(package) and os.remove(package))
+        with mock.patch.object(app_module.QTimer, "singleShot"):
+            APP._on_download_complete(app, package)
+        APP._start_installation(app)  # (300 ms sonra) aktarım sürüyor: ertelendi
+        self.assertEqual(app._update_phase, "idle")
+        active.clear()
+        timers = []
+        with supported(), writable(), no_modal(), \
+             mock.patch.object(app_module.QTimer, "singleShot", lambda ms, fn: timers.append(fn)), \
+             mock.patch.object(app_module, "DownloadThread", side_effect=AssertionError("hazır paket yeniden indirilmez")), \
+             mock.patch.object(app_module, "InstallThread") as install_cls:
+            self.assertTrue(APP._resume_requested_install(app))
+            for fn in timers:
+                fn()
+        install_cls.return_value.start.assert_called_once()
+        self.assertEqual(app._update_phase, "installing")
+
+    def test_a_newer_version_drops_the_old_install_request(self) -> None:
+        app = make_update_app()
+        app._install_when_ready = True
+        app._ready_update = {"version": "1.2.3", "path": "C:/x/update.pkg"}
+        app._schedule_auto_update = lambda: None
+        with mock.patch.object(app_module.QTimer, "singleShot"):
+            APP._on_update_available(app, "1.2.4", "https://macik.com.tr/u.zip", "", False, 10, "a" * 64)
+        self.assertFalse(app._install_when_ready)
+        self.assertFalse(APP._resume_requested_install(app))
+
+    def test_an_automatic_download_looked_at_and_closed_is_not_forced_after_transfers(self) -> None:
+        from PyQt6.QtWidgets import QApplication
+
+        app = make_update_app()
+        app._update_requested = False  # otomatik indirme; kullanıcı yalnızca pencereyi açıp kapattı
+        dialog = self._real_dialog(app)
         dialog.reject()
+        QApplication.processEvents()
+        self.assertFalse(app._install_when_ready)
+
+    def test_a_reopened_window_hears_about_the_transfer_postponement(self) -> None:
+        dialog = FakeUpdateDialog()
+        app = make_update_app(dialog=dialog)
+        app._silent_update = True  # arka planda başlamıştı
+        APP._postpone_install_for_transfers(app, 2)
+        self.assertTrue(any(isinstance(c, tuple) and c[0] == "notice" for c in dialog.calls), dialog.calls)
+
+    def test_the_cancel_button_during_download_cancels_and_does_not_restart_the_app(self) -> None:
+        """Gerçek pencere: indirme sürerken İptal -> update_cancelled; sonra indirme tamamlansa da kurulum olmaz."""
+        from PyQt6.QtWidgets import QApplication
+
+        app = make_update_app()
+        dialog = self._real_dialog(app)
+        dialog.cancel_btn.click()
         QApplication.processEvents()
         self.assertEqual(app._update_phase, "idle")
         with mock.patch.object(app_module.QTimer, "singleShot") as single_shot:
