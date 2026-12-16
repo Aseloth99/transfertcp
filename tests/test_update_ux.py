@@ -381,7 +381,8 @@ class _DialogStub(support.FakeUpdateDialog):
         _DialogStub.last = self
         self.kwargs = kwargs
         self.connected = {}
-        for name in ("update_accepted", "update_deferred", "update_cancelled", "update_backgrounded"):
+        for name in ("update_accepted", "update_deferred", "update_cancelled", "update_backgrounded",
+                     "install_now_requested"):
             setattr(self, name, types.SimpleNamespace(connect=lambda f, n=name: self.connected.setdefault(n, []).append(f)))
 
     def exec(self):

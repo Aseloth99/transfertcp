@@ -83,22 +83,24 @@ class SettingsUpdateButtonTest(unittest.TestCase):
 
     def test_button_appearing_while_open_does_not_touch_check_now(self):
         """Pencere açıkken (denetim bitince) beliren düğme için yer önceden ayrılır: boşluk ezilip iki düğme
-        birbirine değmez ("Kontrol Et" de soldaki kutunun alt düğmesiyle hizalı kalır)."""
+        birbirine değmez; "Kontrol Et" yerinde kalır, düğme aynı satırda sağında belirir (Lumina 1.3 düzeni)."""
         dialog = self._dialog()
         dialog.show()
+        dialog._switch_tab(dialog.PAGE_ABOUT)
         QApplication.processEvents()
         size_before = dialog.size()
+        check = dialog.check_update_btn
+        check_before = check.mapTo(dialog, check.rect().topLeft())
         dialog.show_pending_update("1.0.9")
         QApplication.processEvents()
-        for index in range(dialog.stack.count()):
-            dialog.stack.setCurrentIndex(index)
-            QApplication.processEvents()
-            if dialog.update_open_btn.isVisible():
-                break
-        top, check = dialog.update_open_btn, dialog.check_update_btn
-        gap = check.mapTo(dialog, check.rect().topLeft()).y() - top.mapTo(dialog, top.rect().bottomLeft()).y() - 1
+        button = dialog.update_open_btn
+        self.assertTrue(button.isVisible())
+        gap = button.mapTo(dialog, button.rect().topLeft()).x() - check.mapTo(dialog, check.rect().topRight()).x() - 1
         self.assertGreaterEqual(gap, check.parentWidget().layout().spacing())
-        self.assertGreaterEqual(top.height(), top.minimumHeight())
+        self.assertEqual(button.mapTo(dialog, button.rect().topLeft()).y(), check.mapTo(dialog, check.rect().topLeft()).y())
+        self.assertGreaterEqual(button.height(), button.minimumHeight())
+        self.assertGreaterEqual(button.width(), button.sizeHint().width(), "yazı kesilmez")
+        self.assertEqual(check.mapTo(dialog, check.rect().topLeft()), check_before)
         self.assertEqual(dialog.size(), size_before, "pencere açıkken boyut değişmez")
         dialog.close()
 

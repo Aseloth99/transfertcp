@@ -804,38 +804,6 @@ QWidget#settingsDialog {
     background: transparent;  /* zemin çerçeveli pencerenin kendi çiziminden gelir */
 }
 
-QWidget#settingsDialog QGroupBox {
-    border-radius: 10px;
-    margin-top: 10px;
-    padding: 12px 10px 10px 10px;
-    font-size: 12pt;
-    font-weight: 700;
-}
-
-QWidget#settingsDialog QGroupBox::title {
-    subcontrol-origin: margin;
-    subcontrol-position: top left;
-    left: 10px;
-    padding: 0 6px;
-    background-color: #f5f5f5;
-    color: #1a1a1a;
-    font-weight: 700;
-    font-size: 12pt;
-}
-
-QLabel#settingsFieldLabel {
-    color: #424242;
-    font-size: 9.5pt;
-    padding: 0px;
-    margin: 0px;
-}
-
-QLabel#settingsMeta {
-    color: #616161;
-    font-size: 9pt;
-    padding: 0px;
-}
-
 QWidget#settingsDialog QLineEdit#settingsLineEdit,
 QWidget#settingsDialog QComboBox#settingsCombo {
     background-color: #f5f5f5;
@@ -849,10 +817,6 @@ QWidget#settingsDialog QComboBox#settingsCombo {
 QWidget#settingsDialog QWidget#settingsSpin {
     min-height: 34px;  /* + 1 px kenar x2 = 36 px: aynı sayfadaki açılır listelerle aynı */
     max-height: 34px;
-}
-
-QWidget#settingsDialog QFormLayout {
-    spacing: 8px;
 }
 
 /* Ayarlar: solda kenar çubuğu, sağda sayfa paneli (dört uygulamada aynı iskelet, Lumina `dialog_stylesheet`).
@@ -895,37 +859,84 @@ QPushButton#nav_btn:checked {
     font-weight: 700;
 }
 
-QFrame#settingsPane {
+/* Ayarlar sayfaları (Lumina 1.3 düzeni, `settings_rows`): başlıklı gruplar = kart, her ayar bir satır (simge +
+   başlık + kısa açıklama + sağda kontrol), satırlar arasında ince çizgi. Kartın içindeki zeminler saydam (genel
+   QWidget zemini satırların arkasında gri bant bırakmasın). */
+QWidget#settings_page,
+QWidget#setting_group {
+    background-color: transparent;
+}
+
+QFrame#setting_card {
     background-color: #f5f5f5;
-    border: 1px solid #c5c5c5;
-    border-radius: 10px;
+    border: 1px solid #d6d6d6;
+    border-radius: 8px;
+}
+
+QFrame#setting_card QWidget#setting_row,
+QFrame#setting_card QFrame#setting_row,
+QFrame#setting_card QLabel,
+QFrame#setting_card QCheckBox {
+    background-color: transparent;
+}
+
+QFrame#row_divider {
+    background-color: #d6d6d6;
+    border: none;
+}
+
+QLabel#section_header {
+    color: #1a1a1a;
+    font-size: 12pt;
+    font-weight: 700;
+    background-color: transparent;
+}
+
+QLabel#group_caption {
+    color: #1a1a1a;
+    font-size: 13px;
+    font-weight: 600;
+    padding-left: 2px;
+    background-color: transparent;
+}
+
+QLabel#row_title {
+    color: #1a1a1a;
+    font-size: 13px;
+    font-weight: 600;
+}
+
+QLabel#row_desc,
+QLabel#row_value {
+    color: #616161;
+    font-size: 12px;
+}
+
+QLabel#feature_text {
+    color: #1a1a1a;
+    font-size: 13px;
+}
+
+QLabel#about_name {
+    color: #1a1a1a;
+    font-size: 16px;
+    font-weight: 700;
+}
+
+QLabel#about_version {
+    color: #616161;
+    font-size: 13px;
+    font-weight: 500;
+}
+
+QLabel#sidebar_version {
+    color: #616161;
+    font-size: 12px;
+    background-color: transparent;
 }
 
 QStackedWidget#settingsStack {
     background-color: transparent;  /* genel QWidget zemini panelin içinde gri kutu olarak görünmesin */
-}
-
-QWidget#settingsPage {
-    background-color: transparent;
-}
-
-QScrollArea#settingsScroll {
-    background-color: transparent;
-    border: none;
-}
-
-QScrollArea#settingsScroll > QWidget > QWidget#settingsPage {
-    background-color: transparent;
-}
-
-QFrame#settingsFooterSep {
-    color: #c5c5c5;
-    background-color: #c5c5c5;
-}
-
-QLabel#settingsHint {
-    color: #616161;
-    font-size: 9pt;
 }
 
 QWidget#settingsDialog QPushButton#settingsFooterBtn {
@@ -1313,4 +1324,19 @@ QPlainTextEdit#textMessageField {
 
 QPlainTextEdit#textMessageField:focus {
     border: 1px solid #2196F3;
+}
+
+/* Guncelleme aktarimlari bekliyor: "Guncelleme hazir · aktarimlar bitince kurulacak" baloncugu (vurgu renginde) */
+QPushButton#updateWaitChip {
+    background-color: rgba(33, 150, 243, 0.10);
+    color: #1565C0;
+    border: 1px solid #2196F3;
+    border-radius: 6px;
+    padding: 3px 10px;
+    min-height: 22px;
+    font-size: 9pt;
+    font-weight: 600;
+}
+QPushButton#updateWaitChip:hover {
+    background-color: rgba(33, 150, 243, 0.18);
 }

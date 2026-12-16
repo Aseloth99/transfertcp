@@ -149,8 +149,8 @@ def combo_arrow_qss(selector: str, color: str) -> str:
     """
 
 
-# Ayarlar kartının zemini (dark.qss / light.qss `QWidget#settingsDialog QGroupBox`): "yeni sürüm" satırı bunun üstünde
-CARD_BG = {"dark": "#1f1f1f", "light": "#f5f5f5"}
+# Ayarlar kartının zemini (dark.qss / light.qss `QFrame#setting_card`): "yeni sürüm" satırı bunun üstünde
+CARD_BG = {"dark": "#2a2a2a", "light": "#f5f5f5"}
 
 
 def update_accent_text(dark: bool) -> str:

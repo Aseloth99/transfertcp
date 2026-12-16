@@ -23,6 +23,7 @@ class TrayIcon(QObject):
     quit_app = pyqtSignal()
     clear_history = pyqtSignal()
     update_requested = pyqtSignal()
+    message_clicked = pyqtSignal()  # tepsi balonuna tıklandı (ör. "Güncelleme İndirildi": pencere açılır)
     theme_selected = pyqtSignal(str)
     language_selected = pyqtSignal(str)
     
@@ -63,6 +64,7 @@ class TrayIcon(QObject):
         self.tray.setToolTip("TransferTCP")
         
         self.tray.activated.connect(self._on_activated)
+        self.tray.messageClicked.connect(self.message_clicked)  # sinyalden sinyale (.emit bağlamak GC ile çöküyordu)
     
     def _on_activated(self, reason):
         """Tepsi ikonuna tıklanınca pencereyi aç."""

@@ -22,6 +22,7 @@ from .message_box import MessageBox
 from .palette import (ACCENTS, DEFAULT_ACCENT, accent_color, accent_key, accent_label, accent_spec, is_dark,
                       nav_colors, set_accent_override)
 from .settings import SettingsDialog
+from .screen_refit import ScreenRefitter
 from ..models.device import Device
 from ..models.transfer import Transfer
 from ..utils.helpers import format_bytes, get_asset_path
@@ -295,6 +296,7 @@ class CustomTitleBar(QWidget):
         # Ayarlar'daki düğme ve tepsi satırıyla aynı pencereyi açar; kendiliğinden kurulum başlatmaz.
         self._lang = "tr"
         self._update_version = ""
+        self._update_note = ""  # kurulum aktarımları bekliyorsa ↑ ipucuna eklenir
         self.update_btn = TitleGlyphButton("update")
         self.update_btn.setFixedSize(*WINDOW_BUTTON_SIZE)
         self.update_btn.setProperty("class", "title-button")
@@ -359,9 +361,16 @@ class CustomTitleBar(QWidget):
         self._refresh_update_texts()
         self.update_btn.setVisible(bool(self._update_version))
 
+    def set_update_note(self, note: str = "") -> None:
+        """Kurulum aktarımların bitmesini bekliyorsa ("Güncelleme hazır · aktarımlar bitince kurulacak") ↑ ipucunda."""
+        self._update_note = str(note or "")
+        self._refresh_update_texts()
+
     def _refresh_update_texts(self) -> None:
         self.update_btn.setAccessibleName(t("title_update_name", self._lang))
         tip = t("update_pill_tip", self._lang).format(version=self._update_version) if self._update_version else ""
+        if tip and self._update_note:
+            tip = f"{self._update_note}\n{tip}"
         self.update_btn.setToolTip(tip)
 
     def refresh_update_ink(self) -> None:
@@ -415,6 +424,7 @@ class MainWindow(QMainWindow):
     resume_transfer_requested = pyqtSignal(str)
     cancel_transfer_requested = pyqtSignal(str)
     update_requested = pyqtSignal()  # Ayarlar'daki "Güncelle · vX" düğmesi
+    update_wait_clicked = pyqtSignal()  # "Güncelleme hazır · aktarımlar bitince kurulacak" baloncuğu (menü: Şimdi Kur / Ertele)
     refresh_devices_requested = pyqtSignal()  # New signal
     manual_device_requested = pyqtSignal(str, str, int)  # ip, görünen ad, port — yayınsız ağlar için
     device_remove_requested = pyqtSignal(object)  # Device — listeden kaldırma
@@ -561,7 +571,21 @@ class MainWindow(QMainWindow):
         self.transfer_list.retry_transfer.connect(self._retry_transfer)
         self.transfer_list.retry_target = self._retry_target
         
+        # Kurulum aktarımların bitmesini bekliyorsa: "↑ Güncelleme hazır · aktarımlar bitince kurulacak" (yalnızca o sırada)
+        self.update_wait_chip = QPushButton()
+        self.update_wait_chip.setObjectName("updateWaitChip")
+        self.update_wait_chip.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.update_wait_chip.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.update_wait_chip.clicked.connect(self._on_update_wait_clicked)
+        self.update_wait_chip.hide()
+        self._update_wait_text = ""
+        chip_row = QHBoxLayout()
+        chip_row.setContentsMargins(0, 0, 0, 0)
+        chip_row.addWidget(self.update_wait_chip)
+        chip_row.addStretch()
+
         right_layout.addWidget(self.drop_zone, stretch=0)
+        right_layout.addLayout(chip_row)
         right_layout.addWidget(self.transfer_list, stretch=1)
         
         # Add panels to splitter
@@ -588,9 +612,17 @@ class MainWindow(QMainWindow):
         # Görev çubuğu düğmesinde toplam aktarım ilerlemesi (Windows; başka yerde sessizce yok)
         self.taskbar = TaskbarProgress(lambda: int(self.winId()) if self.isVisible() else 0)
         self._taskbar_batch = {}
+        # Ekran düzeni / ölçek değişince (ekran ekle-çıkar, "Ekranları genişlet" geri alındı, RDP) yeni ekrana oturur
+        self.screen_refitter = ScreenRefitter(self, after_refit=self._after_screen_refit)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
+        self._position_size_grip()
+
+    def _after_screen_refit(self) -> None:
+        """Ekran düzeni / ölçek değişti (bkz. `screen_refit`): başlık düğmeleri ve boyut tutamacı yeni boyuta göre."""
+        if hasattr(self, "title_bar"):
+            self.title_bar.refresh_window_state()
         self._position_size_grip()
 
     def showEvent(self, event) -> None:  # noqa: N802
@@ -1512,6 +1544,21 @@ class MainWindow(QMainWindow):
         """Ayarlar'daki düğme ve başlıktaki ↑: güncelleme ayrıntı penceresini açtırır (tepsi satırı doğrudan uygulamaya bağlı)."""
         self.update_requested.emit()
 
+    def set_update_waiting(self, text: str = "") -> None:
+        """Kurulum aktarımları bekliyor: baloncuk metni (boş: gizli) ve başlıktaki ↑ ipucu."""
+        text = str(text or "")
+        if text == self._update_wait_text:
+            return
+        self._update_wait_text = text
+        if text:
+            self.update_wait_chip.setText(f"↑  {text}")
+            self.update_wait_chip.setToolTip(t("update_wait_tip", self.lang))
+        self.update_wait_chip.setVisible(bool(text))
+        self.title_bar.set_update_note(text)
+
+    def _on_update_wait_clicked(self) -> None:
+        self.update_wait_clicked.emit()
+
     def update_connection_status(self, connected: bool):
         """Bağlantı durumu (eski status bar etiketi artık kullanılmıyor)."""
         return
@@ -1643,6 +1690,8 @@ class MainWindow(QMainWindow):
             view.exec()
         else:
             view.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+            # Açık kalabilen pencere: ekran düzeni / ölçek değişince ana pencere gibi yeniden oturur
+            view.screen_refitter = ScreenRefitter(view)
             view.show()
             view.raise_()
             view.activateWindow()

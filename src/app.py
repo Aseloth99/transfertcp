@@ -152,6 +152,10 @@ class Application(QObject):
         # "Şimdi Güncelle" denip pencere kapatıldı: aktarım yüzünden ertelenen kurulum, aktarımlar bitince (otomatik kurulum
         # kapalı olsa da) yapılır
         self._install_when_ready = False
+        self._install_now = False            # aktarım sürerken "Şimdi Güncelle" onaylandı: kurulum onaylanan aktarımları keser
+        self._install_now_ids = frozenset()  # onay anında süren aktarımlar (sonradan başlayan aktarım SESSİZCE kesilmez)
+        self._notification_click = None      # ("update", zaman): "Güncelleme İndirildi" balonuna tıklanınca pencere açılır
+        self._busy_timer = None              # güncelleme penceresi açıkken / kurulum aktarımı beklerken 1 sn'de bir durum
         self._auto_update_timer = None
         self.download_thread = None
         self.install_thread = None
@@ -202,6 +206,8 @@ class Application(QObject):
         self.tray_icon.quit_app.connect(self.window.quit_application)
         self.tray_icon.clear_history.connect(self.window.clear_all_transfer_history)
         self.tray_icon.update_requested.connect(self.show_pending_update)
+        self.tray_icon.message_clicked.connect(self._on_tray_message_clicked)
+        self.window.update_wait_clicked.connect(self._show_update_wait_menu)
         self.window.update_requested.connect(self.show_pending_update)
         self.tray_icon.theme_selected.connect(self.window._change_theme)
         self.tray_icon.language_selected.connect(self.window._change_language)
@@ -945,6 +951,10 @@ class Application(QObject):
 
             # Check if all transfers are complete and there's a pending update
             active_transfers = self.transfer_manager.get_active_transfers()
+            try:
+                self._refresh_update_busy()  # güncelleme penceresi / "aktarımlar bitince kurulacak" baloncuğu
+            except Exception as refresh_error:  # gösterge, aktarımın tamamlanma işlemlerini asla yarıda bırakmasın
+                self.logger.debug(f"Güncelleme durumu yenilenemedi: {refresh_error}")
             if not active_transfers and hasattr(self, '_pending_update') and self._pending_update:
                 # All transfers complete, check if we should auto-start pending update
                 update_info = self._pending_update
@@ -1274,6 +1284,7 @@ class Application(QObject):
             # isteği de yenisine geçmez (yenisi aktarım sonrası boşta olmayı bekler)
             self._ready_update = None
             self._install_when_ready = False
+            self._install_now = False
             if not self._update_in_progress():
                 self.update_installer.cleanup()
         self._pending_update = {
@@ -1396,6 +1407,11 @@ class Application(QObject):
         if not (getattr(self, '_install_when_ready', False) and info and ready
                 and ready.get('version') == info.get('version')) or self._update_in_progress():
             return False
+        if self._other_window_open():
+            # Yeniden başlatma açık bir pencereyi (Ayarlar, Metin Gönder…) kapatırdı: paket bekler, balona tıklayınca kurulur
+            self.logger.info("Aktarımlar bitti ama açık bir pencere var: güncelleme bekletildi")
+            self._notify_update_ready()
+            return True
         self.logger.info("Aktarımlar bitti: ertelenen (istenen) güncelleme kuruluyor")
         self._silent_update = self.update_dialog is None
         self._start_update_download(info['version'], info['download_url'], info['file_size'], info['checksum'])
@@ -1441,6 +1457,7 @@ class Application(QObject):
         dialog.update_deferred.connect(self._defer_update)
         dialog.update_cancelled.connect(self._cancel_update_download)
         dialog.update_backgrounded.connect(self._background_update_download)
+        dialog.install_now_requested.connect(self._request_install_now)
         # Süren bir (sessiz) indirme/kurulum varsa pencere doğru durumda açılsın
         phase = getattr(self, '_update_phase', 'idle')
         if phase == "downloading":
@@ -1449,6 +1466,9 @@ class Application(QObject):
             dialog.show_downloading_state()
         elif phase == "installing":
             dialog.show_installing_state()
+        elif self._install_queued() and self.transfer_manager.get_active_transfers():
+            dialog.show_waiting_state()  # paket hazır, aktarımlar bitince kurulacak
+        self._refresh_update_busy()  # aktarım sürüyorsa: Aktarım Bitince Güncelle · Şimdi Güncelle
 
         def _bring_to_front():
             dialog.raise_()
@@ -1460,6 +1480,8 @@ class Application(QObject):
         finally:
             if self.update_dialog is dialog:
                 self.update_dialog = None
+            self._refresh_update_busy()
+            self._refresh_update_busy()
 
     def _on_dialog_update_accepted(self):
         """Pencerede "Şimdi Güncelle" / "Tekrar dene": indirmeyi başlat (aktarım/yazma izni/kaynak denetimleri orada)."""
@@ -1468,7 +1490,10 @@ class Application(QObject):
             return
         self._silent_update = False
         self._update_requested = True
+        # Kullanıcı istedi: aktarım sürüyorsa ("Aktarım Bitince Güncelle") indirilir, kurulum aktarımlar bitince
+        self._install_when_ready = True
         self._start_update_download(info['version'], info['download_url'], info['file_size'], info['checksum'])
+        self._refresh_update_busy()
 
     def _blocked_text(self, count: int) -> str:
         return t("update_blocked_inline", get_active_language(self.config)).format(count=count)
@@ -1500,8 +1525,10 @@ class Application(QObject):
             return
 
         # Son kez aktarım denetimi: aktarım sürerken indirme/kurulum başlamaz (pencere "indiriliyor"da takılmaz)
+        # Kullanıcı kurulumu istediyse ("Aktarım Bitince Güncelle" / onaylı "Şimdi Güncelle") indirme yine başlar; kurulum
+        # `_start_installation`da bekler (aktarım kesilmez)
         active_transfers = self.transfer_manager.get_active_transfers()
-        if active_transfers:
+        if active_transfers and (silent or not getattr(self, '_install_when_ready', False)):
             if silent:
                 self._silent_update = False
                 self.logger.info("Sessiz güncelleme ertelendi: aktarım sürüyor")
@@ -1568,6 +1595,7 @@ class Application(QObject):
         silent = bool(getattr(self, '_silent_update', False))
         self._silent_update = False
         self._install_when_ready = False
+        self._install_now = False
         dialog = self.update_dialog
         if dialog is not None:
             lang = get_active_language(self.config)
@@ -1588,26 +1616,44 @@ class Application(QObject):
         self._update_failed(error_message)
 
     def _postpone_install_for_transfers(self, count: int):
-        """Kurmadan hemen önce bir aktarım başlamış: kurma, (hazır paketle) beklemeye dön."""
+        """Kurulum anında aktarım sürüyor: kurma, (hazır paketle) beklemeye dön. Kullanıcı istediyse aktarımlar bitince
+        kendiliğinden kurulur (`_resume_requested_install`); pencere "hazır · aktarımlar bitince kurulacak" gösterir."""
         self._update_phase = "idle"
         self._silent_update = False
-        if self.update_dialog is not None:
+        self._install_now = False  # onaylanmamış (yeni başlamış) bir aktarım var: sessizce kesilmez
+        dialog = self.update_dialog
+        if dialog is not None:
             # (Önce pencere: arka planda başlayıp sonra açılan pencere de "indirme tamam"da takılı kalmasın)
-            self.update_dialog.show_notice(self._blocked_text(count))
+            if getattr(self, '_install_when_ready', False) and hasattr(dialog, "show_waiting_state"):
+                dialog.show_waiting_state()
+            else:
+                dialog.show_notice(self._blocked_text(count))
         else:
-            self.logger.info("Güncelleme ertelendi: aktarım başladı (paket hazır, aktarımlar bitince kurulacak)")
+            self.logger.info("Güncelleme ertelendi: aktarım sürüyor (paket hazır, aktarımlar bitince kurulacak)")
+        self._refresh_update_busy()
 
     def _start_installation(self):
         """Start installation process"""
         if getattr(self, '_update_phase', 'idle') != 'downloading':
             return  # iptal edildi ya da durum değişti
+        # Aktarım sürerken ASLA kurulmaz; tek istisna: kullanıcı tam bu aktarımların kesilmesini onayladı ("Şimdi Güncelle")
         active_transfers = self.transfer_manager.get_active_transfers()
-        if active_transfers:
+        if active_transfers and not self._may_interrupt(active_transfers):
             self._postpone_install_for_transfers(len(active_transfers))
             return
+        info = getattr(self, '_pending_update', None) or {}
+        if (not active_transfers and self.update_dialog is None and not info.get('is_mandatory')
+                and getattr(self, '_install_when_ready', False) and self._other_window_open()):
+            # Kullanıcı başka işe geçti (pencere kapalı, Ayarlar / Metin Gönder açık): yeniden başlatma onu kapatırdı
+            self._update_phase = "idle"
+            self._silent_update = False
+            self._notify_update_ready()
+            return
 
-        self.logger.info("Starting installation...")
+        self.logger.info("Starting installation..." + (f" ({len(active_transfers)} aktarım onayla kesiliyor)"
+                                                         if active_transfers else ""))
         self._install_when_ready = False
+        self._install_now = False
         self._update_phase = "installing"
         if self.update_dialog:
             self.update_dialog.show_installing_state()
@@ -1669,6 +1715,7 @@ class Application(QObject):
         """Handle user deferring update"""
         self.logger.info("User deferred update")
         self._install_when_ready = False
+        self._install_now = False
         if hasattr(self, '_pending_update') and self._pending_update:
             self.config.set(
                 'advanced',
@@ -1697,12 +1744,179 @@ class Application(QObject):
         self.logger.info("User cancelled update download")
         self._update_phase = "idle"
         self._install_when_ready = False
+        self._install_now = False
         # İndirme döngüsü bayrağı görüp kendi dosyasını siler (açık dosyayı buradan silmeyi denemeyiz)
         self.update_installer.cancel_download()
         version = getattr(self, '_downloading_version', None)
         if version:
             # İptal de bir "şimdi değil"dir: otomatik kurulum o sürümü arkadan yeniden indirmeye kalkmasın
             self.config.set('advanced', 'declined_update_version', version)
+
+    # ------------------------------------------------------------------ aktarım sürerken güncelleme
+    def _other_window_open(self) -> bool:
+        """Güncelleme penceresi dışında açık (kalıcı) bir pencere var mı (Ayarlar, onay kutusu…)?"""
+        from PyQt6.QtWidgets import QApplication
+        try:
+            modal = QApplication.activeModalWidget()
+        except Exception:
+            return False
+        return modal is not None and modal is not self.update_dialog
+
+    def _may_interrupt(self, active) -> bool:
+        """Kurulum şu aktarımları kesebilir mi: yalnızca kullanıcı "Şimdi Güncelle" ile tam bunları onayladıysa."""
+        if not getattr(self, '_install_now', False):
+            return False
+        confirmed = getattr(self, '_install_now_ids', frozenset())
+        return all(getattr(item, 'transfer_id', None) in confirmed for item in active)
+
+    def _install_queued(self) -> bool:
+        """Kullanıcının istediği kurulum aktarımların bitmesini bekliyor mu (indiriliyor ya da paket hazır)?"""
+        if not getattr(self, '_install_when_ready', False):
+            return False
+        phase = getattr(self, '_update_phase', 'idle')
+        if phase == 'installing':
+            return False
+        if phase == 'downloading':
+            return True
+        ready = getattr(self, '_ready_update', None)
+        info = getattr(self, '_pending_update', None)
+        return bool(ready and info and ready.get('version') == info.get('version'))
+
+    def _refresh_update_busy(self):
+        """Aktarım başladı/bitti ya da kurulum durumu değişti: açık güncelleme penceresi (düğmeler, bilgi satırı), ana
+        penceredeki "aktarımlar bitince kurulacak" baloncuğu ve başlıktaki ↑ ipucu aynı durumu göstersin. Pencere açıkken
+        ya da kurulum beklerken saniyede bir yinelenir (aktarımlar birçok yoldan başlar/biter)."""
+        try:
+            count = len(self.transfer_manager.get_active_transfers())
+        except Exception:
+            count = 0
+        installing_now = bool(getattr(self, '_install_now', False))
+        dialog = getattr(self, 'update_dialog', None)
+        if dialog is not None and hasattr(dialog, "set_busy"):
+            dialog.set_busy(count, stopping=installing_now)
+        queued = self._install_queued()
+        text = ""
+        if count and queued:
+            lang = get_active_language(self.config)
+            if installing_now:
+                key = "update_wait_stopping"
+            elif getattr(self, '_update_phase', 'idle') == 'downloading':
+                key = "update_wait_downloading"
+            else:
+                key = "update_wait_ready"
+            text = t(key, lang)
+        window = getattr(self, 'window', None)
+        setter = getattr(window, "set_update_waiting", None)
+        if callable(setter):
+            setter(text)
+        self._keep_busy_timer(dialog is not None or queued)
+
+    def _keep_busy_timer(self, needed: bool) -> None:
+        from PyQt6.QtWidgets import QApplication
+        timer = getattr(self, '_busy_timer', None)
+        if not needed:
+            if timer is not None:
+                timer.stop()
+            return
+        if QApplication.instance() is None:
+            return
+        if timer is None:
+            timer = QTimer()
+            timer.setInterval(1000)
+            timer.timeout.connect(self._refresh_update_busy)
+            self._busy_timer = timer
+        if not timer.isActive():
+            timer.start()
+
+    def _confirm_interrupt_transfers(self, parent, count: int) -> bool:
+        """"Şimdi Güncelle" aktarım sürerken: süren aktarımlar kesilsin mi? (varsayılan ve Esc: Vazgeç)"""
+        from src.gui.trust_dialog import ask_confirm
+        lang = get_active_language(self.config)
+        return ask_confirm(parent, t("update_stop_title", lang), t("update_stop_text", lang).format(count=count),
+                           t("update_stop_yes", lang), t("update_stop_no", lang))
+
+    def _request_install_now(self):
+        """Pencerenin ikincil "Şimdi Güncelle" / "Şimdi Kur" düğmesi ya da baloncuktaki "Şimdi Kur…". Aktarım sürüyorsa önce
+        sorulur; evet denirse güncelleme indirilir (hazırsa hemen) ve kurulum ONAYLANAN aktarımları keser. Kesilen
+        aktarımların yarım dosyaları silinmez (devam edebilir); onaydan sonra başlayan aktarım kesilmez, beklenir."""
+        import os
+        info = self._pending_update
+        if not info or getattr(self, '_update_phase', 'idle') == 'installing':
+            return
+        active = self.transfer_manager.get_active_transfers()
+        if not active:
+            self._on_dialog_update_accepted()  # aktarım bu arada bitti: soru yok
+            return
+        unsupported = self._install_unsupported_reason()
+        if unsupported:
+            self._update_failed(unsupported, retry=False)
+            return
+        exe = current_exe()
+        try:
+            self_update.check_writable(exe)  # kurulamayacaksa aktarımlar boşuna kesilmesin
+        except self_update.PackageError as exc:
+            self.logger.error(f"Güncelleme için klasör yazılamıyor: {exc}")
+            lang = get_active_language(self.config)
+            self._update_failed(t("update_no_write", lang).format(folder=os.path.dirname(exe)))
+            return
+        parent = self.update_dialog or self.window
+        if not self._confirm_interrupt_transfers(parent, len(active)):
+            return  # Vazgeç: aktarımlar sürer, pencere olduğu gibi kalır
+        self.logger.info(f"Kullanıcı onayladı: {len(active)} aktarım kesilip güncelleme kurulacak")
+        self._install_now = True
+        self._install_now_ids = frozenset(getattr(item, 'transfer_id', None) for item in active)
+        self._install_when_ready = True
+        self._update_requested = True
+        self._silent_update = False
+        if getattr(self, '_update_phase', 'idle') == 'downloading':
+            self._refresh_update_busy()  # indirme bitince kurulur
+            return
+        self._start_update_download(info['version'], info['download_url'], info['file_size'], info['checksum'])
+        self._refresh_update_busy()
+
+    def _show_update_wait_menu(self):
+        """Baloncuğa tıklandı: Şimdi Kur… · Kurulumu Ertele · Ayrıntılar…"""
+        from PyQt6.QtGui import QCursor
+        menu = self._build_update_wait_menu()
+        menu.exec(QCursor.pos())
+        menu.deleteLater()
+
+    def _build_update_wait_menu(self):
+        from PyQt6.QtWidgets import QMenu
+        lang = get_active_language(self.config)
+        menu = QMenu(self.window)
+        if not getattr(self, '_install_now', False):
+            menu.addAction(t("update_wait_install_now", lang), self._request_install_now)
+        menu.addAction(t("update_wait_postpone", lang), self._postpone_waiting_install)
+        menu.addSeparator()
+        menu.addAction(t("update_wait_details", lang), self.show_pending_update)
+        return menu
+
+    def _postpone_waiting_install(self):
+        """Baloncuktaki "Kurulumu Ertele": aktarımlar bitince kurulmaz ("Daha Sonra" ile aynı; ↑ ve tepsi satırı kalır).
+        İndirme sürüyorsa durdurulur (İptal ile aynı), inmiş paket saklanır."""
+        if getattr(self, '_update_phase', 'idle') == 'downloading':
+            self._cancel_update_download()
+        else:
+            self._defer_update()
+        self._refresh_update_busy()
+
+    def _notify_update_ready(self):
+        """Paket hazır ama kurulum bekletildi: tepsi balonu; tıklanınca güncelleme penceresi açılır ("Şimdi Güncelle" kurar)."""
+        lang = get_active_language(self.config)
+        title, text = t("notify_update_ready", lang), t("update_ready_click", lang)
+        self._notification_click = ("update", time.time())
+        try:
+            if not self.tray_icon.show_message(title, text):
+                SystemToast.show(title, text)
+        except Exception:
+            pass
+        self._refresh_update_busy()
+
+    def _on_tray_message_clicked(self):
+        click, self._notification_click = getattr(self, '_notification_click', None), None
+        if click and click[0] == "update" and time.time() - click[1] < 600:
+            QTimer.singleShot(0, self.show_pending_update)
 
     def _handle_file_received_gui(self, transfer: Transfer):
         """Handle file received - main thread"""

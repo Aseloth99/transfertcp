@@ -422,10 +422,15 @@ class SettingsPreviewTest(_QtCase):
         self.assertEqual(palette.accent_key(), "violet")
         self.assertEqual(window.current_theme, "light")
 
-    def test_dialog_is_custom_framed_and_tab_title_keeps_the_ampersand(self) -> None:
+    def test_dialog_is_custom_framed_and_nav_titles_match_the_locale(self) -> None:
+        from src.gui.settings import SettingsDialog
+        from src.utils.locales import t
+
         window, dialog, _ = self._open()
         self.assertTrue(dialog.windowFlags() & Qt.WindowType.FramelessWindowHint)
-        self.assertEqual(dialog.nav_buttons[2].text().replace("&&", "&"), "Ağ ve Gelişmiş")
+        # "&" düğme yazısında hızlandırıcı sayılmasın diye kaçışlı yazılır: ekranda yerel metnin aynısı görünür
+        self.assertEqual([b.text().replace("&&", "&") for b in dialog.nav_buttons],
+                         [t(key, "tr") for key, _icon in SettingsDialog.NAV])
         self.assertEqual(len(dialog._accent_btns), 10)
         self.assertTrue(dialog._accent_btns["cyan"].isChecked())
 
@@ -640,32 +645,37 @@ class SettingsNavTest(_QtCase):
         self.addCleanup(dialog.deleteLater)
         return window, dialog
 
-    def test_sidebar_has_checkable_nav_buttons_with_colored_icons(self) -> None:
+    def test_sidebar_has_checkable_nav_buttons_with_line_icons(self) -> None:
         from PyQt6.QtWidgets import QTabWidget
 
-        from src.gui.icons import menu_icon
+        from src.gui import palette
+        from src.gui.settings_icons import settings_icon
 
         _window, dialog = self._dialog()
+        active, idle = palette.nav_colors("dark")[1], "#9e9e9e"
         self.assertEqual(dialog.sidebar.objectName(), "sidebar")
-        self.assertEqual(dialog.settings_pane.objectName(), "settingsPane")
         self.assertEqual([b.text().replace("&&", "&") for b in dialog.nav_buttons],
-                         ["Genel", "Transfer", "Ağ ve Gelişmiş"])
-        self.assertEqual(dialog.stack.count(), 3)
+                         ["Genel", "Görünüm", "Transfer", "Güvenlik", "Ağ", "Gelişmiş", "Hakkında"])
+        self.assertEqual(dialog.stack.count(), 7)
         self.assertEqual(dialog.findChildren(QTabWidget), [], "üst sekme çubuğu kalmadı")
-        for btn, name in zip(dialog.nav_buttons, ("settings", "send", "network")):
+        names = ("general", "appearance", "transfer", "security", "network", "advanced", "about")
+        for index, (btn, name) in enumerate(zip(dialog.nav_buttons, names)):
             self.assertEqual(btn.objectName(), "nav_btn")
             self.assertTrue(btn.isCheckable() and btn.autoExclusive())
             btn.ensurePolished()   # stil sayfası uygulandıktan sonra da 38 px (QSS min/max-height sabit boyu ezmesin)
             self.assertEqual((btn.minimumHeight(), btn.maximumHeight()), (38, 38))
-            self.assertTrue(_same_icon(btn.icon(), menu_icon(name)), name)
-        self.assertEqual([b.isChecked() for b in dialog.nav_buttons], [True, False, False])
-        dialog.nav_buttons[2].click()
-        self.assertEqual(dialog.stack.currentIndex(), 2)
-        self.assertEqual([b.isChecked() for b in dialog.nav_buttons], [False, False, True])
-        self.assertTrue(dialog.stack.widget(0).isAncestorOf(dialog.theme_combo))
+            # tek renk çizgi simge: seçili sekmede vurgu tonu, diğerlerinde soluk yazı rengi (Lumina 1.3)
+            self.assertTrue(_same_icon(btn.icon(), settings_icon(name, active if index == 0 else idle)), name)
+        self.assertEqual([b.isChecked() for b in dialog.nav_buttons], [i == 0 for i in range(7)])
+        dialog.nav_buttons[4].click()
+        self.assertEqual(dialog.stack.currentIndex(), 4)
+        self.assertEqual([b.isChecked() for b in dialog.nav_buttons], [i == 4 for i in range(7)])
+        self.assertTrue(_same_icon(dialog.nav_buttons[4].icon(), settings_icon("network", active)))
+        self.assertTrue(dialog.stack.widget(1).isAncestorOf(dialog.theme_combo))
+        self.assertTrue(dialog.stack.widget(4).isAncestorOf(dialog.device_name_edit))
         self.assertGreaterEqual(dialog.sidebar.width(), 150)
         dialog.prepare_content()
-        self.assertGreaterEqual(dialog.width(), dialog.sidebar.width() + dialog._MIN_W)
+        self.assertGreaterEqual(dialog.width(), dialog._MIN_W + dialog.chrome_size().width())
 
     def test_nav_rules_match_lumina(self) -> None:
         from src.gui import palette
@@ -1132,22 +1142,26 @@ class SharedLookTest(_QtCase):
                          "border-radius: 8px;", "padding: 6px 10px;"):
                 self.assertIn(decl, tip, theme)
 
-    def test_settings_cards_have_a_neutral_12pt_header(self) -> None:
-        """Ayar sayfaları tek kart düzeni: başlık vurgu renginde DEĞİL, temanın yazı renginde 12 pt / 700."""
+    def test_settings_pages_have_a_neutral_12pt_header_and_row_cards(self) -> None:
+        """Ayar sayfaları (Lumina 1.3 düzeni): başlık vurgu renginde DEĞİL, temanın yazı renginde 12 pt / 700; ayarlar
+        8 px köşeli kartlarda, satırlar arasında ince çizgi, açıklamalar soluk yazı renginde."""
         ink = {"dark": "#e8e8e8", "light": "#1a1a1a"}
+        muted = {"dark": "#9e9e9e", "light": "#616161"}
+        card_bg = {"dark": "#2a2a2a", "light": "#f5f5f5"}
         for theme in ("dark", "light"):
             with open(os.path.join(ROOT, "assets", "styles", f"{theme}.qss"), encoding="utf-8") as fh:
                 qss = fh.read()
-            for selector in ("QGroupBox::title", "QWidget#settingsDialog QGroupBox::title"):
+            for selector in ("QGroupBox::title", "QLabel#section_header"):
                 rule = _strict_rule(qss, selector)
                 for decl in (f"color: {ink[theme]};", "font-size: 12pt;", "font-weight: 700;"):
                     self.assertIn(decl, rule, (theme, selector))
-            card = _strict_rule(qss, "QWidget#settingsDialog QGroupBox")
-            # başlık kutunun KENDİ yazı tipiyle çizilir (::title yazı tipi almaz); alt ögelere yayılmaz
-            for decl in ("border-radius: 10px;", "margin-top: 10px;", "padding: 12px 10px 10px 10px;",
-                         "font-size: 12pt;", "font-weight: 700;"):
+            card = _strict_rule(qss, "QFrame#setting_card")
+            for decl in (f"background-color: {card_bg[theme]};", "border-radius: 8px;", "border: 1px solid "):
                 self.assertIn(decl, card, theme)
-            self.assertIn("border: 1px solid ", _strict_rule(qss, "QGroupBox"), theme)
+            line = re.search(r"border: 1px solid (#[0-9a-f]{6});", card).group(1)
+            self.assertIn(f"background-color: {line};", _strict_rule(qss, "QFrame#row_divider"), theme)
+            self.assertIn(f"color: {muted[theme]};", _strict_rule(qss, "QLabel#row_desc, QLabel#row_value"), theme)
+            self.assertNotIn("QGroupBox", qss[qss.index("QFrame#sidebar"):qss.index("QFrame#setting_card")])
 
     def test_combo_hover_border_follows_the_accent(self) -> None:
         with open(os.path.join(ROOT, "assets", "styles", "dark.qss"), encoding="utf-8") as fh:
@@ -1246,7 +1260,7 @@ class SharedLookTest(_QtCase):
             header = _strict_rule(qss, "QGroupBox::title")
             self.assertIn("font-size: 12pt;", header, theme)
             self.assertIn("font-weight: 700;", header, theme)
-            for selector in ("QLabel#settingsHint", "QLabel#manualDialogHint"):
+            for selector in ("QLabel#manualDialogHint",):
                 self.assertIn("font-size: 9pt;", _strict_rule(qss, selector), (theme, selector))
             for selector in ("QPushButton", "QWidget#settingsDialog QPushButton#settingsFooterBtn",
                              "QPushButton#dialogCompactBtn"):

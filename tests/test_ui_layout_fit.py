@@ -189,19 +189,23 @@ class SettingsFormAlignmentTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.app = QApplication.instance() or QApplication([])
 
-    def test_labels_are_as_tall_as_fields_and_bands_are_transparent(self) -> None:
-        from PyQt6.QtWidgets import QLabel
-
+    def test_fields_are_36_px_and_row_bands_are_transparent(self) -> None:
         from src.gui.settings import SettingsDialog
 
         dialog = SettingsDialog()
         self.addCleanup(dialog.deleteLater)
-        labels = dialog.findChildren(QLabel, "settingsFieldLabel")
-        self.assertTrue(labels)
-        for label in labels:
-            self.assertEqual(label.minimumHeight(), dialog._FIELD_H, label.text())
-        folder_field = dialog.download_folder_edit.parentWidget()
-        self.assertIn("transparent", folder_field.styleSheet())
+        for field in (dialog.device_name_edit, dialog.download_folder_edit, dialog.port_spin, dialog.chunk_size_combo,
+                      dialog.speed_limit_spin, dialog.max_concurrent_spin, dialog.theme_combo, dialog.language_combo,
+                      dialog.log_level_combo, dialog.browse_btn):
+            self.assertEqual((field.minimumHeight(), field.maximumHeight()), (dialog._FIELD_H, dialog._FIELD_H),
+                             field.objectName())
+        # satırların arkasında genel QWidget zemininden gri bant kalmasın: kart içindeki satırlar ve yazılar saydam
+        for theme in ("dark", "light"):
+            with open(os.path.join(ROOT, "assets", "styles", f"{theme}.qss"), encoding="utf-8") as handle:
+                qss = handle.read()
+            match = re.search(r"QFrame#setting_card QWidget#setting_row,[^{]*\{([^}]*)\}", qss)
+            self.assertIsNotNone(match, theme)
+            self.assertIn("background-color: transparent;", match.group(1), theme)
 
 
 if __name__ == "__main__":

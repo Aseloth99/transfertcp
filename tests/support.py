@@ -243,7 +243,11 @@ class FakeUpdateDialog:
 
     def __init__(self):
         self.calls = []
+        self.busy = []  # set_busy çağrıları (sayı, kesilecek mi): `calls` sırasını bozmasın diye ayrı
 
+    def set_busy(self, count, stopping=False): self.busy.append((count, stopping))
+    def show_waiting_state(self): self.calls.append("waiting")
+    def show_ready(self): self.calls.append("ready")
     def show_downloading_state(self): self.calls.append("downloading")
     def show_download_complete(self): self.calls.append("complete")
     def show_installing_state(self): self.calls.append("installing")
@@ -266,7 +270,9 @@ APP_UPDATE_METHODS = (
     "_notify_silent_failure", "_is_idle_for_update", "_auto_update_enabled", "_try_auto_update",
     "_on_dialog_update_accepted", "_cancel_update_download", "_defer_update", "_on_update_available",
     "_schedule_auto_update", "_open_update_dialog", "show_pending_update", "_background_update_download",
-    "_resume_requested_install",
+    "_resume_requested_install", "_other_window_open", "_may_interrupt", "_install_queued", "_refresh_update_busy",
+    "_confirm_interrupt_transfers", "_request_install_now", "_build_update_wait_menu",
+    "_show_update_wait_menu", "_postpone_waiting_install", "_notify_update_ready", "_on_tray_message_clicked",
 )
 
 
@@ -307,10 +313,14 @@ def make_update_app(*, dialog=None, transfers=0, visible=False, minimized=False,
         ),
         _silent_update=False, _auto_update_timer=None, download_thread=None, install_thread=None,
         _update_phase="idle", _downloading_version=None, _ready_update=None, _quitting_for_update=False,
+        _install_when_ready=False, _update_requested=False, _install_now=False, _install_now_ids=frozenset(),
+        _notification_click=None, _busy_timer=None,
     )
     for name in APP_UPDATE_METHODS:
         setattr(app, name, types.MethodType(getattr(app_module.Application, name), app))
     app.update_is_idle = app_module.Application.update_is_idle
+    # Saniyelik durum zamanlayıcısı sahte uygulamaya bağlanmaz (Qt bağlantısı SimpleNamespace'e zayıf başvuru kuramaz)
+    app._keep_busy_timer = lambda needed: None
     return app
 
 

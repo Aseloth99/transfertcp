@@ -1,25 +1,22 @@
-"""Settings dialog — kompakt, hizalı, kaydırmasız düzen."""
+"""Ayarlar penceresi — Lumina 1.3 düzeni: kenar çubuğu + gruplanmış satırlar, kaydırmasız."""
 
 from __future__ import annotations
 
 from PyQt6.QtCore import Qt, pyqtSignal, QSize, QRectF, QTimer
-from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
+from PyQt6.QtGui import QColor, QIcon, QPainter, QPen
 from PyQt6.QtWidgets import (
     QAbstractButton,
+    QApplication,
     QButtonGroup,
     QCheckBox,
     QComboBox,
     QFileDialog,
     QFrame,
-    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QPushButton,
-    QSizePolicy,
     QSpinBox,
-    QFormLayout,
-    QGridLayout,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
@@ -32,10 +29,25 @@ from ..utils.ports import DEFAULT_TRANSFER_PORT
 from ..utils.locales import AUTO_LANGUAGE, get_active_language, language_choices, t, create_language_icon
 from .widgets.stepper_spinbox import StepperSpinBox
 from .widgets.glyph_icons import glyph_color
-from .icons import trash_icon, history_icon, info_icon, menu_icon
+from .icons import trash_icon, history_icon
 from .chrome_dialog import ChromeDialog
 from .message_box import MessageBox
-from .palette import ACCENTS, DEFAULT_ACCENT, accent_color, accent_label, is_dark
+from .notice_bar import LinkLabel
+from .palette import ACCENTS, DEFAULT_ACCENT, accent_label, is_dark, nav_colors, update_accent_text
+from .settings_icons import settings_icon
+from .settings_rows import (
+    CONTROL_WIDTH,
+    CheckRow,
+    HeroCard,
+    SettingGroup,
+    SettingRow,
+    feature_rows,
+    fit_pages,
+    fit_sidebar,
+    make_nav_button,
+    make_page,
+    page_width,
+)
 
 
 class AccentSwatch(QAbstractButton):
@@ -79,16 +91,23 @@ class AccentSwatch(QAbstractButton):
 
 
 class SettingsDialog(ChromeDialog):
-    """Ayarlar penceresi (özel üst çubuklu). Tema, dil ve vurgu seçimi ana pencerede canlı önizlenir;
-    Kaydet kalıcı yapar, İptal/Esc/✕ eski görünüme döndürür."""
+    """Ayarlar penceresi (özel üst çubuklu; Lumina 1.3 düzeni). Solda tek renk simgeli sekmeler (Genel, Görünüm,
+    Transfer, Güvenlik, Ağ, Gelişmiş, Hakkında) ve altta sürüm; sağda sayfalar. Her sayfa bir başlık ve gruplanmış
+    satırlardan oluşur: solda simge ya da onay kutusu, ortada başlık ve kısa açıklama, sağda kontrol
+    (`settings_rows`). Tema, dil ve vurgu seçimi ana pencerede canlı önizlenir; Kaydet kalıcı yapar, İptal/Esc/✕ eski
+    görünüme döndürür."""
 
     settings_changed = pyqtSignal()
 
     _FIELD_H = 36
-    _LABEL_W = 145
-    _MIN_W = 640  # sağdaki sayfa paneli (kenar çubuğu ayrıca eklenir)
-    _MAX_W = 760
-    _BODY_SPACING = 12
+    _MIN_W = 760        # içerik genişliği (kenar çubuğu + sayfa): sağda 220 px alanla açıklamalar tek satıra sığsın
+    _BODY_SPACING = 14
+    _SPIN_W = 220       # "0 MB/s (0 = sınırsız)" + artır/azalt düğmeleri sığsın
+    PAGE_GENERAL, PAGE_APPEARANCE, PAGE_TRANSFER, PAGE_SECURITY, PAGE_NETWORK, PAGE_ADVANCED, PAGE_ABOUT = range(7)
+    # (sekme adı anahtarı, simge)
+    NAV = (("tab_general", "general"), ("tab_appearance", "appearance"), ("tab_transfer", "transfer"),
+           ("security", "security"), ("tab_network", "network"), ("tab_advanced_short", "advanced"),
+           ("about", "about"))
 
     def __init__(self, parent=None):
         self.config = get_config()
@@ -100,6 +119,8 @@ class SettingsDialog(ChromeDialog):
         self._loading = True  # yükleme sırasında önizleme tetiklenmesin
         self._accent_key = DEFAULT_ACCENT
         self._accent_btns: dict[str, AccentSwatch] = {}
+        self._rows: list[SettingRow] = []          # simgeli satırlar: tema değişince simgeler yeniden boyanır
+        self._feature_rows: list[SettingRow] = []
 
         self.body.setObjectName("settingsDialog")
         self.setModal(True)
@@ -108,74 +129,61 @@ class SettingsDialog(ChromeDialog):
         self._load_settings()
         self._loading = False
 
+    def _current_version(self) -> str:
+        from ..utils.updater import UpdateChecker
+        return UpdateChecker().get_current_version()
+
     def _setup_ui(self) -> None:
         root = QVBoxLayout(self.body)
-        root.setContentsMargins(14, 8, 14, 14)
-        root.setSpacing(0)
+        root.setContentsMargins(12, 12, 12, 14)
+        root.setSpacing(14)
 
-        # Dört uygulamada aynı iskelet (Lumina): solda renkli simgeli sekmeler, sağda sayfa paneli
         body_row = QHBoxLayout()
-        body_row.setContentsMargins(0, 4, 0, 10)
+        body_row.setContentsMargins(0, 0, 0, 0)
         body_row.setSpacing(self._BODY_SPACING)
 
         self.sidebar = QFrame()
         self.sidebar.setObjectName("sidebar")
         side_layout = QVBoxLayout(self.sidebar)
-        side_layout.setContentsMargins(8, 8, 8, 8)
-        side_layout.setSpacing(6)
+        side_layout.setContentsMargins(8, 8, 8, 10)
+        side_layout.setSpacing(4)
 
-        self.settings_pane = QFrame()
-        self.settings_pane.setObjectName("settingsPane")
-        pane_layout = QVBoxLayout(self.settings_pane)
-        pane_layout.setContentsMargins(10, 10, 10, 10)
         self.stack = QStackedWidget()
         self.stack.setObjectName("settingsStack")
-        pane_layout.addWidget(self.stack)
+        self.page_headers: list[QLabel] = []
 
         self.nav_buttons: list[QPushButton] = []
-        pages = (
-            (self._create_general_tab, "tab_general", "settings"),     # mor dişli
-            (self._create_transfer_tab, "tab_transfer", "send"),       # aktarım
-            (self._create_advanced_tab, "tab_advanced", "network"),    # ağ
-        )
-        for index, (build, key, icon) in enumerate(pages):
+        builders = (self._create_general_tab, self._create_appearance_tab, self._create_transfer_tab,
+                    self._create_security_tab, self._create_network_tab, self._create_advanced_tab,
+                    self._create_about_tab)
+        for index, (build, (key, _icon)) in enumerate(zip(builders, self.NAV)):
             self.stack.addWidget(build())
             # "&" düğme yazısında hızlandırıcı sayılıp kaybolmasın ("Network & Advanced"): kaçışlı yazılır
-            btn = QPushButton(t(key, self.lang).replace("&", "&&"), self.sidebar)
-            btn.setObjectName("nav_btn")
-            btn.setCheckable(True)
-            btn.setAutoExclusive(True)
-            btn.setFixedHeight(38)
-            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            btn.setIcon(menu_icon(icon))
+            btn = make_nav_button(t(key, self.lang).replace("&", "&&"), self.sidebar)
             btn.clicked.connect(lambda _=False, i=index: self._switch_tab(i))
             side_layout.addWidget(btn)
             self.nav_buttons.append(btn)
         side_layout.addStretch()
+        # Kenar çubuğunun dibinde sürüm (Windows 11 Ayarlar'daki gibi; Hakkında'yı açmadan görünür)
+        self.lbl_sidebar_version = QLabel(f"TransferTCP {self._current_version()}", self.sidebar)
+        self.lbl_sidebar_version.setObjectName("sidebar_version")
+        self.lbl_sidebar_version.setContentsMargins(10, 0, 0, 0)
+        side_layout.addWidget(self.lbl_sidebar_version)
         self._fit_sidebar()
         self.nav_buttons[0].setChecked(True)
+        self.stack.setCurrentIndex(0)
 
         body_row.addWidget(self.sidebar)
-        body_row.addWidget(self.settings_pane, 1)
+        body_row.addWidget(self.stack, 1)
 
-        sep = QFrame()
-        sep.setObjectName("settingsFooterSep")
-        sep.setFrameShape(QFrame.Shape.HLine)
-        sep.setFixedHeight(1)
-
+        # Alt satır: Varsayılanlara Sıfırla solda; İptal ve ana düğme (Kaydet) en sağda
         footer = QHBoxLayout()
-        footer.setContentsMargins(0, 10, 0, 0)
+        footer.setContentsMargins(0, 0, 0, 0)
         footer.setSpacing(8)
 
         self.reset_btn = QPushButton(t("reset_defaults", self.lang))
         self.reset_btn.setObjectName("settingsFooterBtn")
         self.reset_btn.clicked.connect(self._reset_settings)
-
-        self.about_btn = QPushButton(t("about", self.lang))
-        self.about_btn.setIcon(info_icon(accent_color()))
-        self.about_btn.setIconSize(QSize(16, 16))
-        self.about_btn.setObjectName("settingsFooterBtn")
-        self.about_btn.clicked.connect(self._show_about)
 
         self.cancel_btn = QPushButton(t("cancel", self.lang))
         self.cancel_btn.setObjectName("settingsFooterBtn")
@@ -188,124 +196,69 @@ class SettingsDialog(ChromeDialog):
         self.save_btn.setDefault(True)
 
         footer.addWidget(self.reset_btn)
-        footer.addWidget(self.about_btn)
         footer.addStretch()
         footer.addWidget(self.cancel_btn)
         footer.addWidget(self.save_btn)
 
         root.addLayout(body_row, 1)
-        root.addWidget(sep)
         root.addLayout(footer)
 
         for cb in self.findChildren(QCheckBox):
             cb.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._apply_icons()
 
     def _fit_sidebar(self) -> None:
         """Seçili sekme kalın yazılır; en uzun ad kalınken de sığsın (Lumina ile aynı hesap)."""
-        font = QFont(self.nav_buttons[0].font())
-        font.setPixelSize(13)
-        font.setBold(True)
-        text = max(QFontMetrics(font).horizontalAdvance(b.text().replace("&&", "&")) for b in self.nav_buttons)
-        # 8 + 8 kenar boşluğu + 2 çerçeve, 10 sol dolgu, 16 simge + 4 ara, 16 sağ dolgu, 8 nefes payı
-        self.sidebar.setFixedWidth(max(150, text + 72))
+        fit_sidebar(self.sidebar, self.nav_buttons)
 
     def _switch_tab(self, index: int) -> None:
         self.stack.setCurrentIndex(index)
         for i, btn in enumerate(self.nav_buttons):
             btn.setChecked(i == index)
+        self._refresh_nav_icons()
 
     def prepare_content(self) -> None:
-        """Pencereyi en yüksek sayfaya göre boyutla — fazla boşluk kalmasın (çerçeve payı dahil)."""
+        """Pencereyi en uzun sayfaya göre sabit boyutla (kaydırmasız; sarılan açıklamalar sayfa genişliğinde ölçülür)."""
         self.ensurePolished()
         for widget in self.findChildren(QWidget):
             widget.ensurePolished()
-        max_w, max_h = self._MIN_W, 0
-        current = self.stack.currentIndex()
         # Güncelleme satırı pencere açıkken "↑ Güncelle · vX" düğmesine dönüşebilir: en uzun hâliyle ölçülür. Yoksa
-        # sabit boyutlu pencerede yer kalmıyor, Qt aradaki boşluğu ezip iki düğmeyi birbirine değdiriyordu.
+        # sabit boyutlu pencerede yer kalmıyor, Qt aradaki boşluğu ezip düğmeleri birbirine değdiriyordu.
         button_was_hidden = self.update_open_btn.isHidden()
         status_was_hidden = self.update_status.isHidden()
         self.update_open_btn.setVisible(True)
         self.update_status.setVisible(False)
         try:
-            for i in range(self.stack.count()):
-                self.stack.setCurrentIndex(i)
-                page = self.stack.widget(i)
-                if page is None:
-                    continue
-                page.adjustSize()
-                hint = page.sizeHint()
-                max_w = max(max_w, hint.width())
-                max_h = max(max_h, hint.height())
+            fit_pages(self.stack, page_width(self._MIN_W, self.sidebar, gap=self._BODY_SPACING))
         finally:
             self.update_open_btn.setVisible(not button_was_hidden)
             self.update_status.setVisible(not status_was_hidden)
-        self.stack.setCurrentIndex(current)
-
-        margins = self.body.layout().contentsMargins()
-        pane = self.settings_pane.layout().contentsMargins()
-        inner_h = (
-            self.save_btn.sizeHint().height()
-            + margins.top() + margins.bottom()
-            + pane.top() + pane.bottom()
-            + 4 + 10 + 1 + 10  # gövde satırı üst/alt boşluğu, ayırıcı, alt çubuk üst boşluğu
-            + 8
-        )
+        # Yükseklik sarılan yazıların bu genişlikteki gerçek satır sayısıyla (heightForWidth) ölçülür: sizeHint onları
+        # dar bir tahminle ölçüp pencereyi gereğinden uzun açıyordu (`fit_content` ikisinin büyüğünü alır)
+        lay = self.layout()
+        lay.invalidate()
+        lay.activate()
         chrome = self.chrome_size()
-        # sağdaki sayfa alanı eskisi kadar geniş kalır; kenar çubuğu yanına eklenir
-        content = min(max(max_w + pane.left() + pane.right() + 4, self._MIN_W), self._MAX_W)
-        width = content + self.sidebar.width() + self._BODY_SPACING + margins.left() + margins.right()
-        height = max(max_h + inner_h, self.sidebar.sizeHint().height() + inner_h) + chrome.height()
-        self.setFixedSize(width + chrome.width(), height)
+        width = max(lay.sizeHint().width(), self._MIN_W + chrome.width())
+        height = lay.totalHeightForWidth(width) if lay.hasHeightForWidth() else lay.sizeHint().height()
+        self.setFixedSize(width, max(height, lay.totalMinimumSize().height()))
 
-    @staticmethod
-    def _page_layout() -> QVBoxLayout:
-        layout = QVBoxLayout()
-        layout.setContentsMargins(0, 4, 0, 0)
-        layout.setSpacing(8)
-        return layout
+    # ------------------------------------------------------------------ yapı
+    def _row(self, icon: str | None, title: str, desc: str = "", control=None, control_top: bool = False) -> SettingRow:
+        row = SettingRow(icon, title, desc, control, control_top=control_top)
+        self._rows.append(row)
+        return row
 
-    @staticmethod
-    def _inner_layout() -> QVBoxLayout:
-        layout = QVBoxLayout()
-        layout.setContentsMargins(10, 6, 10, 8)
-        layout.setSpacing(8)
-        return layout
+    def _page(self, title_key: str):
+        page, layout, header = make_page(t(title_key, self.lang))
+        self.page_headers.append(header)
+        return page, layout
 
-    @staticmethod
-    def _finish_page(widget: QWidget, layout: QVBoxLayout) -> QWidget:
-        widget.setLayout(layout)
-        widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
-        return widget
-
-    def _make_form(self) -> QFormLayout:
-        form = QFormLayout()
-        form.setContentsMargins(0, 0, 0, 0)
-        form.setHorizontalSpacing(8)
-        form.setVerticalSpacing(8)
-        form.setLabelAlignment(
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
-        )
-        form.setFormAlignment(
-            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
-        )
-        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
-        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.DontWrapRows)
-        return form
-
-    def _form_label(self, text: str) -> QLabel:
-        label = QLabel(text)
-        label.setObjectName("settingsFieldLabel")
-        label.setMinimumWidth(self._LABEL_W)
-        label.setMaximumWidth(self._LABEL_W)
-        # QFormLayout etiketi satırın tepesine koyar: alan yüksekliğini alsın ki yazı alanın ortasına hizalansın
-        label.setMinimumHeight(self._FIELD_H)
-        label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        return label
-
-    def _prepare_field(self, widget: QWidget) -> QWidget:
+    def _prepare_field(self, widget: QWidget, width: int = CONTROL_WIDTH) -> QWidget:
+        """Satırın sağındaki alan: 36 px yükseklik (dört uygulamada aynı) ve sabit genişlik."""
         widget.setFixedHeight(self._FIELD_H)
-        widget.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        if width:
+            widget.setFixedWidth(width)
         if isinstance(widget, QLineEdit):
             widget.setObjectName("settingsLineEdit")
         elif isinstance(widget, QComboBox):
@@ -314,193 +267,195 @@ class SettingsDialog(ChromeDialog):
             widget.setObjectName("settingsSpin")
         return widget
 
-    def _add_form_row(self, form: QFormLayout, label_text: str, field: QWidget):
-        form.addRow(self._form_label(label_text), self._prepare_field(field))
+    def _button(self, text: str = "") -> QPushButton:
+        button = QPushButton(text)
+        button.setObjectName("settingsFooterBtn")
+        button.setFixedHeight(self._FIELD_H)
+        button.setCursor(Qt.CursorShape.PointingHandCursor)
+        return button
 
-    def _add_form_meta_row(self, form: QFormLayout, label_text: str, value: QLabel):
-        value.setMinimumHeight(self._FIELD_H)
-        value.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        form.addRow(self._form_label(label_text), value)
+    @staticmethod
+    def _value_label() -> QLabel:
+        label = QLabel()
+        label.setObjectName("row_value")
+        label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        return label
 
+    # ------------------------------------------------------------------ 1. Genel
     def _create_general_tab(self) -> QWidget:
-        widget = QWidget()
-        widget.setObjectName("settingsPage")
-        layout = self._page_layout()
+        page, layout = self._page("tab_general")
 
-        device_group = QGroupBox(t("group_device_settings", self.lang))
-        device_inner = self._inner_layout()
-        device_form = self._make_form()
-        self.device_name_edit = QLineEdit()
-        self.device_name_edit.setPlaceholderText(get_hostname())
-        self._add_form_row(device_form, t("device_name", self.lang), self.device_name_edit)
-        self.hostname_value = QLabel()
-        self.hostname_value.setObjectName("settingsMeta")
-        self._add_form_meta_row(device_form, t("computer_name", self.lang), self.hostname_value)
-        self.local_ip_value = QLabel()
-        self.local_ip_value.setObjectName("settingsMeta")
-        self.local_ip_value.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self._add_form_meta_row(device_form, t("local_ip", self.lang), self.local_ip_value)
-        device_inner.addLayout(device_form)
-        device_hint = QLabel(t("device_visible_hint", self.lang))
-        device_hint.setObjectName("settingsHint")
-        device_hint.setWordWrap(True)
-        device_inner.addWidget(device_hint)
-        device_group.setLayout(device_inner)
+        self.language_combo = QComboBox()
+        self.language_combo.setIconSize(QSize(22, 15))
+        for code, label in language_choices(include_auto=True, lang=self.lang):
+            self.language_combo.addItem(create_language_icon(code), label, code)
+        self._prepare_field(self.language_combo, 0)
+        self.language_combo.setMinimumWidth(CONTROL_WIDTH)
+        self.language_combo.currentIndexChanged.connect(self._preview)
+        lang_group = SettingGroup()
+        lang_group.add(self._row("globe", t("language", self.lang), t("settings_lang_desc", self.lang),
+                                 self.language_combo))
+        layout.addWidget(lang_group)
 
-        appearance_group = QGroupBox(t("tab_appearance", self.lang))
-        appearance_inner = self._inner_layout()
-        appearance_form = self._make_form()
+        startup_group = SettingGroup(t("group_startup", self.lang))
+        self.auto_start_check = QCheckBox(t("auto_start", self.lang))
+        self.auto_start_check.stateChanged.connect(self._on_auto_start_changed)
+        startup_group.add(CheckRow(self.auto_start_check, t("auto_start_desc", self.lang)))
+        self.start_minimized_check = QCheckBox(t("start_minimized", self.lang))
+        startup_group.add(CheckRow(self.start_minimized_check, t("start_minimized_desc", self.lang)))
+        layout.addWidget(startup_group)
+
+        notif_group = SettingGroup(t("group_notifications", self.lang))
+        self.notifications_check = QCheckBox(t("show_notifications", self.lang))
+        notif_group.add(CheckRow(self.notifications_check, t("show_notifications_desc", self.lang)))
+        self.sounds_check = QCheckBox(t("play_sounds", self.lang))
+        notif_group.add(CheckRow(self.sounds_check, t("play_sounds_desc", self.lang)))
+        layout.addWidget(notif_group)
+        layout.addStretch(1)
+        return page
+
+    # ------------------------------------------------------------------ 2. Görünüm
+    def _create_appearance_tab(self) -> QWidget:
+        page, layout = self._page("tab_appearance")
+
         self.theme_combo = QComboBox()
         self.theme_combo.addItems([
             t("theme_system", self.lang),
             t("theme_dark", self.lang),
             t("theme_light", self.lang),
         ])
-        self._add_form_row(appearance_form, t("theme", self.lang), self.theme_combo)
-        self.language_combo = QComboBox()
-        self.language_combo.setIconSize(QSize(22, 15))
-        for code, label in language_choices(include_auto=True, lang=self.lang):
-            self.language_combo.addItem(create_language_icon(code), label, code)
-        self._add_form_row(appearance_form, t("language", self.lang), self.language_combo)
+        self._prepare_field(self.theme_combo)
+        self.theme_combo.currentIndexChanged.connect(self._preview)
+        group = SettingGroup()
+        group.add(self._row("theme", t("theme", self.lang), t("settings_theme_desc", self.lang), self.theme_combo))
 
-        # Vurgu rengi: 10 renk (5 x 2 ızgara); seçim ana pencerede canlı önizlenir
-        accent_field = QWidget()
-        accent_field.setStyleSheet("background: transparent;")
-        accent_grid = QGridLayout(accent_field)
-        accent_grid.setContentsMargins(0, 2, 0, 2)
-        accent_grid.setHorizontalSpacing(6)
-        accent_grid.setVerticalSpacing(4)
+        # Renk (vurgu): 10 renk tek sırada; seçili rengin adı satırın sağında. Seçim ana pencerede canlı önizlenir.
+        self.accent_name_label = QLabel()
+        self.accent_name_label.setObjectName("row_value")
+        accent_row = group.add(self._row("accent", t("accent", self.lang), t("accent_desc", self.lang),
+                                         self.accent_name_label, control_top=True))
+        dots = QHBoxLayout()
+        dots.setContentsMargins(0, 6, 0, 2)
+        dots.setSpacing(8)
         self.accent_group = QButtonGroup(self)
         self.accent_group.setExclusive(True)
-        for i, (key, spec) in enumerate(ACCENTS.items()):
+        for key, spec in ACCENTS.items():
             tip = accent_label(key, self.lang) + (f" {t('accent_default', self.lang)}" if key == DEFAULT_ACCENT else "")
-            swatch = AccentSwatch(key, spec["accent"], tip, accent_field)
+            swatch = AccentSwatch(key, spec["accent"], tip, accent_row)
             swatch.clicked.connect(lambda checked=False, k=key: self._on_accent_chosen(k))
             self.accent_group.addButton(swatch)
-            accent_grid.addWidget(swatch, i // 5, i % 5)
+            dots.addWidget(swatch)
             self._accent_btns[key] = swatch
-        accent_grid.setColumnStretch(5, 1)
-        accent_label_widget = self._form_label(t("accent", self.lang))
-        accent_label_widget.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        accent_label_widget.setContentsMargins(0, 6, 0, 0)
-        appearance_form.addRow(accent_label_widget, accent_field)
-        self.theme_combo.currentIndexChanged.connect(self._preview)
-        self.language_combo.currentIndexChanged.connect(self._preview)
-        appearance_inner.addLayout(appearance_form)
-        appearance_group.setLayout(appearance_inner)
+        dots.addStretch()
+        accent_row.body.addLayout(dots)
+        layout.addWidget(group)
+        layout.addStretch(1)
+        return page
 
-        top_row = QHBoxLayout()
-        top_row.setSpacing(10)
-        top_row.addWidget(device_group, 1)
-        top_row.addWidget(appearance_group, 1)
-
-        startup_group = QGroupBox(t("group_startup", self.lang))
-        startup_inner = self._inner_layout()
-        startup_inner.setSpacing(6)
-        self.auto_start_check = QCheckBox(t("auto_start", self.lang))
-        self.auto_start_check.stateChanged.connect(self._on_auto_start_changed)
-        self.start_minimized_check = QCheckBox(t("start_minimized", self.lang))
-        startup_inner.addWidget(self.auto_start_check)
-        startup_inner.addWidget(self.start_minimized_check)
-        startup_group.setLayout(startup_inner)
-
-        notif_group = QGroupBox(t("group_notifications", self.lang))
-        notif_inner = self._inner_layout()
-        notif_inner.setSpacing(6)
-        self.notifications_check = QCheckBox(t("show_notifications", self.lang))
-        self.sounds_check = QCheckBox(t("play_sounds", self.lang))
-        notif_inner.addWidget(self.notifications_check)
-        notif_inner.addWidget(self.sounds_check)
-        notif_group.setLayout(notif_inner)
-
-        mid_row = QHBoxLayout()
-        mid_row.setSpacing(10)
-        mid_row.addWidget(startup_group, 1)
-        mid_row.addWidget(notif_group, 1)
-
-        layout.addLayout(top_row)
-        layout.addLayout(mid_row)
-        return self._finish_page(widget, layout)
-
+    # ------------------------------------------------------------------ 3. Transfer
     def _create_transfer_tab(self) -> QWidget:
-        widget = QWidget()
-        widget.setObjectName("settingsPage")
-        layout = self._page_layout()
+        page, layout = self._page("tab_transfer")
 
-        folder_group = QGroupBox(t("group_file_location", self.lang))
-        folder_inner = self._inner_layout()
-        folder_form = self._make_form()
-        folder_field = QWidget()
-        folder_field.setStyleSheet("background: transparent;")  # açık temada alanın arkasında gri bant kalıyordu
-        folder_field_row = QHBoxLayout(folder_field)
-        folder_field_row.setContentsMargins(0, 0, 0, 0)
-        folder_field_row.setSpacing(8)
+        # Gelen dosyalar: nereye kaydedilir, bitince açılır mı, aynı adlı dosyanın üzerine yazılır mı
+        incoming = SettingGroup(t("group_incoming", self.lang))
         self.download_folder_edit = QLineEdit()
-        self.download_folder_edit.setObjectName("settingsLineEdit")
-        self.download_folder_edit.setFixedHeight(self._FIELD_H)
-        self.download_folder_edit.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
-        )
-        self.browse_btn = QPushButton(t("browse", self.lang))
-        self.browse_btn.setObjectName("settingsFooterBtn")
-        self.browse_btn.setFixedHeight(self._FIELD_H)
+        self._prepare_field(self.download_folder_edit, 0)
+        self.browse_btn = self._button(t("browse", self.lang))
         self.browse_btn.clicked.connect(self._browse_folder)
-        folder_field_row.addWidget(self.download_folder_edit, 1)
-        folder_field_row.addWidget(self.browse_btn)
-        folder_form.addRow(self._form_label(t("download_folder", self.lang)), folder_field)
-        folder_inner.addLayout(folder_form)
-        folder_group.setLayout(folder_inner)
+        folder_row = incoming.add(self._row("folder", t("download_folder", self.lang),
+                                            t("download_folder_desc", self.lang)))
+        folder_field = QHBoxLayout()
+        folder_field.setContentsMargins(0, 6, 0, 0)
+        folder_field.setSpacing(8)
+        folder_field.addWidget(self.download_folder_edit, 1)
+        folder_field.addWidget(self.browse_btn)
+        folder_row.body.addLayout(folder_field)
+        self.auto_open_check = QCheckBox(t("auto_open", self.lang))
+        incoming.add(CheckRow(self.auto_open_check, t("auto_open_desc", self.lang)))
+        self.overwrite_check = QCheckBox(t("overwrite_existing", self.lang))
+        incoming.add(CheckRow(self.overwrite_check, t("overwrite_existing_desc", self.lang)))
+        layout.addWidget(incoming)
 
-        transfer_group = QGroupBox(t("group_transfer_settings", self.lang))
-        transfer_inner = self._inner_layout()
-        transfer_form = self._make_form()
-
-        self.port_spin = StepperSpinBox()
-        self.port_spin.setRange(1024, 65535)
-        self.port_spin.setValue(DEFAULT_TRANSFER_PORT)
-        self._add_form_row(transfer_form, t("port", self.lang), self.port_spin)
-
-        self.chunk_size_combo = QComboBox()
-        self.chunk_size_combo.addItems(["512 KB", "1 MB", "2 MB", "4 MB"])
-        self.chunk_size_combo.setCurrentText("1 MB")
-        self._add_form_row(transfer_form, t("chunk_size", self.lang), self.chunk_size_combo)
-
+        # Gönderme: hız sınırı ve aynı anda gönderilen dosya sayısı
+        sending = SettingGroup(t("group_sending", self.lang))
         self.speed_limit_spin = StepperSpinBox()
         self.speed_limit_spin.setRange(0, 1000)
         self.speed_limit_spin.setValue(0)
         self.speed_limit_spin.setSuffix(t("speed_limit_suffix", self.lang))
-        self._add_form_row(transfer_form, t("speed_limit", self.lang), self.speed_limit_spin)
-
+        sending.add(self._row("gauge", t("speed_limit", self.lang), t("speed_limit_desc", self.lang),
+                              self._prepare_field(self.speed_limit_spin, self._SPIN_W)))
         self.max_concurrent_spin = StepperSpinBox()
         self.max_concurrent_spin.setRange(1, 10)
         self.max_concurrent_spin.setValue(3)
-        self._add_form_row(transfer_form, t("concurrent_transfers", self.lang), self.max_concurrent_spin)
+        sending.add(self._row("layers", t("concurrent_transfers", self.lang), t("concurrent_transfers_desc", self.lang),
+                              self._prepare_field(self.max_concurrent_spin, self._SPIN_W)))
+        layout.addWidget(sending)
+        layout.addStretch(1)
+        return page
 
-        transfer_inner.addLayout(transfer_form)
-        self.auto_open_check = QCheckBox(t("auto_open", self.lang))
-        checkbox_wrap = QWidget()
-        checkbox_wrap.setStyleSheet("background: transparent;")  # kutucuk satırının arkasında gri bant kalıyordu
-        checkbox_row = QHBoxLayout(checkbox_wrap)
-        checkbox_row.setContentsMargins(0, 4, 0, 0)
-        checkbox_row.addWidget(self.auto_open_check)
-        self.overwrite_check = QCheckBox(t("overwrite_existing", self.lang))
-        checkbox_row.addWidget(self.overwrite_check)
-        transfer_inner.addWidget(checkbox_wrap)
-        transfer_group.setLayout(transfer_inner)
+    # ------------------------------------------------------------------ 4. Güvenlik
+    def _create_security_tab(self) -> QWidget:
+        page, layout = self._page("security")
 
-        layout.addWidget(folder_group)
-        layout.addWidget(transfer_group)
-        return self._finish_page(widget, layout)
+        group = SettingGroup()
+        self.encryption_check = QCheckBox(t("encryption_enabled", self.lang))
+        group.add(CheckRow(self.encryption_check, t("encryption_desc", self.lang)))
+        self.accept_anyone_check = QCheckBox(t("accept_from_anyone", self.lang))
+        group.add(CheckRow(self.accept_anyone_check, t("accept_from_anyone_hint", self.lang)))
+        layout.addWidget(group)
 
+        identity = SettingGroup(t("security_identity_group", self.lang))
+        fingerprint_row = identity.add(self._row("idcard", t("your_fingerprint", self.lang).rstrip(": "), " "))
+        self.fingerprint_label = fingerprint_row.lbl_desc
+        self.fingerprint_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.clear_trusted_btn = self._button(t("clear_trusted", self.lang))
+        self.clear_trusted_btn.clicked.connect(self._clear_trusted_devices)
+        trusted_row = identity.add(self._row("shield_check", t("trusted_devices_title", self.lang), " ",
+                                             self.clear_trusted_btn))
+        self.trusted_label = trusted_row.lbl_desc
+        layout.addWidget(identity)
+        layout.addStretch(1)
+        return page
+
+    # ------------------------------------------------------------------ 5. Ağ
+    def _create_network_tab(self) -> QWidget:
+        page, layout = self._page("tab_network")
+
+        device_group = SettingGroup(t("group_device_settings", self.lang))
+        self.device_name_edit = QLineEdit()
+        self.device_name_edit.setPlaceholderText(get_hostname())
+        device_group.add(self._row("text", t("device_name", self.lang), t("device_visible_hint", self.lang),
+                                   self._prepare_field(self.device_name_edit)))
+        self.hostname_value = self._value_label()
+        device_group.add(self._row("laptop", t("computer_name", self.lang), t("computer_name_desc", self.lang),
+                                   self.hostname_value))
+        self.local_ip_value = self._value_label()
+        device_group.add(self._row("network", t("local_ip", self.lang), t("local_ip_desc", self.lang),
+                                   self.local_ip_value))
+        layout.addWidget(device_group)
+
+        connection = SettingGroup(t("group_network_settings", self.lang))
+        self.port_spin = StepperSpinBox()
+        self.port_spin.setRange(1024, 65535)
+        self.port_spin.setValue(DEFAULT_TRANSFER_PORT)
+        connection.add(self._row("plug", t("port", self.lang), t("port_desc", self.lang),
+                                 self._prepare_field(self.port_spin, self._SPIN_W)))
+        self.chunk_size_combo = QComboBox()
+        self.chunk_size_combo.addItems(["512 KB", "1 MB", "2 MB", "4 MB"])
+        self.chunk_size_combo.setCurrentText("1 MB")
+        connection.add(self._row("chunks", t("chunk_size", self.lang), t("chunk_size_desc", self.lang),
+                                 self._prepare_field(self.chunk_size_combo, self._SPIN_W)))
+        layout.addWidget(connection)
+        layout.addStretch(1)
+        return page
+
+    # ------------------------------------------------------------------ 6. Gelişmiş
     def _create_advanced_tab(self) -> QWidget:
-        widget = QWidget()
-        widget.setObjectName("settingsPage")
-        layout = self._page_layout()
+        page, layout = self._page("tab_advanced_short")
 
-        log_group = QGroupBox(t("group_logging", self.lang))
-        log_inner = self._inner_layout()
-        log_inner.setSpacing(6)
+        log_group = SettingGroup(t("group_logging", self.lang))
         self.logging_check = QCheckBox(t("enable_logging", self.lang))
+        log_group.add(CheckRow(self.logging_check, t("enable_logging_desc", self.lang)))
         self.log_level_combo = QComboBox()
         log_levels = [
             ("DEBUG", t("log_debug", self.lang)),
@@ -510,108 +465,119 @@ class SettingsDialog(ChromeDialog):
         ]
         for val, label in log_levels:
             self.log_level_combo.addItem(label, val)
-        log_inner.addWidget(self.logging_check)
-        log_form = self._make_form()
-        self._add_form_row(log_form, t("log_level", self.lang), self.log_level_combo)
-        log_inner.addLayout(log_form)
+        log_group.add(self._row("level", t("log_level", self.lang), t("log_level_desc", self.lang),
+                                self._prepare_field(self.log_level_combo)))
+        layout.addWidget(log_group)
 
-        history_row = QHBoxLayout()
-        history_row.setSpacing(6)
-
-        self.history_btn = QPushButton(t("history", self.lang))
+        history_group = SettingGroup(t("group_history", self.lang))
+        self.history_btn = self._button(t("history_open", self.lang))
         self.history_btn.setIcon(history_icon(glyph_color(is_dark(), "muted")))
         self.history_btn.setIconSize(QSize(18, 18))
-        self.history_btn.setObjectName("settingsFooterBtn")
-        self.history_btn.setFixedHeight(self._FIELD_H)
         self.history_btn.clicked.connect(self._open_history)
-
-        self.clear_history_btn = QPushButton()
+        self.clear_history_btn = self._button()
         self.clear_history_btn.setIcon(trash_icon(glyph_color(is_dark(), "muted")))  # nötr; kırmızı onay kutusunda
         self.clear_history_btn.setIconSize(QSize(18, 18))
-        self.clear_history_btn.setObjectName("settingsFooterBtn")
         self.clear_history_btn.setFixedSize(self._FIELD_H, self._FIELD_H)
         self.clear_history_btn.setToolTip(t("clear_history", self.lang))
-        self.clear_history_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.clear_history_btn.clicked.connect(self._clear_history_direct)
+        history_row = history_group.add(self._row("history", t("history", self.lang), t("history_desc", self.lang),
+                                                  self.history_btn))
+        history_row.add_control(self.clear_history_btn)
+        layout.addWidget(history_group)
+        layout.addStretch(1)
+        return page
 
-        history_row.addWidget(self.history_btn, 1)
-        history_row.addWidget(self.clear_history_btn)
-        log_inner.addLayout(history_row)
-        log_group.setLayout(log_inner)
+    # ------------------------------------------------------------------ 7. Hakkında
+    def _create_about_tab(self) -> QWidget:
+        page, layout, _header = make_page()
 
-        update_group = QGroupBox(t("group_updates", self.lang))
-        update_inner = self._inner_layout()
-        update_inner.setSpacing(6)
+        # Kimlik kartı: simge, ad, sürüm ve tanım, site bağlantısı
+        from ..utils.remote_notice import SITE_URL
+
+        self.hero = HeroCard("TransferTCP", f"{t('about_version_short', self.lang).format(self._current_version())}"
+                                            f" — {t('about_tagline', self.lang)}")
+        self.link_site = self.hero.add_line(LinkLabel("macik.com.tr", SITE_URL))
+        layout.addWidget(self.hero)
+
+        # Öne çıkanlar: her satırda vurgu renginde tik
+        self.features = SettingGroup(t("about_highlights", self.lang))
+        self._feature_rows = feature_rows(self.features, [t(key, self.lang) for key in (
+            "about_feature_discovery", "about_feature_bidirectional", "about_feature_controls",
+            "about_feature_fast", "about_feature_e2ee")])
+        layout.addWidget(self.features)
+
+        # Güncellemeler: iki kutu her uygulamada aynı ("Otomatik Kontrol Et" + "Otomatik Kur"; kur, kontrol kapalıyken
+        # pasif), ortak kısa ipucu
+        update_group = SettingGroup(t("group_updates", self.lang))
         self.auto_update_check = QCheckBox(t("auto_update", self.lang))
         self.auto_update_install = QCheckBox(t("auto_update_install", self.lang))
         self.auto_update_check.toggled.connect(self.auto_update_install.setEnabled)
         for box in (self.auto_update_check, self.auto_update_install):
             box.setToolTip(t("auto_update_tip", self.lang))  # ikisinde de aynı kısa ipucu
+        update_group.add(CheckRow(self.auto_update_check))
+        install_row = update_group.add(CheckRow(self.auto_update_install, t("auto_update_tip", self.lang)))
+        self.update_hint = install_row.lbl_desc
+
+        status = QFrame()
+        status.setObjectName("setting_row")
+        status_row = QHBoxLayout(status)
+        status_row.setContentsMargins(14, 11, 14, 11)
+        status_row.setSpacing(12)
+        self.check_update_btn = self._button(t("check_now", self.lang))
+        self.check_update_btn.setCursor(Qt.CursorShape.ArrowCursor)
         self.update_status = QLabel("")
         self.update_status.setObjectName("updateStatus")
         self.update_status.setWordWrap(True)
-        self.check_update_btn = QPushButton(t("check_now", self.lang))
-        self.check_update_btn.setObjectName("settingsFooterBtn")
-        self.check_update_btn.setFixedHeight(self._FIELD_H)
         from .widgets.update_check_ui import UpdateCheckAnimator
         self.update_check = UpdateCheckAnimator(self.check_update_btn, self.update_status, self)
         self.check_update_btn.clicked.connect(self._check_updates_manually)
         # Yeni sürüm varsa durum metni yerine bu düğme görünür; güncelleme penceresini açar (tıklamak kurmaz)
-        self.update_open_btn = QPushButton()
-        self.update_open_btn.setObjectName("settingsFooterBtn")
+        self.update_open_btn = self._button()
         self.update_open_btn.setProperty("class", "primary")
-        self.update_open_btn.setFixedHeight(self._FIELD_H)
-        self.update_open_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.update_open_btn.clicked.connect(self._open_pending_update)
         self.update_open_btn.setVisible(False)
-        update_inner.addWidget(self.auto_update_check)
-        update_inner.addWidget(self.auto_update_install)
-        update_inner.addStretch(1)  # düğmeye ayrılan yer boşken boşluk üstte kalır; "Kontrol Et" altta hizalı durur
-        update_inner.addWidget(self.update_status)
-        update_inner.addWidget(self.update_open_btn)
-        update_inner.addWidget(self.check_update_btn)
-        update_group.setLayout(update_inner)
+        status_row.addWidget(self.check_update_btn)
+        status_row.addWidget(self.update_status, 1)
+        status_row.addWidget(self.update_open_btn)
+        status_row.addStretch()
+        update_group.add(status)
+        layout.addWidget(update_group)
+        layout.addStretch(1)
+        return page
 
-        top_row = QHBoxLayout()
-        top_row.setSpacing(10)
-        top_row.addWidget(log_group, 1)
-        top_row.addWidget(update_group, 1)
+    # ------------------------------------------------------------------ simgeler
+    def _icon_colors(self) -> tuple[str, str]:
+        """(satır simgesi, sekme simgesi) renkleri: temanın yazı rengi ve soluk yazı rengi."""
+        return ("#e8e8e8", "#9e9e9e") if is_dark() else ("#1a1a1a", "#616161")
 
-        security_group = QGroupBox(t("security", self.lang))
-        security_inner = self._inner_layout()
-        security_inner.setSpacing(6)
-        self.encryption_check = QCheckBox(t("encryption_enabled", self.lang))
-        self.accept_anyone_check = QCheckBox(t("accept_from_anyone", self.lang))
-        accept_hint = QLabel(t("accept_from_anyone_hint", self.lang))
-        accept_hint.setWordWrap(True)
-        accept_hint.setObjectName("settingsHint")
-        self.fingerprint_label = QLabel()
-        self.fingerprint_label.setWordWrap(True)
-        self.fingerprint_label.setObjectName("settingsMeta")
-        self.fingerprint_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.trusted_label = QLabel()
-        self.trusted_label.setObjectName("settingsMeta")
-        self.clear_trusted_btn = QPushButton(t("clear_trusted", self.lang))
-        self.clear_trusted_btn.setObjectName("settingsFooterBtn")
-        self.clear_trusted_btn.setFixedHeight(self._FIELD_H)
-        self.clear_trusted_btn.clicked.connect(self._clear_trusted_devices)
+    def _refresh_nav_icons(self) -> None:
+        _tint, active = nav_colors("dark" if is_dark() else "light")
+        idle = self._icon_colors()[1]
+        for btn, (_key, icon) in zip(self.nav_buttons, self.NAV):
+            btn.setIcon(settings_icon(icon, active if btn.isChecked() else idle))
 
-        trusted_row = QHBoxLayout()
-        trusted_row.setSpacing(8)
-        trusted_row.addWidget(self.trusted_label, 1)
-        trusted_row.addWidget(self.clear_trusted_btn)
+    def _apply_icons(self) -> None:
+        """Sekme, satır ve öne çıkanlar simgeleri güncel tema/vurgu renginde (tema canlı değişince de)."""
+        if not getattr(self, "nav_buttons", None):
+            return
+        self._refresh_nav_icons()
+        text, muted = self._icon_colors()
+        for row in self._rows:
+            row.set_icon_color(text)
+        accent = update_accent_text(is_dark())
+        for row in self._feature_rows:
+            row.set_icon_color(accent)
+        owner = self.parent()
+        icon = owner.windowIcon() if owner is not None else QIcon()
+        if icon.isNull():
+            icon = QApplication.windowIcon()
+        self.hero.set_app_icon(icon)
+        self.history_btn.setIcon(history_icon(glyph_color(is_dark(), "muted")))
+        self.clear_history_btn.setIcon(trash_icon(glyph_color(is_dark(), "muted")))
 
-        security_inner.addWidget(self.encryption_check)
-        security_inner.addWidget(self.accept_anyone_check)
-        security_inner.addWidget(accept_hint)
-        security_inner.addWidget(self.fingerprint_label)
-        security_inner.addLayout(trusted_row)
-        security_group.setLayout(security_inner)
-
-
-        layout.addLayout(top_row)
-        layout.addWidget(security_group)
-        return self._finish_page(widget, layout)
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._apply_icons()  # ekranın ölçeği belli: simgeler bu DPR'de keskin çizilir
 
     def _browse_folder(self):
         folder = QFileDialog.getExistingDirectory(
@@ -739,6 +705,7 @@ class SettingsDialog(ChromeDialog):
         button = self._accent_btns.get(key)
         if button is not None:
             button.setChecked(True)
+        self.accent_name_label.setText(accent_label(key, self.lang))
 
     def _on_accent_chosen(self, key: str) -> None:
         self._set_accent(key)
@@ -759,9 +726,7 @@ class SettingsDialog(ChromeDialog):
             preview(theme=self._selected_theme(), language=self.language_combo.currentData() or AUTO_LANGUAGE,
                     accent=self._accent_key)
             self.refresh_chrome()
-            self.about_btn.setIcon(info_icon(accent_color()))
-            self.history_btn.setIcon(history_icon(glyph_color(is_dark(), "muted")))
-            self.clear_history_btn.setIcon(trash_icon(glyph_color(is_dark(), "muted")))
+            self._apply_icons()  # sekme/satır simgeleri ve geçmiş düğmeleri yeni tema/vurgu renginde
 
     def reject(self) -> None:  # noqa: D401
         """İptal / Esc / ✕: önizlenen tema, dil ve vurgu eski hâline döner."""
@@ -866,7 +831,7 @@ class SettingsDialog(ChromeDialog):
             fingerprint = format_fingerprint(get_local_fingerprint())
         except Exception:
             fingerprint = "—"
-        self.fingerprint_label.setText(f"{t('your_fingerprint', self.lang)} {fingerprint}")
+        self.fingerprint_label.setText(fingerprint)  # satır başlığı "Bu cihazın donanım kimliği"; altında yalnızca değer
         count = len(list_trusted_devices())
         self.trusted_label.setText(t("trusted_count", self.lang).format(count=count))
 
@@ -902,11 +867,6 @@ class SettingsDialog(ChromeDialog):
         get_database().clear_history()
         self.clear_history_btn.setEnabled(False)  # sonuç satır içi: temizlenecek bir şey kalmadı
         self.clear_history_btn.setToolTip(t("history_cleared", self.lang))
-
-    def _show_about(self):
-        parent = self.parent()
-        if parent is not None and hasattr(parent, "_show_about"):
-            parent._show_about()
 
     def _reset_settings(self):
         """Önce sorar; yalnızca FORMU varsayılanlarla doldurur. Kaydet'e basılana kadar hiçbir şey yazılmaz
