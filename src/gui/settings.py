@@ -22,7 +22,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from ..utils.config import get_config
+from ..utils.config import DEFAULT_CHUNK_SIZE, DEFAULT_MAX_CONCURRENT_TRANSFERS, get_config
 from ..utils.helpers import get_hostname, get_local_ip
 from ..utils.paths import get_default_download_dir, get_download_folder
 from ..utils.ports import DEFAULT_TRANSFER_PORT
@@ -376,7 +376,7 @@ class SettingsDialog(ChromeDialog):
         incoming.add(CheckRow(self.overwrite_check, t("overwrite_existing_desc", self.lang)))
         layout.addWidget(incoming)
 
-        # Gönderme: hız sınırı ve aynı anda gönderilen dosya sayısı
+        # Hız ve sıra: hız sınırı (gönderim VE alım, dosya başına) ve aynı anda gönderilen dosya sayısı
         sending = SettingGroup(t("group_sending", self.lang))
         self.speed_limit_spin = StepperSpinBox()
         self.speed_limit_spin.setRange(0, 1000)
@@ -386,7 +386,7 @@ class SettingsDialog(ChromeDialog):
                               self._prepare_field(self.speed_limit_spin, self._SPIN_W)))
         self.max_concurrent_spin = StepperSpinBox()
         self.max_concurrent_spin.setRange(1, 10)
-        self.max_concurrent_spin.setValue(3)
+        self.max_concurrent_spin.setValue(DEFAULT_MAX_CONCURRENT_TRANSFERS)
         sending.add(self._row("layers", t("concurrent_transfers", self.lang), t("concurrent_transfers_desc", self.lang),
                               self._prepare_field(self.max_concurrent_spin, self._SPIN_W)))
         layout.addWidget(sending)
@@ -612,12 +612,12 @@ class SettingsDialog(ChromeDialog):
         self.download_folder_edit.setText(get_download_folder(get("transfer", "download_folder", "")))
         self.port_spin.setValue(get("transfer", "port", DEFAULT_TRANSFER_PORT))
 
-        chunk_size = get("transfer", "chunk_size", 1048576)
+        chunk_size = get("transfer", "chunk_size", DEFAULT_CHUNK_SIZE)
         chunk_map = {524288: "512 KB", 1048576: "1 MB", 2097152: "2 MB", 4194304: "4 MB"}
         self.chunk_size_combo.setCurrentText(chunk_map.get(chunk_size, "1 MB"))
 
         self.speed_limit_spin.setValue(get("transfer", "speed_limit", 0) // 1048576)
-        self.max_concurrent_spin.setValue(get("transfer", "max_concurrent_transfers", 3))
+        self.max_concurrent_spin.setValue(get("transfer", "max_concurrent_transfers", DEFAULT_MAX_CONCURRENT_TRANSFERS))
         self.auto_open_check.setChecked(get("transfer", "auto_open_file", False))
         self.overwrite_check.setChecked(get("transfer", "overwrite_existing", True))
 
@@ -671,7 +671,7 @@ class SettingsDialog(ChromeDialog):
         self.config.set("transfer", "port", self.port_spin.value())
 
         chunk_map = {"512 KB": 524288, "1 MB": 1048576, "2 MB": 2097152, "4 MB": 4194304}
-        self.config.set("transfer", "chunk_size", chunk_map.get(self.chunk_size_combo.currentText(), 1048576))
+        self.config.set("transfer", "chunk_size", chunk_map.get(self.chunk_size_combo.currentText(), DEFAULT_CHUNK_SIZE))
         self.config.set("transfer", "speed_limit", self.speed_limit_spin.value() * 1048576)
         self.config.set("transfer", "max_concurrent_transfers", self.max_concurrent_spin.value())
         self.config.set("transfer", "auto_open_file", self.auto_open_check.isChecked())

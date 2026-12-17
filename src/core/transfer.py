@@ -7,6 +7,7 @@ from typing import Dict, Optional, Callable, List
 import uuid
 
 from ..models.transfer import Transfer, TransferStatus, TransferDirection
+from ..utils.config import DEFAULT_MAX_CONCURRENT_TRANSFERS
 from ..utils.logger import get_logger
 from ..utils.helpers import calculate_file_hash
 
@@ -14,7 +15,7 @@ from ..utils.helpers import calculate_file_hash
 class TransferManager:
     """Manages file transfers with queue and progress tracking"""
     
-    def __init__(self, max_concurrent: int = 3):
+    def __init__(self, max_concurrent: int = DEFAULT_MAX_CONCURRENT_TRANSFERS):
         """
         Initialize transfer manager
         

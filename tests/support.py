@@ -110,6 +110,29 @@ def _install_registry_guard() -> None:
 _install_registry_guard()
 
 
+# --------------------------------------------------------------------------- ses / dosya acma korumasi
+
+FEEDBACK_SIDE_EFFECTS: list = []
+REAL_FEEDBACK: dict = {}  # gercek islevler: yalnizca icindeki cagrilari (winsound vb.) yamalayan testler icin
+
+
+def _silence_transfer_feedback() -> None:
+    """Hicbir test GERCEK ses calmaz, dosya/klasor acmaz: aktarim sonu yan etkileri kayit tutan sahtelerle degisir.
+    Davranisi sinayan testler bunlari ayrica mock.patch ile yamar."""
+    import src.gui.transfer_feedback as feedback
+
+    if getattr(feedback, "_tcp_test_guard", False):
+        return
+    REAL_FEEDBACK.update(sound=feedback._play_system_sound, start=feedback._start_file, reveal=feedback._reveal)
+    feedback._play_system_sound = lambda success: FEEDBACK_SIDE_EFFECTS.append(("sound", success))
+    feedback._start_file = lambda path: FEEDBACK_SIDE_EFFECTS.append(("start", path))
+    feedback._reveal = lambda path: FEEDBACK_SIDE_EFFECTS.append(("reveal", path))
+    feedback._tcp_test_guard = True
+
+
+_silence_transfer_feedback()
+
+
 def _cleanup() -> None:
     # Açık SQLite bağlantısı (Windows'ta dosya kilidi) sandbox'ın silinmesini engellemesin
     database = sys.modules.get("src.models.database")

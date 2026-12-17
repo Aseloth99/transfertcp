@@ -30,6 +30,7 @@ from .netio import (
     TRANSFER_TIMEOUT,
     configure_socket,
     make_listen_socket,
+    rate_limit_delay,
     recv_exact,
     send_all,
     socket_has_data,
@@ -40,7 +41,7 @@ from ..models.text_message import TextMessage
 from ..models.transfer import Transfer, TransferDirection, TransferStatus
 
 from ..utils.logger import get_logger
-from ..utils.config import get_config
+from ..utils.config import configured_chunk_size, get_config
 from ..utils import oserr
 from ..utils.fileio import atomic_write_json, hash_file_prefix
 from ..utils.filenames import fs_key, resolve_target
@@ -124,7 +125,6 @@ class TCPServer:
         self.running = False
         
         self.port = self.config.get('transfer', 'port', DEFAULT_TRANSFER_PORT)
-        self.chunk_size = self.config.get('transfer', 'chunk_size', 1048576)
         self._last_update_time: dict[str, float] = {}
         
         # Client handlers (eşzamanlı bağlantı sınırı + biten thread'lerin temizliği)
@@ -149,6 +149,22 @@ class TCPServer:
         # False: başka porta kayılırsa yapılandırmaya YAZILMAZ (geçici bir meşguliyet kalıcı port değişikliğine dönüşmesin).
         self.remember_port_fallback = True
     
+    @property
+    def chunk_size(self) -> int:
+        """Şifresiz aktarımın parça boyutu (devam planı için); her aktarımda ayardan okunur."""
+        return configured_chunk_size(self.config)
+
+    def _throttle_receive(self, transfer: Transfer, received_now: int, elapsed: float) -> None:
+        """Hız sınırı alımda da geçerli: sınır aşıldıysa sonraki parçayı okumadan önce bekler (TCP akış denetimi
+        göndericiyi de yavaşlatır). Kısa dilimlerle beklenir; yerel duraklatma/iptal beklemeyi hemen bitirir."""
+        delay = rate_limit_delay(received_now, elapsed, self.config.get('transfer', 'speed_limit', 0))
+        deadline = time.monotonic() + delay
+        while delay > 0:
+            if transfer.status in (TransferStatus.CANCELLED, TransferStatus.PAUSED):
+                return
+            time.sleep(min(0.1, delay))
+            delay = deadline - time.monotonic()
+
     def start(self):
         """Start the server, trying the next ports if the preferred one is busy."""
         if self.running:
@@ -862,6 +878,10 @@ class TCPServer:
                             if current_time - last_update_time >= 0.2:
                                 self.transfer_manager.update_progress(transfer_id, bytes_received, speed)
                                 last_update_time = current_time
+
+                            # Hız sınırı (Ayarlar): alımda da uygulanır; devam edilen önek sayılmaz
+                            self._throttle_receive(transfer, bytes_received - resumed_bytes,
+                                                   time.time() - start_time)
                         else:
                             self.logger.warning(f"Unexpected message type: {msg_type}, breaking loop")
                             break

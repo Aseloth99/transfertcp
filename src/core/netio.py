@@ -242,6 +242,23 @@ def recv_exact(sock: socket.socket, size: int) -> Optional[bytes]:
     return bytes(buf)
 
 
+# Hız sınırı beklemesi en çok bu kadar sürer: karşı taraf parça onayını TRANSFER_TIMEOUT (180 sn) bekler
+MAX_THROTTLE_WAIT = 30.0
+
+
+def rate_limit_delay(bytes_done: int, elapsed: float, limit_bps) -> float:
+    """Ortalama hız `limit_bps`'i (bayt/sn) aşmasın diye şimdi beklenecek süre (sn); sınır yoksa ya da aşılmadıysa 0.
+
+    `bytes_done` ve `elapsed` bu denemede aktarılan bayt ve geçen süredir (devam edilen önek sayılmaz)."""
+    try:
+        limit = int(limit_bps or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    if limit <= 0 or bytes_done <= 0:
+        return 0.0
+    return min(MAX_THROTTLE_WAIT, max(0.0, bytes_done / limit - max(0.0, elapsed)))
+
+
 def socket_has_data(sock: socket.socket, timeout: float = 0.2) -> bool:
     """Check if socket has data to read without blocking for full transfer timeout."""
     import select

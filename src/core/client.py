@@ -43,7 +43,7 @@ from .transfer import TransferManager
 from ..models.transfer import Transfer, TransferStatus
 from ..utils.logger import get_logger
 from ..utils import oserr
-from ..utils.config import get_config
+from ..utils.config import configured_chunk_size, configured_max_concurrent, get_config
 from ..utils.fileio import hash_file_prefix
 from ..utils.oserr import classify_os_error
 from ..utils.ports import DEFAULT_TRANSFER_PORT
@@ -311,11 +311,10 @@ class TCPClient:
         self.config = get_config()
         self.logger = get_logger()
         
-        self.chunk_size = self.config.get('transfer', 'chunk_size', 262144)
         self._retry_delays = (1, 5, 10, 30)
         
         # Concurrency semaphore: prevent simultaneous sends from choking router/switch
-        max_concurrent = max(1, int(self.config.get('transfer', 'max_concurrent_transfers', 2)))
+        max_concurrent = configured_max_concurrent(self.config)
         self._max_concurrent = max_concurrent
         self._send_semaphore = threading.Semaphore(max_concurrent)
         
@@ -333,7 +332,11 @@ class TCPClient:
         self._cert_declined: dict = {}   # (kimlik, sertifika) -> "hayır" kararının geçerli olduğu son an (monotonic)
         self._cert_approved: set = set()  # onaylandı ama kayda yazılamadı (bu süreç boyunca yeniden sorulmaz)
 
-    
+    @property
+    def chunk_size(self) -> int:
+        """Şifresiz gönderimin parça boyutu: her gönderimde ayardan okunur (değişiklik yeniden başlatmadan geçerli)."""
+        return configured_chunk_size(self.config)
+
     def active_send_count(self) -> int:
         """Henüz bitmemiş gönderim iş parçacıklarının sayısı (komut satırı iptalde bunların bitmesini bekler)."""
         return len(self._active_sends)

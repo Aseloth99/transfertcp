@@ -19,6 +19,12 @@ from .ports import DEFAULT_TRANSFER_PORT
 # Eski sürümlerin varsayılan portları: yeni varsayılana taşınır
 _LEGACY_DEFAULT_PORTS = (5000, 52980, 59144)
 
+# Tek kaynak: config varsayılanı, istemci, Ayarlar formu ve TransferManager aynı değeri kullanır. Eskiden pencere ve
+# TransferManager 3'e düşüyordu ama config her açılışta varsayılanlarla birleştiği için kullanıcılar hep 2 ile çalıştı.
+DEFAULT_MAX_CONCURRENT_TRANSFERS = 2
+DEFAULT_CHUNK_SIZE = 1024 * 1024  # şifresiz gönderimde parça boyutu (şifreli aktarımda boyutu netio seçer)
+MAX_CHUNK_SIZE = 16 * 1024 * 1024  # alıcı bundan büyük parçayı reddeder (server)
+
 
 class ConfigManager:
     """Manage application configuration"""
@@ -45,9 +51,9 @@ class ConfigManager:
             "transfer": {
                 "download_folder": "",
                 "port": DEFAULT_TRANSFER_PORT,
-                "chunk_size": 1048576,
+                "chunk_size": DEFAULT_CHUNK_SIZE,
                 "speed_limit": 0,
-                "max_concurrent_transfers": 2,
+                "max_concurrent_transfers": DEFAULT_MAX_CONCURRENT_TRANSFERS,
                 "auto_open_file": False,
                 "overwrite_existing": True,
             },
@@ -244,6 +250,27 @@ class ConfigManager:
 
     def default(self, section: str, key: str, fallback: Any = None) -> Any:
         return self._default_config.get(section, {}).get(key, fallback)
+
+
+def configured_chunk_size(config) -> int:
+    """Şifresiz gönderimin parça boyutu; her aktarımda okunur (Ayarlar'daki değişiklik yeniden başlatmadan geçerli).
+    Geçersiz/aşırı değer varsayılana döner."""
+    try:
+        value = config.get("transfer", "chunk_size", DEFAULT_CHUNK_SIZE)
+    except Exception:
+        return DEFAULT_CHUNK_SIZE
+    if isinstance(value, bool) or not isinstance(value, int) or not (0 < value <= MAX_CHUNK_SIZE):
+        return DEFAULT_CHUNK_SIZE
+    return value
+
+
+def configured_max_concurrent(config) -> int:
+    """Aynı anda en çok kaç dosya gönderilir (en az 1); geçersiz değer varsayılana döner."""
+    try:
+        value = int(config.get("transfer", "max_concurrent_transfers", DEFAULT_MAX_CONCURRENT_TRANSFERS))
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_CONCURRENT_TRANSFERS
+    return max(1, value)
 
 
 _config_instance: Optional[ConfigManager] = None

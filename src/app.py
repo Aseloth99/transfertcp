@@ -11,6 +11,7 @@ from PyQt6.QtCore import QCoreApplication, QObject, Qt, pyqtSignal, QTimer
 from src.gui.main_window import MainWindow
 from src.gui.tray_icon import TrayIcon
 from src.gui.toast import SystemToast
+from src.gui.transfer_feedback import TransferFeedback
 from src.gui.palette import install_message_box
 from src.core.server import TCPServer
 from src.core.client import TCPClient
@@ -19,7 +20,7 @@ from src.core.transfer import TransferManager
 from src.models.device import Device
 from src.models.transfer import Transfer, TransferDirection, TransferStatus
 from src.models.database import get_database
-from src.utils.config import get_config
+from src.utils.config import configured_max_concurrent, get_config
 from src.utils.logger import get_logger
 from src.utils.helpers import get_hostname
 from src.utils.paths import get_default_download_dir
@@ -118,7 +119,7 @@ class Application(QObject):
 
         # Core components
         self.transfer_manager = TransferManager(
-            max_concurrent=self.config.get('transfer', 'max_concurrent_transfers', 3)
+            max_concurrent=configured_max_concurrent(self.config)
         )
         self.tcp_server = TCPServer(self.transfer_manager)
         if self._is_update_restart():
@@ -128,6 +129,8 @@ class Application(QObject):
             self.tcp_server.remember_port_fallback = False
         self.tcp_client = TCPClient(self.transfer_manager)
         self.discovery = NetworkDiscovery()
+        # Aktarım bitince ses (play_sounds) ve gelen dosyayı açma (auto_open_file)
+        self._feedback = TransferFeedback(self.config, self.transfer_manager, parent=self)
 
         # Update checker
         self.update_checker = UpdateChecker()
@@ -877,8 +880,9 @@ class Application(QObject):
         except Exception:
             return t("folder_default", lang)
 
-    def _show_folder_completion_toast(self, folder_path: str, folder_info: dict, transfer: Transfer):
-        """Show toast notification when all files in folder are complete"""
+    def _show_folder_completion_toast(self, folder_path: str, folder_info: dict, transfer: Transfer) -> bool:
+        """Show toast notification when all files in folder are complete. Bildirim gösterildiyse True (ses kararı için)."""
+        shown = False
         lang = get_active_language(self.config)
         folder_name = folder_info.get('folder_name') or self._get_folder_name(folder_path)
         total = folder_info.get('total', 0)
@@ -900,25 +904,26 @@ class Application(QObject):
         if 0 < success_count < total:
             toast_body = f"{folder_name} ({success_count}/{total}) {direction_text}"
             if notifications_enabled:
-                SystemToast.show(t("folder_transfer_complete_title", lang), toast_body)
+                shown = SystemToast.show(t("folder_transfer_complete_title", lang), toast_body)
             self.window.show_status_message(f"✓ {toast_body}")
         elif success_count == total and total > 0:
             toast_body = t("folder_transfer_complete_toast", lang).format(
                 folder=folder_name, count=total, direction=direction_text
             )
             if notifications_enabled:
-                SystemToast.show(t("folder_transfer_complete_title", lang), toast_body)
+                shown = SystemToast.show(t("folder_transfer_complete_title", lang), toast_body)
             self.window.show_status_message(f"✓ {toast_body}")
         else:
             # 0 successful files
             toast_body = t("file_failed_folder", lang).format(folder=folder_name)
             if notifications_enabled:
-                SystemToast.show(t("notify_folder_failed", lang), toast_body)
+                shown = SystemToast.show(t("notify_folder_failed", lang), toast_body)
             self.window.show_status_message(f"✕ {toast_body}")
 
         # Clean up folder tracking
         if folder_path in self._folder_transfers:
             del self._folder_transfers[folder_path]
+        return bool(shown)
 
     def _handle_transfer_complete_gui(self, transfer: Transfer):
         """Handle transfer completion - main thread"""
@@ -931,6 +936,7 @@ class Application(QObject):
                 self._handled_completion_ids.clear()
 
             lang = get_active_language(self.config)
+            toast_shown = False  # bu olay için masaüstü bildirimi gösterildi mi (Windows'ta bildirim kendi sesini çalar)
 
             # Immediately update the transfer widget in GUI so UI shows 100% / Tamamlandı without timer lag
             self.window.update_transfer(transfer)
@@ -992,7 +998,7 @@ class Application(QObject):
                                     self.window.update_transfer(t_item)
                             # Ensure Qt repaints widgets on screen before native toast is presented
                             QApplication.processEvents()
-                            self._show_folder_completion_toast(folder_path, folder_info, transfer)
+                            toast_shown = bool(self._show_folder_completion_toast(folder_path, folder_info, transfer))
                         # Klasördeki tek tek dosyalar için ileti yok: kartlar gösteriyor, klasör bitince tek ileti gelir
                     except Exception as toast_error:
                         self.logger.error(f"Error showing folder transfer toast: {toast_error}", exc_info=True)
@@ -1021,7 +1027,7 @@ class Application(QObject):
                             )
                             is_foreground = bool(self.window and self.window.isVisible() and self.window.isActiveWindow())
                             if notifications_enabled and not is_foreground:
-                                SystemToast.show(
+                                toast_shown = SystemToast.show(
                                     t("transfer_complete_title", lang),
                                     t("transfer_complete_toast", lang).format(
                                         filename=filename, direction=direction_text
@@ -1050,7 +1056,7 @@ class Application(QObject):
                                 if t_item:
                                     self.window.update_transfer(t_item)
                             QApplication.processEvents()
-                            self._show_folder_completion_toast(folder_path, folder_info, transfer)
+                            toast_shown = bool(self._show_folder_completion_toast(folder_path, folder_info, transfer))
                         else:
                             error_msg = localize_error(getattr(transfer, 'error_message', None) or t("unknown_error", lang), lang)
                             self.window.show_status_message(
@@ -1079,6 +1085,12 @@ class Application(QObject):
             active_count = len(active)
             self.tray_icon.update_icon_with_badge(active_count)
             _refresh_taskbar(self, active)
+            feedback = getattr(self, "_feedback", None)
+            if feedback is not None:
+                try:  # ses (iş bitince bir kez, bildirim yoksa) ve gelen dosyayı açma; ayarlar içeride okunur
+                    feedback.transfer_finished(transfer, bool(toast_shown), not active)
+                except Exception as feedback_error:
+                    self.logger.warning(f"Aktarım sonu sesi/açma başarısız: {feedback_error}")
             if not active:
                 self.window.notify_transfers_finished()  # pencere önde değilse görev çubuğu düğmesi yanıp söner
         except Exception as e:
