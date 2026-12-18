@@ -71,9 +71,12 @@ NOTES = [
     "(trust on first use; the result then says identity_pinned_now: true). Without --pin the command line never pins. "
     "With an IP:PORT that no trusted device was last seen at, any trusted device with a pinned certificate is "
     "accepted; one without needs --pin and must be the only such device.",
-    "TransferTCP must be running on the receiving device. If it asks its user to accept this PC, the command waits "
-    "for the answer. A dropped connection is retried for about a minute, as in the window; --timeout caps the "
-    "whole send.",
+    "TransferTCP must be running on the receiving device. Before any file is sent, the receiver is told the list of "
+    "top-level files and folders with their sizes. If it asks its user (a device it does not trust yet, or one with "
+    "'Accept Without Asking' turned off), the command waits up to 2 minutes (progress stage waiting_for_receiver); "
+    "if the user declines or does not answer, nothing is sent and the result reports error.code "
+    "declined_by_receiver or no_answer_from_receiver (exit code 1). All files and folders of one send are one "
+    "question. A dropped connection is retried for about a minute, as in the window; --timeout caps the whole send.",
     "Relative paths are resolved against the current folder. A folder is sent with its own name as the top folder, "
     "the same as in the window.",
     "To stop a running send, end the process you started (or press Ctrl+C in a terminal): unfinished files are "
@@ -170,6 +173,7 @@ def _trusted_devices() -> list[dict]:
             "trusted_at": entry.get("trusted_at"),
             "last_seen": entry.get("last_seen"),
             "pinned": bool(entry.get("cert_sha256")),
+            "auto_accept": crypto.auto_accepts(entry),
         })
     return records
 
@@ -427,8 +431,10 @@ def _identity_message(record: Optional[dict], ip: str, reason: str = "claim", al
 
 def _failure_code(failure) -> str:
     """Gönderim hatası (``SendFailure`` ya da istisna) -> hata kodu."""
+    from .core import admission
     from .core.client import (
-        CompletionNotConfirmed, EncryptionRequired, PeerIdentityMismatch, ReceiverReportedError, SendFailure,
+        CompletionNotConfirmed, EncryptionRequired, OfferDeclined, PeerIdentityMismatch, ReceiverReportedError,
+        SendFailure,
     )
     from .core.crypto import TrustStoreUnavailable
     from .utils import oserr
@@ -437,6 +443,10 @@ def _failure_code(failure) -> str:
         return "transfer_failed"
     if isinstance(failure, BaseException):
         failure = SendFailure.from_error(failure)
+    if failure.is_a(OfferDeclined) or (failure.is_a(ReceiverReportedError)
+                                       and failure.text in (admission.DECLINED_TEXT, admission.TIMEOUT_TEXT,
+                                                            admission.OUTSIDE_OFFER_TEXT)):
+        return "no_answer_from_receiver" if failure.text == admission.TIMEOUT_TEXT else "declined_by_receiver"
     if failure.is_a(PeerIdentityMismatch):
         return "identity_not_pinned" if failure.reason == "not_pinned" else "identity_mismatch"
     if failure.is_a(EncryptionRequired):
@@ -609,6 +619,7 @@ def _devices(ctx) -> dict:
                 "trusted": True,
                 "can_send": True,
                 "identity_pinned": record["pinned"],
+                "auto_accept": record["auto_accept"],
                 "online": (device is not None) if wait > 0 else None,
                 "ip": device.ip if device is not None else (record["ip"] or None),
                 "port": device.port if device is not None else None,
@@ -627,6 +638,7 @@ def _devices(ctx) -> dict:
             "trusted": False,
             "can_send": False,
             "identity_pinned": False,
+            "auto_accept": False,
             "online": True,
             "ip": device.ip,
             "port": device.port,
@@ -696,6 +708,24 @@ class _SendTracker:
     def register(self, transfer, item: dict) -> None:
         item["transfer"] = transfer
         self.by_id[transfer.transfer_id] = item
+
+    WAIT_NOTICE_AFTER = 1.0  # alıcı bu kadar sn içinde yanıt vermediyse kullanıcısına soruyordur
+
+    def poll(self) -> None:
+        """Bekleme döngüsünden: alıcı kullanıcısına soruyorsa bir kez `waiting_for_receiver` ilerleme satırı."""
+        if getattr(self, "_wait_noticed", False):
+            return
+        started = getattr(self, "_poll_started", None)
+        if started is None:
+            self._poll_started = started = time.monotonic()
+        if time.monotonic() - started < self.WAIT_NOTICE_AFTER:
+            return
+        if any(getattr(t, "awaiting_acceptance", False) for t in self.transfers()):
+            self._wait_noticed = True
+            with self._lock:
+                if not self.closed:
+                    self.ctx.progress(stage="waiting_for_receiver", device=self.plan.device(),
+                                      files=len(self.transfers()))
 
     def transfers(self) -> list:
         return [item["transfer"] for item in self.items if item.get("transfer") is not None]
@@ -825,6 +855,7 @@ def _wait_for_transfers(ctx, manager, client, tracker: _SendTracker, timeout: Op
             elif deadline is not None and time.monotonic() >= deadline:
                 timed_out = True
                 continue
+            tracker.poll()
             tracker.done.wait(0.25)
         except KeyboardInterrupt:
             interrupted = True
@@ -889,7 +920,8 @@ def _send(ctx) -> dict:
             transfer.folder_id = item["folder_id"]
         tracker.register(transfer, item)
         manager.queue_transfer(transfer)
-        client.send_file(transfer)
+    # Hepsi tek gönderim: alıcı dosya listesini bir kez görür (soracaksa tek soru); kabul edilince dosyalar gider
+    client.send_batch(tracker.transfers())
     interrupted, timed_out = _wait_for_transfers(ctx, manager, client, tracker, ctx.opts["timeout"])
     elapsed = time.time() - started
 
@@ -919,7 +951,7 @@ def _send(ctx) -> dict:
                        "cancelled.", result)
     codes = [f.get("error_code") for f in files if f["status"] == "failed"]
     for code in ("identity_mismatch", "identity_not_pinned", "not_trusted", "encryption_required",
-                 "trust_store_unreadable"):
+                 "trust_store_unreadable", "declined_by_receiver", "no_answer_from_receiver"):
         if code in codes:
             first = next(f for f in files if f.get("error_code") == code)
             raise CliError(code, first["error"], result)
@@ -1144,8 +1176,10 @@ def build_commands() -> list[Command]:
             ],
             examples=[f"{p} --cli devices", f"{p} --cli devices --wait 6", f"{p} --cli devices --wait 0"],
             result=(
-                "devices[] {name, device_name, id, fingerprint, trusted, can_send, identity_pinned, online (null "
-                "without a search), ip, port, hostname, trusted_at, last_seen}, searched_seconds. can_send is true "
+                "devices[] {name, device_name, id, fingerprint, trusted, can_send, identity_pinned, auto_accept, "
+                "online (null without a search), ip, port, hostname, trusted_at, last_seen}, searched_seconds. "
+                "auto_accept: files from that device are received here without asking (its setting in this PC's "
+                "window; it does not change what the device does with files from this PC). can_send is true "
                 "only for trusted devices; use name or id with --to. A trusted device seen at two addresses is listed "
                 "once per address. identity_pinned: a TLS certificate is pinned for it; send and send-text refuse a "
                 "device without one (identity_not_pinned) unless --pin is given. One send to it from the window "
@@ -1173,7 +1207,8 @@ def build_commands() -> list[Command]:
                 f"{p} --cli send notes.txt --to Laptop --pin",
             ],
             result=(
-                "Progress lines (event=progress) by stage: locating, start, file_progress (bytes, size, percent, "
+                "Progress lines (event=progress) by stage: locating, start, waiting_for_receiver (the receiver is "
+                "asking its user; up to 2 minutes), file_progress (bytes, size, percent, "
                 "speed_bps, eta_seconds), file_done; each file line also carries overall_percent. Result: device "
                 "{name, id, ip, port} (the verified receiver), files[] (path, relative_path, bytes, status "
                 "ok|failed|cancelled, seconds; failed: error_code, error), totals {files, ok, failed, cancelled, "
@@ -1181,7 +1216,8 @@ def build_commands() -> list[Command]:
                 "only with --pin). If no certificate is pinned for the target and --pin is not given, nothing is sent: "
                 "ok=false with error.code identity_not_pinned. If a file did not arrive: ok=false with error.code "
                 "files_failed, or the reason when it is one of identity_mismatch, identity_not_pinned, not_trusted, "
-                "encryption_required, cancelled_by_receiver, timeout, cancelled; the same fields come with it."
+                "encryption_required, declined_by_receiver, no_answer_from_receiver, cancelled_by_receiver, timeout, "
+                "cancelled; the same fields come with it."
             ),
         ),
         Command(

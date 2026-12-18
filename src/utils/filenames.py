@@ -108,12 +108,59 @@ def split_relative(relative_path: Optional[str]) -> List[str]:
     return [part for part in parts if part.strip() not in ("", ".", "..")]
 
 
+def target_components(relative_path: Optional[str], filename: object,
+                      platform: Optional[str] = None) -> List[str]:
+    """Alınan dosyanın indirme klasöründeki göreli yolu, bileşenler hâlinde: `resolve_target` ile AYNI kural
+    (`relative_path` varsa onun temizlenmiş bileşenleri, yoksa dosya adının temizlenmiş hâli). Kabul kapısı bunu
+    teklifteki adlarla karşılaştırır: diske yazılacak yer, kullanıcının onayladığı yerdir."""
+    parts = [sanitize_component(part, platform) for part in split_relative(relative_path)]
+    if parts:
+        return parts
+    name_source = filename.replace("\\", "/") if isinstance(filename, str) else ""
+    base_name = os.path.basename(name_source).strip()
+    return [sanitize_component(base_name, platform) if base_name else DEFAULT_FILENAME]
+
+
+DISPLAY_NAME_MAX = 64
+
+
+def clean_display_name(value: object, limit: int = DISPLAY_NAME_MAX, default: str = "") -> str:
+    """Ağdan gelen (ya da güven dosyasında saklı) cihaz adı, ekranda gösterilmeden önce: yalnızca metin; kontrol ve
+    yazı yönü (bidi) karakterleri ile `<` `>` atılır (zengin metin / HTML olarak yorumlanamasın), boşluklar
+    sadeleşir, en çok `limit` karakter. Boş kalırsa `default`."""
+    if not isinstance(value, str):
+        return default
+    text = value[:limit * 8]  # çok uzun girdi baştan kesilir (200 000 karakterlik ad arayüzü dondurmasın)
+    kept = []
+    for char in text:
+        if char in "\t\r\n":
+            kept.append(" ")
+        elif _is_control(char) or char in _BIDI_CONTROLS or char in "<>" or char in ("\u2028", "\u2029", "\ufeff"):
+            continue
+        else:
+            kept.append(char)
+    cleaned = " ".join("".join(kept).split())[:limit].strip()
+    return cleaned or default
+
+
 def _inside(base: str, target: str) -> bool:
     try:
         common = os.path.commonpath([os.path.normcase(base), os.path.normcase(target)])
     except ValueError:  # farklı sürücüler
         return False
     return common == os.path.normcase(base)
+
+
+def _plain_real(path: str) -> str:
+    """`os.path.realpath` sonucu, Windows uzun yol öneki (\\\\?\\ / \\\\?\\UNC\\) olmadan. Henüz olmayan bir klasörü
+    başka bir iş parçacığı tam o sırada oluşturursa realpath öneki bırakabilir (ilk ve son denemedeki hata kodu
+    farklı); önekli yol indirme klasörünün "dışında" görünür ve paralel gelen klasör dosyası yanlışlıkla reddedilirdi."""
+    real = os.path.realpath(path)
+    if real.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + real[8:]
+    if real.startswith("\\\\?\\"):
+        return real[4:]
+    return real
 
 
 def resolve_target(base_folder: str, relative_path: Optional[str], filename: str,
@@ -124,13 +171,10 @@ def resolve_target(base_folder: str, relative_path: Optional[str], filename: str
     Güvenli yola düşülürse (`..`, sembolik bağ kaçışı...) `on_fallback(neden)` çağrılır (günlük için).
     """
     base_abs = os.path.abspath(base_folder)
-    name_source = filename.replace("\\", "/") if isinstance(filename, str) else ""
-    base_name = os.path.basename(name_source).strip()
-    clean_name = sanitize_component(base_name, platform) if base_name else DEFAULT_FILENAME
-
-    parts = [sanitize_component(part, platform) for part in split_relative(relative_path)]
+    clean_name = target_components(None, filename, platform)[0]
+    parts = target_components(relative_path, filename, platform)  # kabul kapısı da bunu karşılaştırır
     safe_default = os.path.join(base_abs, clean_name)
-    target = os.path.abspath(os.path.join(base_abs, *parts)) if parts else safe_default
+    target = os.path.abspath(os.path.join(base_abs, *parts))
 
     if not _inside(base_abs, target):
         if on_fallback:
@@ -139,8 +183,8 @@ def resolve_target(base_folder: str, relative_path: Optional[str], filename: str
 
     # Sembolik bağ/junction ile kaçış: üst dizinin gerçek yolu indirme klasörünün gerçek yolunda kalmalı
     try:
-        real_base = os.path.realpath(base_abs)
-        real_parent = os.path.realpath(os.path.dirname(target))
+        real_base = _plain_real(base_abs)
+        real_parent = _plain_real(os.path.dirname(target))
     except (OSError, ValueError):
         real_base = real_parent = base_abs
     if not _inside(real_base, real_parent):

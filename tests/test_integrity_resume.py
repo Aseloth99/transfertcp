@@ -22,9 +22,9 @@ CHUNK = 16384
 
 
 def raw_partial_upload(lb, payload, name, *, chunks, fingerprint, mtime_ns, tid, features=FEATURES,
-                       send_complete=False, checksum="", relative_path=None):
+                       send_complete=False, checksum="", relative_path=None, source=None):
     """Yeni protokollu ham gonderici: `chunks` parca gonderip durur (ya da tamamlar)."""
-    peer = RawPeer(lb.server.port, fingerprint=fingerprint)
+    peer = RawPeer(lb.server.port, fingerprint=fingerprint, source=source)
     msg_type, _ = peer.handshake(proto=2 if features is not None else None, features=features)
     assert msg_type == MessageType.HANDSHAKE_ACK, msg_type
     extra = {"mtime_ns": mtime_ns} if mtime_ns is not None else None
@@ -191,7 +191,9 @@ class ResumeMetaTest(unittest.TestCase):
         self.assertEqual(read_file(os.path.join(self.lb.download_dir, "r.bin")), self.PAYLOAD)
 
     def test_part_from_different_sender_forces_restart(self) -> None:
-        self._interrupted_first_attempt(chunks=2, fingerprint="99" * 32)
+        # Baska kimlik = baska makine: kendi adresinden baglanir (ayni surecte paylasilan guven listesinde
+        # 127.0.0.1'i "baska cihaz" olarak isaretlemesin)
+        self._interrupted_first_attempt(chunks=2, fingerprint="99" * 32, source="127.0.0.3")
         transfer, chunks_sent = self._real_send()
         self.assertEqual(chunks_sent, 8)
         self.assertEqual(read_file(os.path.join(self.lb.download_dir, "r.bin")), self.PAYLOAD)

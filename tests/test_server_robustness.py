@@ -232,9 +232,9 @@ class DiskSpaceTest(unittest.TestCase):
             connections = []
             real_accept = lb.server._client_main
 
-            def counting_main(sock, addr):
+            def counting_main(sock, addr, *rest):
                 connections.append(addr)
-                return real_accept(sock, addr)
+                return real_accept(sock, addr, *rest)
 
             with mock.patch.object(lb.server, "_client_main", counting_main):
                 with mock.patch.object(server_module.shutil, "disk_usage",

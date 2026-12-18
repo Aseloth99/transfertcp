@@ -19,6 +19,7 @@ from ..utils.fileio import (
     ensure_private_dir,
     restrict_permissions,
 )
+from ..utils.filenames import clean_display_name
 from ..utils.logger import get_logger
 from ..utils.paths import get_user_data_dir
 from ..utils.platform_utils import current_platform
@@ -373,6 +374,36 @@ def fingerprint_from_socket(sock) -> Optional[str]:
     return _fingerprint_from_der(der)
 
 
+# Gönderici kimliği (karşılıklı TLS): gönderici el sıkışmada kendi sertifikasını (PEM, herkese açık bilgi) bildirir;
+# alıcı TLS'te YALNIZCA o sertifikayı güvenilir kök sayarak istemci sertifikası ister. Gönderici o sertifikanın özel
+# anahtarına sahip değilse el sıkışma kurulamaz. Böylece alıcı göndericinin kimliğini sertifika özetiyle sabitleyebilir.
+CERT_PEM_MAX = 8192  # el sıkışmadaki sertifika metninin üst sınırı (gerçek sertifika ~700 bayt)
+_X509_V_FLAG_NO_CHECK_TIME = 0x200000  # OpenSSL: geçerlilik tarihleri denetlenmez (saat farkı; kimlik özetle sabitlenir)
+
+
+def local_cert_pem() -> str:
+    """Bu cihazın kimlik sertifikası (PEM). Gönderici el sıkışmada bunu bildirir (herkese açık bilgi). Her bağlantıda
+    okunur (~700 bayt): kimlik yeniden üretilirse eski metin gönderilmesin."""
+    cert_path, _key_path = ensure_identity()
+    with open(cert_path, "r", encoding="ascii", errors="replace") as handle:
+        return handle.read()
+
+
+def cert_sha256_from_pem(pem: Any) -> Optional[str]:
+    """PEM sertifikanın (DER) SHA-256 özeti; geçersiz/aşırı uzun/çoklu sertifikada None."""
+    if not isinstance(pem, str) or not pem or len(pem) > CERT_PEM_MAX:
+        return None
+    if pem.count("-----BEGIN CERTIFICATE-----") != 1:
+        return None
+    try:
+        from cryptography import x509
+        from cryptography.hazmat.primitives.serialization import Encoding
+        cert = x509.load_pem_x509_certificate(pem.encode("ascii"))
+        return _fingerprint_from_der(cert.public_bytes(Encoding.DER))
+    except Exception:
+        return None
+
+
 def _make_context(server_side: bool) -> ssl.SSLContext:
     cert_path, key_path = ensure_identity()
     protocol = ssl.PROTOCOL_TLS_SERVER if server_side else ssl.PROTOCOL_TLS_CLIENT
@@ -382,13 +413,33 @@ def _make_context(server_side: bool) -> ssl.SSLContext:
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
     ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
+    if server_side:
+        # Oturum bileti gönderilmez (oturum sürdürme kullanılmıyor): el sıkışmadan sonra istemciye kendiliğinden veri
+        # gelmesin. Yoksa gönderici alıcının yanıtını beklerken soket "okunabilir" görünüyor, iptali fark etmeden
+        # yanıt okumasında takılıyordu.
+        try:
+            ctx.num_tickets = 0
+        except (AttributeError, ValueError):
+            pass
     return ctx
 
 
-def _handshake(wrapped):
+def _client_auth_context(client_cert_pem: str) -> ssl.SSLContext:
+    """Sunucu bağlamı: istemci sertifikası ZORUNLU ve tek güvenilir kök göndericinin bildirdiği sertifika."""
+    ctx = _make_context(server_side=True)
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.load_verify_locations(cadata=client_cert_pem)
+    try:
+        ctx.verify_flags = ctx.verify_flags | _X509_V_FLAG_NO_CHECK_TIME
+    except (ValueError, TypeError, AttributeError):
+        pass  # bayrak yoksa tarih denetimi kalır (sertifikalar 10 yıllık)
+    return ctx
+
+
+def _handshake(wrapped, timeout: float = 30.0):
     """TLS el sıkışması; başarısızsa sarılmış soket kapatılır (soketin tanıtıcısı artık onda: çağıranın elindeki
     eski soket nesnesini kapatmak onu kapatmaz, sızardı)."""
-    wrapped.settimeout(30)
+    wrapped.settimeout(timeout)
     try:
         wrapped.do_handshake()
     except BaseException:
@@ -400,9 +451,15 @@ def _handshake(wrapped):
     return wrapped
 
 
-def wrap_server_socket(sock):
-    ctx = _make_context(server_side=True)
-    return _handshake(ctx.wrap_socket(sock, server_side=True, do_handshake_on_connect=False))
+def wrap_server_socket(sock, client_cert_pem: Optional[str] = None, timeout: float = 30.0):
+    """`client_cert_pem` verilirse gönderici bu sertifikayla (özel anahtarıyla) kimliğini kanıtlamak zorundadır;
+    kanıtlayamazsa el sıkışma başarısız olur. Verilmezse istemci sertifikası istenmez (eski davranış). `timeout`: TLS
+    el sıkışması en çok bu kadar sürer (sunucu kalan el sıkışma süresini verir)."""
+    if client_cert_pem:
+        ctx = _client_auth_context(client_cert_pem)
+    else:
+        ctx = _make_context(server_side=True)
+    return _handshake(ctx.wrap_socket(sock, server_side=True, do_handshake_on_connect=False), timeout)
 
 
 def wrap_client_socket(sock):
@@ -421,6 +478,11 @@ def _read_trust_file(path: str) -> Dict[str, Any]:
         data = json.load(handle)
     if not isinstance(data, dict) or not isinstance(data.get("devices"), list):
         raise ValueError("güven deposu beklenen biçimde değil")
+    data["devices"] = [device for device in data["devices"] if isinstance(device, dict)]
+    for device in data["devices"]:
+        # Ad ağdan gelmişti (eski sürümler temizlemeden yazıyordu): ekrana düz, kısa metin olarak çıksın
+        if "device_name" in device:
+            device["device_name"] = clean_display_name(device.get("device_name"), default="Unknown")
     return data
 
 
@@ -500,12 +562,17 @@ def find_trusted_by_ip(ip: str) -> Optional[Dict[str, Any]]:
     return None
 
 
-def trust_device(fingerprint: str, device_name: str, ip: str, cert_sha256: Optional[str] = None) -> bool:
+def trust_device(fingerprint: str, device_name: str, ip: str, cert_sha256: Optional[str] = None,
+                 auto_accept: Optional[bool] = None, min_touch_seconds: float = 0.0) -> bool:
     """Cihazı güvenilenlere ekler ya da kaydını (ad, IP, son görülme) günceller.
 
     `cert_sha256`: bu oturumda karşının sunduğu TLS sertifikasının özeti. Kayıtta sabitlenmiş sertifika yoksa
     sabitlenir (ilk görüşte güven); varsa DEĞİŞTİRİLMEZ (farkı çağıran denetler; değiştirmek yalnızca kullanıcı
     onayıyla `repin_device` ile).
+    `auto_accept`: bu cihazdan gelen dosyalar sorulmadan kabul edilsin mi (None: yeni kayıtta açık, var olan kayıtta
+    değişmez). Eski kayıtlarda alan yoktur ve açık sayılır (`auto_accepts`).
+    `min_touch_seconds` > 0: var olan kayıtta hiçbir şey değişmediyse ve son görülme bu kadar yeniyse dosyaya yazılmaz
+    (1000 dosyalık klasör güven listesini 1000 kez yazmasın).
     Liste okunamazsa hiçbir şey yazılmaz ve False döner (bu oturum yine sürer).
     """
     if not fingerprint:
@@ -521,11 +588,17 @@ def trust_device(fingerprint: str, device_name: str, ip: str, cert_sha256: Optio
         devices = data.setdefault("devices", [])
         for device in devices:
             if str(device.get("fingerprint", "")).lower() == fp:
+                before = dict(device)
                 device["device_name"] = device_name or device.get("device_name") or "Unknown"
                 device["ip"] = ip or device.get("ip") or ""
-                device["last_seen"] = now
                 if cert_sha256 and not device.get("cert_sha256"):
                     device["cert_sha256"] = cert_sha256.lower()
+                if auto_accept is not None:
+                    device["auto_accept"] = bool(auto_accept)
+                if min_touch_seconds > 0 and device == before and _seen_within(before.get("last_seen"),
+                                                                               min_touch_seconds):
+                    return True
+                device["last_seen"] = now
                 _save_trust(data)
                 return True
         record = {
@@ -534,11 +607,79 @@ def trust_device(fingerprint: str, device_name: str, ip: str, cert_sha256: Optio
             "ip": ip or "",
             "trusted_at": now,
             "last_seen": now,
+            "auto_accept": True if auto_accept is None else bool(auto_accept),
         }
         if cert_sha256:
             record["cert_sha256"] = cert_sha256.lower()
         devices.append(record)
         _save_trust(data)
+        return True
+
+
+def _seen_within(stamp: Any, seconds: float) -> bool:
+    """`last_seen` (ISO zaman) şu andan en çok `seconds` sn önce mi? Okunamazsa hayır."""
+    try:
+        seen = datetime.fromisoformat(str(stamp))
+        if seen.tzinfo is None:
+            seen = seen.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - seen).total_seconds()
+        return 0 <= age < seconds
+    except (TypeError, ValueError):
+        return False
+
+
+def auto_accepts(record: Optional[Dict[str, Any]]) -> bool:
+    """Güvenilen kayıt gelen dosyaları sorulmadan kabul ediyor mu? Alanı olmayan (eski) kayıt: evet (eski davranış)."""
+    if not isinstance(record, dict):
+        return False
+    value = record.get("auto_accept", True)
+    return value if isinstance(value, bool) else True
+
+
+def set_auto_accept(fingerprint: str, enabled: bool) -> bool:
+    """Bir güvenilen cihazın "sormadan kabul et" ayarını değiştirir. Yazıldıysa True (kayıt yoksa / okunamazsa False)."""
+    fp = (fingerprint or "").lower()
+    if not fp:
+        return False
+    with _trust_lock:
+        try:
+            data = _load_trust(strict=True)
+        except TrustStoreUnavailable as unavailable:
+            get_logger().error(f"Kabul ayarı kaydedilemedi: {unavailable}")
+            return False
+        for device in data.get("devices", []):
+            if str(device.get("fingerprint", "")).lower() == fp:
+                device["auto_accept"] = bool(enabled)
+                try:
+                    _save_trust(data)
+                except OSError as error:
+                    get_logger().error(f"Kabul ayarı kaydedilemedi: {error}")
+                    return False
+                return True
+    return False
+
+
+def remove_trusted_device(fingerprint: str) -> bool:
+    """Tek bir cihazı güvenilenlerden çıkarır (sonraki gönderiminde yeniden onay istenir). Silindiyse True."""
+    fp = (fingerprint or "").lower()
+    if not fp:
+        return False
+    with _trust_lock:
+        try:
+            data = _load_trust(strict=True)
+        except TrustStoreUnavailable as unavailable:
+            get_logger().error(f"Güvenilen cihaz silinemedi: {unavailable}")
+            return False
+        devices = data.get("devices", [])
+        kept = [d for d in devices if str(d.get("fingerprint", "")).lower() != fp]
+        if len(kept) == len(devices):
+            return False
+        data["devices"] = kept
+        try:
+            _save_trust(data)
+        except OSError as error:
+            get_logger().error(f"Güvenilen cihaz silinemedi: {error}")
+            return False
         return True
 
 
@@ -581,6 +722,10 @@ def confirm_trusted_peer(fingerprint: str, cert_sha256: str, ip: str, allow_pin:
         if ip and record.get("ip") != ip:
             record["ip"] = ip
             changed = True
+        if not pinned:
+            # --pin ile ilk kanıt: gönderme güvenidir, bu cihazdan sorulmadan dosya alma değil (pencerede de ilk kanıt
+            # "sormadan kabul" vermez; ilk gelen gönderim bir kez sorulur)
+            record["auto_accept"] = False
         if changed:
             record["last_seen"] = datetime.now(timezone.utc).isoformat()
             try:
@@ -592,9 +737,10 @@ def confirm_trusted_peer(fingerprint: str, cert_sha256: str, ip: str, allow_pin:
         return "verified" if pinned else "pinned"
 
 
-def repin_device(fingerprint: str, cert_sha256: str) -> bool:
+def repin_device(fingerprint: str, cert_sha256: str, auto_accept: Optional[bool] = None) -> bool:
     """Pencere, kullanıcı onayıyla: YALNIZCA bu kaydın sabitlenmiş sertifikasını yenisiyle değiştirir (yeniden kurulum,
-    aynı PC'de başka Windows hesabı). Diğer kayıtlara dokunulmaz, yeni kayıt eklenmez. Yazıldıysa True."""
+    aynı PC'de başka Windows hesabı). Diğer kayıtlara dokunulmaz, yeni kayıt eklenmez. `auto_accept` verilirse
+    "sormadan kabul" de ona ayarlanır. Yazıldıysa True."""
     fp = (fingerprint or "").lower()
     cert = (cert_sha256 or "").lower()
     if not fp or not cert:
@@ -608,6 +754,8 @@ def repin_device(fingerprint: str, cert_sha256: str) -> bool:
         for device in data.get("devices", []):
             if str(device.get("fingerprint", "")).lower() == fp:
                 device["cert_sha256"] = cert
+                if auto_accept is not None:
+                    device["auto_accept"] = bool(auto_accept)
                 device["last_seen"] = datetime.now(timezone.utc).isoformat()
                 try:
                     _save_trust(data)

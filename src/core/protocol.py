@@ -37,6 +37,11 @@ class MessageType(Enum):
     # Metin (kısa yazı/bağlantı): yalnızca iki taraf da FEATURE_TEXT ilan ettiyse gönderilir
     TEXT_MESSAGE = "text_message"
     TEXT_ACK = "text_ack"
+
+    # Gönderim teklifi (dosya listesi): yalnızca alıcı FEATURE_OFFER ilan ettiyse. Alıcı kabul ederse sonraki
+    # FILE_INFO'lar `offer_id` taşır ve teklifteki adlar/toplamlar içinde kaldıkça yeniden sorulmaz.
+    OFFER = "offer"
+    OFFER_ACK = "offer_ack"
     
     # Heartbeat
     PING = "ping"
@@ -58,9 +63,14 @@ class Protocol:
     FEATURE_SHA256 = "sha256"                # akış SHA-256 özeti TRANSFER_COMPLETE içinde, alıcı doğrular
     FEATURE_RESUME_META = "resume_meta"      # .part yanında meta; devam etmeden önce eşleşme doğrulanır
     FEATURE_TEXT = "text"                    # el sıkışmadan sonra FILE_INFO yerine TEXT_MESSAGE → TEXT_ACK
-    LOCAL_FEATURES = (FEATURE_COMPLETE_ACK, FEATURE_SHA256, FEATURE_RESUME_META, FEATURE_TEXT)
+    FEATURE_OFFER = "offer"                  # el sıkışmadan sonra OFFER → OFFER_ACK (alıcı dosya listesini onaylar)
+    LOCAL_FEATURES = (FEATURE_COMPLETE_ACK, FEATURE_SHA256, FEATURE_RESUME_META, FEATURE_TEXT, FEATURE_OFFER)
     TEXT_MAX_CHARS = 100_000                 # tek metnin üst sınırı (JSON'da en kötü ~600 KB; ileti sınırı 8 MiB)
     TEXT_ID_MAX = 128
+    OFFER_MAX_ITEMS = 5000                   # teklifteki üst düzey öğe (dosya/klasör) sayısı; fazlası ayrı teklife bölünür
+    OFFER_NAME_MAX = 255
+    OFFER_MAX_FILES = 10_000_000
+    OFFER_MAX_BYTES = 16 * 1024 ** 4 * 64     # teklif toplamı için akla yatkın üst sınır (dosya başına 16 TiB × 64)
 
     @staticmethod
     def negotiate_features(remote_data: Any) -> frozenset:
@@ -174,8 +184,12 @@ class Protocol:
                          fingerprint: Optional[str] = None,
                          supports_encryption: bool = False,
                          proto: Optional[int] = None,
-                         features: Optional[Any] = None) -> Dict[str, Any]:
-        """Create handshake message (proto/features: yetenek ilanı; None = eski biçim)"""
+                         features: Optional[Any] = None,
+                         cert: Optional[str] = None) -> Dict[str, Any]:
+        """Create handshake message (proto/features: yetenek ilanı; None = eski biçim).
+
+        `cert`: göndericinin kimlik sertifikası (PEM). Alıcı şifreli oturumda bu sertifikayla istemci kimliği ister
+        (karşılıklı TLS); eski alıcılar alanı yok sayar."""
         data: Dict[str, Any] = {
             'device_name': device_name,
             'hostname': hostname,
@@ -186,6 +200,8 @@ class Protocol:
         if proto is not None:
             data['proto'] = proto
             data['features'] = list(features or ())
+        if cert:
+            data['cert'] = cert
         return Protocol.create_message(MessageType.HANDSHAKE, data)
 
     @staticmethod
@@ -218,8 +234,10 @@ class Protocol:
                         folder_name: Optional[str] = None,
                         folder_total: Optional[int] = None,
                         folder_id: Optional[str] = None,
-                        mtime_ns: Optional[int] = None) -> Dict[str, Any]:
-        """Create file info message (mtime_ns: kaynak dosyanın değişiklik zamanı, resume doğrulaması)"""
+                        mtime_ns: Optional[int] = None,
+                        offer_id: Optional[str] = None) -> Dict[str, Any]:
+        """Create file info message (mtime_ns: kaynak dosyanın değişiklik zamanı, resume doğrulaması;
+        offer_id: alıcının kabul ettiği gönderim teklifi)"""
         data = {
             'transfer_id': transfer_id,
             'filename': filename,
@@ -229,6 +247,8 @@ class Protocol:
         }
         if mtime_ns is not None:
             data['mtime_ns'] = mtime_ns
+        if offer_id:
+            data['offer_id'] = offer_id
         if relative_path:
             data['relative_path'] = relative_path
         if folder_name:
@@ -359,6 +379,67 @@ class Protocol:
             return "Metin boş."
         if len(text) > Protocol.TEXT_MAX_CHARS:
             return "Metin çok uzun."
+        return None
+
+    @staticmethod
+    def create_offer(offer_id: str, items: Any, total_files: int, total_bytes: int) -> Dict[str, Any]:
+        """Gönderim teklifi: üst düzey öğeler (`{'name','size','files','folder'}`) ve toplamlar. Alıcı listeyi gösterir,
+        kabul ederse sonraki dosyalar bu kimlikle (adlar ve toplamlar içinde kaldıkça) sorulmadan alınır."""
+        return Protocol.create_message(MessageType.OFFER, {
+            'offer_id': offer_id,
+            'items': list(items),
+            'total_files': int(total_files),
+            'total_bytes': int(total_bytes),
+        })
+
+    @staticmethod
+    def create_offer_ack(offer_id: str, accepted: bool, reason: Optional[str] = None) -> Dict[str, Any]:
+        data: Dict[str, Any] = {'offer_id': offer_id, 'accepted': bool(accepted)}
+        if reason:
+            data['reason'] = reason
+        return Protocol.create_message(MessageType.OFFER_ACK, data)
+
+    @staticmethod
+    def _is_count(value: Any, low: int, high: int) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
+
+    @staticmethod
+    def validate_offer(data: Any) -> Optional[str]:
+        """OFFER verisini doğrular; sorun yoksa None, varsa kısa (Türkçe) neden. Öğe adı yol ayırıcısı içeremez
+        (üst düzey ad: dosya adı ya da klasörün kendi adı; kablo biçiminde ayırıcı '/'); öğelerin toplamı
+        bildirilen toplamlarla aynı olmalıdır."""
+        if not isinstance(data, dict):
+            return "Geçersiz gönderim teklifi."
+        offer_id = data.get('offer_id')
+        if not isinstance(offer_id, str) or not offer_id or len(offer_id) > Protocol.TEXT_ID_MAX:
+            return "Geçersiz gönderim teklifi."
+        items = data.get('items')
+        if not isinstance(items, list) or not items or len(items) > Protocol.OFFER_MAX_ITEMS:
+            return "Geçersiz gönderim teklifi."
+        total_files = data.get('total_files')
+        total_bytes = data.get('total_bytes')
+        if not Protocol._is_count(total_files, 1, Protocol.OFFER_MAX_FILES):
+            return "Geçersiz gönderim teklifi."
+        if not Protocol._is_count(total_bytes, 0, Protocol.OFFER_MAX_BYTES):
+            return "Geçersiz gönderim teklifi."
+        files_sum = bytes_sum = 0
+        for item in items:
+            if not isinstance(item, dict):
+                return "Geçersiz gönderim teklifi."
+            name = item.get('name')
+            if (not isinstance(name, str) or not name.strip() or len(name) > Protocol.OFFER_NAME_MAX
+                    or '/' in name or name in ('.', '..')):
+                return "Geçersiz gönderim teklifi."
+            if not isinstance(item.get('folder', False), bool):
+                return "Geçersiz gönderim teklifi."
+            if not Protocol._is_count(item.get('size'), 0, Protocol.OFFER_MAX_BYTES):
+                return "Geçersiz gönderim teklifi."
+            if not Protocol._is_count(item.get('files', 1), 1, Protocol.OFFER_MAX_FILES):
+                return "Geçersiz gönderim teklifi."
+            files_sum += item.get('files', 1)
+            bytes_sum += item['size']
+        if files_sum != total_files or bytes_sum != total_bytes:
+            return "Geçersiz gönderim teklifi."
         return None
 
     @staticmethod

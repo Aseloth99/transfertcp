@@ -15,17 +15,16 @@ from collections import deque
 import struct
 
 
+from .admission import TARGET_ESCAPE_TEXT, Admission, Peer, Request
 from .crypto import (
-    ApprovalRequest,
-    evaluate_peer,
+    cert_sha256_from_pem,
+    find_trusted,
+    fingerprint_from_socket,
     get_local_fingerprint,
-    is_accept_from_anyone,
     is_encryption_enabled,
-    trust_device,
     wrap_server_socket,
 )
 from .netio import (
-    HANDSHAKE_TIMEOUT,
     TLS_CHUNK,
     TRANSFER_TIMEOUT,
     configure_socket,
@@ -44,7 +43,7 @@ from ..utils.logger import get_logger
 from ..utils.config import configured_chunk_size, get_config
 from ..utils import oserr
 from ..utils.fileio import atomic_write_json, hash_file_prefix
-from ..utils.filenames import fs_key, resolve_target
+from ..utils.filenames import clean_display_name, fs_key, resolve_target, target_components
 from ..utils.helpers import format_bytes
 from ..utils.oserr import classify_os_error
 from ..utils.paths import get_download_folder
@@ -102,10 +101,48 @@ class _ByteBoundedQueue(queue.Queue):
         return item
 
 
+class _Slot:
+    """Bir gelen bağlantının yuva kaydı. `early`: kabul kapısını henüz geçmedi (el sıkışma / ilk istek; adres başına
+    sayılır, yabancıysa yabancı havuzundadır); `held`: eşzamanlı bağlantı sayısında (`MAX_CONNECTIONS`) yer tutuyor.
+    Kullanıcının kararını bekleyen bağlantı ikisini de bırakır (soru 2 dakika sürebilir; o sırada aynı göndericinin
+    paralel bağlantıları ve başkaları engellenmesin). Bırakma tek seferliktir (çıkarılan bağlantı iki kez sayılmaz)."""
+
+    __slots__ = ("address", "sock", "since", "wait", "early", "held", "evicted")
+
+    def __init__(self, address: tuple, sock, wait: float):
+        self.address = address
+        self.sock = sock            # TLS'e geçince sarılmış soket (çıkarmada kapatılan)
+        self.since = time.monotonic()
+        self.wait = wait            # el sıkışma (ileti + TLS) için süre
+        self.early = True
+        self.held = True
+        self.evicted = False
+
+    @property
+    def ip(self) -> str:
+        return self.address[0]
+
+
 class TCPServer:
     """TCP server for receiving file transfers"""
 
     MAX_CONNECTIONS = 32            # eşzamanlı gelen bağlantı üst sınırı
+    # Kabul kapısını henüz geçmemiş (el sıkışma / ilk istek / soru bekleyen) bağlantılar: tanınmayan bir adres en çok
+    # MAX_PENDING_PER_IP, hepsi birlikte en çok STRANGER_SLOTS yuva tutabilir (birkaç adres herkesi engelleyemesin).
+    # Son RECENT_ADMISSION sn içinde kabul kapısından geçmiş bir adres (güvenilen / onaylanan gönderici) aynı anda en çok
+    # 10 dosya gönderebildiği için MAX_PENDING_KNOWN_IP; bu bağlantılar yabancı yuvalarından sayılmaz.
+    # Yabancı yuvaları doluysa yeni gelen, en çok yuva tutan adresin en eski bağlantısını çıkarır (eşit sayıda yuvası
+    # olan adresinkini yalnızca o bağlantı EVICT_MIN_AGE sn'den eskiyse: el sıkışması süren gerçek bağlantı çıkarılmaz);
+    # havuz yarıdan doluysa yeni bağlantının el sıkışma süresi CONTENDED_HANDSHAKE_WAIT sn. Güvenilen kaydın sabit
+    # sertifikasını TLS'te kanıtlayan bağlantı havuzdan çıkar ve adresi "yakında kabul edilmiş" sayılır.
+    MAX_PENDING_PER_IP = 4
+    MAX_PENDING_KNOWN_IP = 12
+    STRANGER_SLOTS = 16
+    RECENT_ADMISSION = 600.0
+    EVICT_MIN_AGE = 1.0
+    HANDSHAKE_WAIT = 10.0           # bağlantıdan TLS oturumuna dek (el sıkışma iletisi + TLS) en çok bu kadar sn
+    CONTENDED_HANDSHAKE_WAIT = 3.0
+    FIRST_REQUEST_TIMEOUT = 15.0    # el sıkışmadan sonra ilk istek (teklif / metin / dosya) en çok bu kadar beklenir
     MAX_FILE_SIZE = 16 * 1024 ** 4  # 16 TiB: bunun üstündeki filesize geçersiz sayılır
     MAX_ID_LENGTH = 128
 
@@ -131,15 +168,22 @@ class TCPServer:
         self.client_threads: List[threading.Thread] = []
         self._clients_lock = threading.Lock()
         self._active_clients = 0
+        self._pending_by_ip: Dict[str, int] = {}  # adres -> kabul kapısını henüz geçmemiş bağlantı sayısı
+        self._stranger_conns: Dict[tuple, _Slot] = {}  # yabancı yuvası tutan bağlantılar ((ip, port) -> yuva)
+        self._recent_ips: Dict[str, float] = {}     # adres -> bu ana dek "yakında kabul edilmiş" (monotonic)
+        self._connection = threading.local()     # bağlantı thread'inin kendi yuvası (`slot`)
 
         # Aynı .part'a yazan canlı alıcılar: {anahtar: {'sock','thread','sender','transfer_id'}}
         self._receivers: Dict[str, dict] = {}
         self._receivers_lock = threading.Lock()
 
+        # Gelen isteklerin kabul kapısı (kimlik + "sormadan kabul et" + teklif izinleri); soru `on_device_approval`a gider
+        self.admission = Admission(ask=self._ask_user)
+
         # Callbacks
         self.on_connection: Optional[Callable] = None
         self.on_file_received: Optional[Callable] = None
-        self.on_device_approval: Optional[Callable] = None
+        self.on_device_approval: Optional[Callable] = None  # (admission.IncomingRequest) — sunucu iş parçacığından
         self.on_text_received: Optional[Callable] = None  # (TextMessage) — sunucu iş parçacığından çağrılır
         self.on_port_changed: Optional[Callable] = None
         self.port_retries = 10
@@ -286,15 +330,43 @@ class TCPServer:
                     break
 
                 # Eşzamanlı bağlantı sınırı: boşta bekleyen/kötü niyetli bağlantılar kaynağı tüketmesin
+                slot = victim = None
                 with self._clients_lock:
                     # Biten thread'leri listeden çıkar (liste sınırsız büyümesin)
                     self.client_threads = [t for t in self.client_threads if t.is_alive()]
-                    accepted = self._active_clients < self.MAX_CONNECTIONS
+                    now = time.monotonic()
+                    pending = self._pending_by_ip.get(address[0], 0)
+                    known = self._recent_ips.get(address[0], 0.0) > now
+                    if known:
+                        accepted = pending < self.MAX_PENDING_KNOWN_IP
+                        if accepted and self._active_clients >= self.MAX_CONNECTIONS:
+                            victim = self._pick_victim(0, now)  # tanınan adres boşta bekleyen yabancıdan önce gelir
+                            accepted = victim is not None
+                    else:
+                        accepted = pending < self.MAX_PENDING_PER_IP
+                        if accepted and len(self._stranger_conns) >= self.STRANGER_SLOTS:
+                            victim = self._pick_victim(pending + 1, now)
+                            accepted = victim is not None
+                        accepted = accepted and (victim is not None or self._active_clients < self.MAX_CONNECTIONS)
                     if accepted:
+                        if victim is not None:
+                            victim.evicted = True
+                            self._release_slot(victim)
+                        contended = len(self._stranger_conns) >= self.STRANGER_SLOTS // 2
+                        slot = _Slot(address, client_socket,
+                                     self.CONTENDED_HANDSHAKE_WAIT if contended else self.HANDSHAKE_WAIT)
                         self._active_clients += 1
+                        self._pending_by_ip[address[0]] = pending + 1
+                        if not known:
+                            self._stranger_conns[address] = slot
+                if victim is not None:
+                    self.logger.warning(f"Yabancı yuvaları dolu: {victim.ip} adresinin boşta bekleyen bağlantısı "
+                                        f"{address[0]} için kapatıldı")
+                    self._shut(victim.sock)
                 if not accepted:
                     self.logger.warning(
-                        f"Bağlantı sınırı ({self.MAX_CONNECTIONS}) dolu; {address[0]} reddedildi"
+                        f"Bağlantı sınırı dolu (toplam {self.MAX_CONNECTIONS}, adres başına "
+                        f"{self.MAX_PENDING_KNOWN_IP if known else self.MAX_PENDING_PER_IP}); {address[0]} reddedildi"
                     )
                     try:
                         client_socket.close()
@@ -303,20 +375,21 @@ class TCPServer:
                     continue
 
                 try:
-                    configure_socket(client_socket, HANDSHAKE_TIMEOUT)
+                    configure_socket(client_socket, slot.wait)
                     self.logger.info(f"Client connected from {address}")
 
                     # Handle client in separate thread
                     thread = threading.Thread(
                         target=self._client_main,
-                        args=(client_socket, address),
+                        args=(client_socket, address, slot),
                         daemon=True
                     )
                     thread.start()
                     with self._clients_lock:
                         self.client_threads.append(thread)
                 except Exception:
-                    self._release_client_slot()
+                    with self._clients_lock:
+                        self._release_slot(slot)
                     try:
                         client_socket.close()
                     except OSError:
@@ -331,20 +404,130 @@ class TCPServer:
                     self.logger.error(f"Error accepting connection: {e}")
                     time.sleep(0.1)  # EMFILE gibi kalıcı hatalarda sıkı döngüyü önle
 
-    def _release_client_slot(self) -> None:
-        with self._clients_lock:
+    def _pick_victim(self, newcomer_count: int, now: float) -> Optional[_Slot]:
+        """(kilit altında) Yer açmak için çıkarılacak yabancı bağlantı: en çok yuva tutan adresin en eski bağlantısı.
+        Yeni gelenin adresinden fazla yuva tutmayan adresin bağlantısı yalnızca EVICT_MIN_AGE sn'den eskiyse seçilir
+        (el sıkışması süren gerçek bağlantı çıkarılmaz; eşit adresler birbirini durmadan çıkaramaz). Yoksa None."""
+        counts: Dict[str, int] = {}
+        for slot in self._stranger_conns.values():
+            counts[slot.ip] = counts.get(slot.ip, 0) + 1
+        best, best_key = None, None
+        for slot in self._stranger_conns.values():
+            heavier = counts[slot.ip] > newcomer_count
+            age = now - slot.since
+            if not heavier and age < self.EVICT_MIN_AGE:
+                continue
+            key = (counts[slot.ip], age)
+            if best_key is None or key > best_key:
+                best, best_key = slot, key
+        return best
+
+    @staticmethod
+    def _shut(sock) -> None:
+        """Başka iş parçacığının beklediği soketi uyandırıp kapatır (TLS durumuna dokunmadan)."""
+        try:
+            socket.socket.shutdown(sock, socket.SHUT_RDWR)
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def _release_slot(self, slot: Optional[_Slot], early: bool = True, held: bool = True) -> None:
+        """(kilit altında) Yuvanın adres sayacı / yabancı havuzu (`early`) ve eşzamanlı bağlantı sayısındaki
+        (`held`) yerini bırakır; tek seferlik."""
+        if slot is None:
+            return
+        if early and slot.early:
+            slot.early = False
+            left = self._pending_by_ip.get(slot.ip, 0) - 1
+            if left > 0:
+                self._pending_by_ip[slot.ip] = left
+            else:
+                self._pending_by_ip.pop(slot.ip, None)
+            if self._stranger_conns.get(slot.address) is slot:
+                del self._stranger_conns[slot.address]
+        if held and slot.held:
+            slot.held = False
             if self._active_clients > 0:
                 self._active_clients -= 1
 
-    def _client_main(self, client_socket: socket.socket, address: tuple):
+    def _mark_recent(self, ip: str) -> None:
+        """(kilit altında) Adres bir süre "yakında kabul edilmiş" sayılır: aynı göndericinin paralel bağlantıları
+        yabancı sınırına takılmaz."""
+        now = time.monotonic()
+        if len(self._recent_ips) > 1024:
+            self._recent_ips = {ip_: until for ip_, until in self._recent_ips.items() if until > now}
+        self._recent_ips[ip] = now + self.RECENT_ADMISSION
+
+    def _leave_pending(self) -> None:
+        """Bu bağlantı artık "bekleyen" sayılmaz (kabul edildi ya da bitti)."""
+        slot = getattr(self._connection, "slot", None)
+        with self._clients_lock:
+            self._release_slot(slot, held=False)
+
+    def _admitted(self) -> bool:
+        """Bu bağlantı kabul kapısını geçti: bekleyen sayacından düşer (aktarım sürerken sayılmaz) ve adresi bir süre
+        "yakında kabul edilmiş" sayılır. Kullanıcının kararını beklerken bıraktığı eşzamanlı bağlantı yerini geri
+        alır. Yer açmak için çıkarılmış bağlantıda False (aktarım başlamaz)."""
+        slot = getattr(self._connection, "slot", None)
+        with self._clients_lock:
+            if slot is None:
+                return True
+            if slot.evicted:
+                return False
+            self._mark_recent(slot.ip)
+            self._release_slot(slot, held=False)
+            if not slot.held:
+                slot.held = True
+                self._active_clients += 1
+        return True
+
+    def _promote_proven(self, fingerprint: Optional[str], cert: Optional[str]) -> None:
+        """TLS'te güvenilen kaydın SABİT sertifikasını kanıtlayan bağlantı yabancı havuzundan çıkar (çıkarılmaz) ve
+        adresi "yakında kabul edilmiş" sayılır (uzun süredir göndermemiş güvenilen cihaz, yabancı bağlantılarla dolu
+        havuza takılmasın). Kabul kararı yine kabul kapısınındır."""
+        if not fingerprint or not cert:
+            return
+        try:
+            record = find_trusted(fingerprint)
+        except Exception:  # noqa: BLE001 - okunamazsa yabancı sayılmaya devam eder
+            return
+        if not record or str(record.get("cert_sha256") or "").lower() != cert.lower():
+            return
+        slot = getattr(self._connection, "slot", None)
+        with self._clients_lock:
+            if slot is None or slot.evicted:
+                return
+            if self._stranger_conns.get(slot.address) is slot:
+                del self._stranger_conns[slot.address]
+            self._mark_recent(slot.ip)
+
+    def _waiting_for_answer(self) -> bool:
+        """Kabul kapısı kullanıcıya soracak (ya da aynı adresin açık sorusunu bekleyecek): bağlantı el sıkışma
+        sayaçlarını ve eşzamanlı bağlantı yerini bırakır (soru 2 dakika sürebilir; bekleyen istekleri kabul kapısı
+        kendisi sınırlar). Çıkarılmış bağlantıda False."""
+        slot = getattr(self._connection, "slot", None)
+        with self._clients_lock:
+            if slot is None:
+                return True
+            if slot.evicted:
+                return False
+            self._release_slot(slot)
+        return True
+
+    def _client_main(self, client_socket: socket.socket, address: tuple, slot: Optional[_Slot] = None):
         """Bağlantı thread'inin gövdesi: işlem bitince (hata dahil) yuvayı serbest bırakır."""
+        self._connection.slot = slot
         try:
             self._handle_client(client_socket, address)
         finally:
-            self._release_client_slot()
+            with self._clients_lock:
+                self._release_slot(slot)
+            self._connection.slot = None
 
     def _handle_client(self, client_socket: socket.socket, address: tuple):
         """Handle client connection with STARTTLS negotiation"""
+        started = time.monotonic()  # el sıkışma (ileti + TLS) toplamda yuvanın süresi (HANDSHAKE_WAIT / kalabalıkta kısa)
+        slot = getattr(self._connection, "slot", None)
+        handshake_wait = slot.wait if slot is not None else self.HANDSHAKE_WAIT
         try:
             # Receive plain handshake first
             message = self._receive_message(client_socket)
@@ -364,16 +547,22 @@ class TCPServer:
                         pass
                     return
 
-                device_name = data.get('device_name', 'Unknown')
+                # Karşının bildirdiği ad güvenilmeden önce her yerde gösterilir: kısa, düz metin (kontrol/yön
+                # karakterleri ve < > atılır; bkz. clean_display_name)
+                device_name = clean_display_name(data.get('device_name'), default='Unknown')
                 peer_fp = data.get('fingerprint')
+                peer_fp = peer_fp[:256] if isinstance(peer_fp, str) else None
                 client_supports_enc = bool(data.get('supports_encryption', False))
                 server_supports_enc = is_encryption_enabled()
                 will_encrypt = client_supports_enc and server_supports_enc
                 # Yeni davranışlar yalnızca karşı taraf ilan ederse etkin (eski sürüm = boş küme)
                 peer_features = Protocol.negotiate_features(data)
-
-                if not self._authorize_peer(client_socket, address, device_name, peer_fp):
-                    return
+                # Gönderici sertifikasını bildirdiyse şifreli oturumda onu kanıtlaması istenir (karşılıklı TLS).
+                # Bildirmeyen (eski sürüm) ya da şifresiz oturum "kanıtsız" sayılır; kabul kapısı buna göre karar verir.
+                announced_pem = data.get('cert') if will_encrypt else None
+                announced_cert = cert_sha256_from_pem(announced_pem) if announced_pem else None
+                if announced_cert is None:
+                    announced_pem = None
 
                 local_fp = get_local_fingerprint()
                 ack = Protocol.create_handshake_ack(
@@ -384,30 +573,43 @@ class TCPServer:
                 )
                 self._send_message(client_socket, ack)
                 
+                verified_cert = None
                 if will_encrypt:
                     try:
-                        client_socket = wrap_server_socket(client_socket)
+                        remaining = max(1.0, handshake_wait - (time.monotonic() - started))
+                        client_socket = wrap_server_socket(client_socket, announced_pem, timeout=remaining)
+                        if slot is not None:
+                            slot.sock = client_socket  # çıkarılırsa TLS soketi kapatılır
                         configure_socket(client_socket, TRANSFER_TIMEOUT)
                         self.logger.info(f"TLS 1.3 session established with {device_name} ({address[0]})")
                     except Exception as tls_error:
                         self.logger.error(f"TLS handshake failed from {address[0]}: {tls_error}")
                         return
+                    if announced_pem:
+                        presented = fingerprint_from_socket(client_socket)
+                        if not presented or presented != announced_cert:
+                            # TLS doğrulaması bunu zaten engeller; yine de kanıt bildirilenle aynı değilse kapat
+                            self.logger.error(f"{address[0]}: kanıtlanan sertifika bildirilenden farklı; kapatılıyor")
+                            return
+                        verified_cert = presented
                 else:
                     configure_socket(client_socket, TRANSFER_TIMEOUT)
                     self.logger.info(f"Plain TCP session with {device_name} ({address[0]})")
 
                 self.logger.info(
                     f"Handshake complete with {device_name} "
-                    f"(proto={data.get('proto', 1)}, features={sorted(peer_features)})"
+                    f"(proto={data.get('proto', 1)}, features={sorted(peer_features)}, "
+                    f"sender_cert={'verified' if verified_cert else 'none'})"
                 )
 
-                # Receive file info
-                self._receive_file(client_socket, address, device_name,
-                                   peer_fp=peer_fp, features=peer_features)
+                self._promote_proven(peer_fp, verified_cert)
+                peer = Peer(device_name, address[0], peer_fp, verified_cert)
+                self._serve_request(client_socket, address, peer, peer_features)
             
         except Exception as e:
             self.logger.error(f"Error handling client: {e}")
         finally:
+            self._leave_pending()  # bitti: kapanış beklemesinde (linger) bekleyen yuvası tutulmaz
             self._graceful_close(client_socket)
 
     @staticmethod
@@ -435,58 +637,117 @@ class TCPServer:
             except OSError:
                 pass
 
-    def _authorize_peer(self, client_socket: socket.socket, address: tuple,
-                        device_name: str, fingerprint: Optional[str]) -> bool:
-        """Trust-on-first-use gate for incoming senders."""
-        peer_fp = fingerprint or f"legacy:{address[0]}"
-        status, previous = evaluate_peer(peer_fp, address[0])
+    # -- kabul kapısı ---------------------------------------------------------------------------------------------
+    def _ask_user(self, request) -> None:
+        """Kabul kapısının sorusu arayüze (`on_device_approval`) gider; arayüz yoksa hemen "hayır"."""
+        callback = self.on_device_approval
+        if callback is None:
+            request.expire()
+            return
+        callback(request)
 
-        if status == "ok":
-            trust_device(peer_fp, device_name, address[0])
-            return True
+    def _sender_alive(self, sock: socket.socket) -> Callable[[], bool]:
+        """Kullanıcının kararı beklenirken gönderici bağlantıyı kapattı mı / iptal etti mi? Gönderici bu sırada bir şey
+        göndermez; soket okunabilir olduysa (kapandı ya da CANCEL geldi) vazgeçmiş sayılır."""
+        state = {"alive": True}
 
-        if status == "mismatch":
-            old_name = (previous or {}).get("device_name", "Unknown")
-            self.logger.warning(
-                f"Identity changed for {address[0]}: was {old_name}, now {device_name}"
-            )
-
-        if is_accept_from_anyone():
-            trust_device(peer_fp, device_name, address[0])
-            self.logger.info(f"Auto-accepted {device_name} ({address[0]}) — accept from anyone")
-            return True
-
-        request = ApprovalRequest(device_name, address[0], peer_fp)
-        if self.on_device_approval:
+        def alive() -> bool:
+            if not state["alive"]:
+                return False
             try:
-                self.on_device_approval(request)
-                request.event.wait(timeout=90)
-            except Exception as approval_error:
-                self.logger.error(f"Device approval callback failed: {approval_error}")
-        else:
-            request.approved = False
+                if socket_has_data(sock, timeout=0):
+                    state["alive"] = False
+            except (OSError, ValueError):
+                state["alive"] = False
+            return state["alive"]
 
-        if not request.approved:
-            self.logger.info(f"User rejected incoming device {device_name} ({address[0]})")
-            try:
-                self._send_message(
-                    client_socket,
-                    Protocol.create_handshake_reject("user_rejected")
-                )
-            except Exception:
-                pass
-            return False
+        return alive
 
-        trust_device(peer_fp, device_name, address[0])
-        self.logger.info(f"User trusted {device_name} ({address[0]})")
-        return True
-    
+    def _serve_request(self, sock: socket.socket, address: tuple, peer: Peer, features: frozenset) -> None:
+        """El sıkışmadan sonraki ilk istek: teklif, metin ya da dosya. Kabul kapısından geçmeyen istek, göndericinin
+        anlayacağı yanıtla (OFFER_ACK / TEXT_ACK / FILE_INFO_REJECT) reddedilir ve hiçbir şey diske yazılmaz."""
+        # Gönderici ilk isteği el sıkışmanın hemen ardından yollar; boşta bekleyen bağlantı yuvayı uzun tutmasın
+        sock.settimeout(self.FIRST_REQUEST_TIMEOUT)
+        try:
+            message = self._receive_message(sock)
+        except (socket.timeout, TimeoutError):
+            self.logger.info(f"{address[0]}: el sıkışmadan sonra istek gelmedi; bağlantı kapatıldı")
+            return
+        sock.settimeout(TRANSFER_TIMEOUT)
+        if not message:
+            return
+        msg_type, data = Protocol.parse_message(message)
+
+        if msg_type == MessageType.OFFER and Protocol.FEATURE_OFFER in features:
+            self._receive_offer(sock, peer, data)
+            return
+
+        if msg_type == MessageType.TEXT_MESSAGE and Protocol.FEATURE_TEXT in features:
+            raw_id = data.get('message_id')
+            message_id = raw_id[:Protocol.TEXT_ID_MAX] if isinstance(raw_id, str) else ""
+            problem = Protocol.validate_text_message(data)
+            if problem:
+                self.logger.warning(f"Geçersiz metin iletisi ({address[0]}): {problem}")
+                self._send_message(sock, Protocol.create_text_ack(message_id, False, problem))
+                return
+            decision = self.admission.decide(peer, Request.text(message_id, len(data['text'])),
+                                             alive=self._sender_alive(sock), on_wait=self._waiting_for_answer)
+            if not decision:
+                self._send_message(sock, Protocol.create_text_ack(message_id, False, decision.reason))
+                return
+            if not self._admitted():
+                return
+            self._receive_text(sock, address, peer.name, data)
+            return
+
+        if msg_type != MessageType.FILE_INFO:
+            return
+
+        # Gelen alanları doğrula (tip/negatif/aşırı boyut): geçersizse FILE_INFO_REJECT
+        problem = self._validate_file_info(data)
+        if problem:
+            self.logger.warning(f"Geçersiz FILE_INFO ({address[0]}): {problem}")
+            self._reject_file_info(sock, data.get('transfer_id'), problem)
+            return
+        decision = self.admission.decide(peer, Request.file(data), alive=self._sender_alive(sock),
+                                         on_wait=self._waiting_for_answer)
+        if not decision:
+            self.logger.info(f"{data['filename']} ({address[0]}): kabul edilmedi ({decision.reason})")
+            self._reject_file_info(sock, data['transfer_id'], decision.reason)
+            return
+        if not self._admitted():
+            return
+        self._receive_file(sock, address, peer.name, peer_fp=peer.fingerprint, features=features, info=data,
+                           identity=peer.identity)
+
+    def _receive_offer(self, sock: socket.socket, peer: Peer, data: dict) -> None:
+        """Gönderim teklifi: dosya listesi kullanıcıya gösterilir (ya da cihaz sormadan kabul ediliyorsa hemen kabul)."""
+        raw_id = data.get('offer_id') if isinstance(data, dict) else None
+        offer_id = raw_id[:Protocol.TEXT_ID_MAX] if isinstance(raw_id, str) else ""
+        problem = Protocol.validate_offer(data)
+        if problem:
+            self.logger.warning(f"Geçersiz gönderim teklifi ({peer.ip}): {problem}")
+            self._send_message(sock, Protocol.create_offer_ack(offer_id, False, problem))
+            return
+        decision = self.admission.decide(peer, Request.offer(data), alive=self._sender_alive(sock),
+                                         on_wait=self._waiting_for_answer)
+        if decision and not self._admitted():
+            return  # yer açmak için çıkarıldı
+        self.logger.info(
+            f"Gönderim teklifi {peer.name} ({peer.ip}): {data['total_files']} dosya, "
+            f"{data['total_bytes']} bayt -> {'kabul' if decision else 'ret'}"
+        )
+        self._send_message(sock, Protocol.create_offer_ack(offer_id, decision.allowed,
+                                                           None if decision else decision.reason))
+
     def _receive_file(self, client_socket: socket.socket, address: tuple,
                      device_name: str, peer_fp: Optional[str] = None,
-                     features: frozenset = frozenset()):
+                     features: frozenset = frozenset(), info: Optional[dict] = None,
+                     identity: Optional[tuple] = None):
         """Receive file from client.
 
         features: el sıkışmada anlaşılan ortak özellikler (boş = eski sürüm gönderici).
+        info: kabul kapısından geçmiş, doğrulanmış FILE_INFO verisi.
         """
         transfer = None
         transfer_id = None
@@ -499,25 +760,9 @@ class TCPServer:
             return claim_entry is not None and claim_entry['superseded'].is_set()
 
         try:
-            # Receive file info
-            message = self._receive_message(client_socket)
-            if not message:
-                return
-            
-            msg_type, data = Protocol.parse_message(message)
-            
-            if msg_type == MessageType.TEXT_MESSAGE and Protocol.FEATURE_TEXT in features:
-                self._receive_text(client_socket, address, device_name, data)
-                return
-            if msg_type != MessageType.FILE_INFO:
-                return
-            
-            # Gelen alanları doğrula (tip/negatif/aşırı boyut): geçersizse FILE_INFO_REJECT
-            problem = self._validate_file_info(data)
-            if problem:
-                self.logger.warning(f"Geçersiz FILE_INFO ({address[0]}): {problem}")
-                self._reject_file_info(client_socket, data.get('transfer_id'), problem)
-                return
+            data = info or {}
+            if self._validate_file_info(data):
+                return  # çağıran doğrulamış olmalı (savunma amaçlı)
 
             transfer_id = data['transfer_id']
             filename = data['filename']
@@ -535,6 +780,13 @@ class TCPServer:
 
             # Sanitize destination path against directory traversal
             filepath = self._sanitize_path(download_folder, relative_path, filename)
+            # Kabul kapısı hedefi aynı kuralla (target_components) onayladı; güvenli yola düşüldüyse (sembolik bağ
+            # kaçışı) yazılacak yer onaylanan yer değildir: hiçbir şey yazılmaz
+            admitted = os.path.join(os.path.abspath(download_folder), *target_components(relative_path, filename))
+            if os.path.normcase(os.path.abspath(filepath)) != os.path.normcase(admitted):
+                self.logger.warning(f"{filename}: hedef yol onaylanan yerden farklı ({filepath}); reddedildi")
+                self._reject_file_info(client_socket, transfer_id, TARGET_ESCAPE_TEXT)
+                return
 
             if self._is_running_executable(filepath):
                 root, ext = os.path.splitext(filepath)
@@ -960,7 +1212,10 @@ class TCPServer:
                 transfer.filepath = filepath
                 if digest:
                     transfer.checksum = digest
+                    transfer.integrity_verified = True  # akış özeti göndericininkiyle aynı (yukarıda denetlendi)
                 self.transfer_manager.complete_transfer(transfer_id, success=True)
+                # biten aktarım kimliği bu gönderici için yeniden kullanılamaz
+                self.admission.finish(identity, data.get('offer_id'), transfer_id)
                 self.logger.info(f"File received successfully: {filename} ({bytes_received}/{filesize} bytes)")
 
                 # 4) Göndericiye onay (ACK). Başarı bu noktadan sonra geri alınamaz; ACK gönderilemezse
@@ -1087,6 +1342,9 @@ class TCPServer:
             value = data.get(key)
             if value is not None and (not isinstance(value, str) or len(value) > 4096):
                 return f"Geçersiz alan: {key}."
+        offer_id = data.get('offer_id')
+        if offer_id is not None and (not isinstance(offer_id, str) or len(offer_id) > self.MAX_ID_LENGTH):
+            return "Geçersiz alan: offer_id."
         folder_total = data.get('folder_total')
         if folder_total is not None and (isinstance(folder_total, bool) or not isinstance(folder_total, int)):
             return "Geçersiz alan: folder_total."

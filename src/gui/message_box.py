@@ -53,6 +53,8 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from .widgets.plain_text import plain_tip
+
 __all__ = [
     "MessageBox",
     "InputDialog",
@@ -460,6 +462,7 @@ class ElidedLabel(QLabel):
     def __init__(self, text: str = "", parent: QWidget | None = None):
         super().__init__(text, parent)
         self._color: QColor | None = None
+        self.setTextFormat(Qt.TextFormat.PlainText)  # başlıkta cihaz adı olabilir: HTML yorumlanmaz
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
 
     def set_color(self, color: QColor) -> None:
@@ -473,7 +476,7 @@ class ElidedLabel(QLabel):
         super().resizeEvent(event)
         full = self.text()
         elided = self.fontMetrics().elidedText(full, Qt.TextElideMode.ElideRight, max(0, self.width()))
-        self.setToolTip(full if elided != full else "")
+        self.setToolTip(plain_tip(full) if elided != full else "")
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)

@@ -20,6 +20,7 @@ from ..models.transfer import TransferDirection
 from ..utils.error_text import localize_error
 from ..utils.locales import t
 from .chrome_dialog import ChromeDialog
+from .widgets.plain_text import plain_label, plain_tip
 from .widgets.tone import set_tone
 
 
@@ -114,7 +115,7 @@ class SendTextDialog(ChromeDialog):
         layout.addWidget(self.edit, 1)
 
         # Hata/durum satırı (yer kaplamaz; yalnızca bir şey söylenecekse görünür)
-        self.status_label = QLabel("")
+        self.status_label = plain_label(QLabel(""))  # alıcının hata metni karşıdan gelir: HTML yorumlanmaz
         self.status_label.setWordWrap(True)
         self.status_label.setVisible(False)
         layout.addWidget(self.status_label)
@@ -218,6 +219,7 @@ class TextViewDialog(ChromeDialog):
         header = QLabel(t("text_from" if incoming else "text_to", lang).format(
             name=message.device_name, time=_format_moment(message, lang)))
         header.setObjectName("manualDialogHint")
+        header.setTextFormat(Qt.TextFormat.PlainText)  # gönderenin adı karşıdan geldi: HTML yorumlanmaz
         header.setWordWrap(True)
         header.setToolTip(message.device_ip)
         layout.addWidget(header)
@@ -238,7 +240,7 @@ class TextViewDialog(ChromeDialog):
         if self.link:
             self.open_button = QPushButton(t("open_link", lang))
             self.open_button.setObjectName("manualSecondaryButton")
-            self.open_button.setToolTip(self.link)
+            self.open_button.setToolTip(plain_tip(self.link))
             self.open_button.clicked.connect(self._open_link)
             row.addWidget(self.open_button)
         row.addStretch(1)

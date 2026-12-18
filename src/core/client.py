@@ -15,6 +15,7 @@ from typing import Optional, Callable
 from collections import deque
 
 
+from . import admission
 from .crypto import (
     TrustStoreUnavailable,
     confirm_trusted_peer,
@@ -23,6 +24,7 @@ from .crypto import (
     fingerprint_from_socket,
     get_local_fingerprint,
     is_encryption_enabled,
+    local_cert_pem,
     repin_device,
     trust_device,
     wrap_client_socket,
@@ -101,6 +103,23 @@ class PeerIdentityMismatch(Exception):
         super().__init__("Cihaz kimliği değişti: alıcı, güvenilen cihaz değil.")
 
 
+# Alıcının kabul kapısından gelen ret gerekçeleri: "Alıcı cihaz hatası:" öneki olmadan gösterilir
+_DECLINE_REASONS = (admission.DECLINED_TEXT, admission.TIMEOUT_TEXT, admission.OUTSIDE_OFFER_TEXT)
+
+
+class OfferDeclined(Exception):
+    """Alıcı gönderim teklifini kabul etmedi ya da süresinde yanıt vermedi. Kalıcıdır, yeniden denenmez; hiçbir dosya
+    gönderilmez. `str(hata)` gerekçedir: yalnızca bilinen (çevirisi olan) metinlerden biri; alıcı başka bir şey
+    yazdıysa "kabul etmedi" sayılır (karşı tarafın metni göndericinin arayüzüne olduğu gibi konmaz)."""
+
+    def __init__(self, reason: Optional[str] = None):
+        reason = (reason or "").strip()
+        self.reason_text = reason if reason in _DECLINE_REASONS else admission.DECLINED_TEXT
+        super().__init__(self.reason_text)
+OFFER_ANSWER_WAIT = admission.ASK_TIMEOUT + 30.0  # alıcı en çok ASK_TIMEOUT sn karar bekler; ağ payı
+TRUST_TOUCH_SECONDS = admission.TOUCH_SECONDS
+
+
 class SendCancelled(Exception):
     """Gönderim, alıcının yanıtı beklenirken iptal edildi (kullanıcı ya da komut satırının zaman aşımı/Ctrl+C)."""
 
@@ -137,10 +156,20 @@ class CertificateChangeDeclined(Exception):
         super().__init__(self.MESSAGE)
 
 
+class _AskCertificateFirst(Exception):
+    """İç sinyal: alıcının sabitlenmiş sertifikası değişti ve kullanıcıya sorulacak. Bağlantı soru sürerken tutulmaz
+    (alıcı ilk isteği yalnızca birkaç sn bekler); kapatılır, sorulur, onaylanırsa yeniden bağlanılır."""
+
+    def __init__(self, fingerprint: str, cert: str, device_name: str):
+        super().__init__("certificate question")
+        self.fingerprint, self.cert, self.device_name = fingerprint, cert, device_name
+
+
 class CertificateChangeRequest:
     """Gönderim iş parçacığından arayüze: güvenilen cihazın sabitlenmiş sertifikası değişti, yeni sertifikaya güvenilip
     gönderime devam edilsin mi? Arayüz (GUI iş parçacığında) `answer(evet_mi)` çağırır. Evet: YALNIZCA bu kaydın
-    sertifikası yenisiyle değiştirilir (`repin_device`). Aynı cihaz + sertifika için bekleyen bütün gönderimler aynı
+    sertifikası yenisiyle değiştirilir (`repin_device`) ve "sormadan kabul" kapanır (gönderme onayı, o cihazdan
+    sorulmadan dosya almaya onay değildir; alıcı tarafında da değişen sertifika yalnızca "her zaman" ile buna döner). Aynı cihaz + sertifika için bekleyen bütün gönderimler aynı
     soruyu paylaşır (klasördeki her dosya ayrı sorulmaz)."""
 
     def __init__(self, fingerprint: str, cert_sha256: str, device_name: str, ip: str,
@@ -168,7 +197,7 @@ class CertificateChangeRequest:
         self.approved = bool(approved)
         if self.approved:
             try:
-                self.repinned = repin_device(self.fingerprint, self.cert_sha256)
+                self.repinned = repin_device(self.fingerprint, self.cert_sha256, auto_accept=False)
             except Exception:  # noqa: BLE001 - yazılamadıysa bu oturum yine sürer (bkz. TCPClient._certificate_answered)
                 self.repinned = False
         try:
@@ -358,15 +387,202 @@ class TCPClient:
         
         # Mark as active
         self._active_sends.add(transfer.transfer_id)
-        
-        # Start in separate thread
+        self._start_send_thread(transfer)
+        return True
+
+    def _start_send_thread(self, transfer: Transfer) -> None:
+        """Gönderim iş parçacığını başlatır (kimlik `_active_sends`te olmalı; iş parçacığı bitince çıkarır)."""
         thread = threading.Thread(
             target=self._send_file_thread,
             args=(transfer,),
             daemon=True
         )
         thread.start()
+
+    # ------------------------------------------------------------------ toplu gönderim (teklif + dosyalar)
+    @staticmethod
+    def offer_items(transfers: list) -> tuple:
+        """Aktarımlardan teklifin üst düzey öğeleri: tek dosyalar adıyla, klasör dosyaları klasörün adı altında
+        toplanır. (öğeler, toplam dosya, toplam bayt) döner."""
+        order: list = []
+        groups: dict = {}
+        for transfer in transfers:
+            relative = str(getattr(transfer, "relative_path", None) or "").strip("/")
+            if relative and "/" in relative:
+                key, name, folder = ("d", relative.split("/", 1)[0]), relative.split("/", 1)[0], True
+            else:
+                key, name, folder = ("f", transfer.filename), transfer.filename, False
+            entry = groups.get(key)
+            if entry is None:
+                entry = groups[key] = {"name": name, "size": 0, "files": 0, "folder": folder}
+                order.append(key)
+            entry["size"] += int(transfer.filesize or 0)
+            entry["files"] += 1
+        items = [groups[key] for key in order]
+        return items, sum(i["files"] for i in items), sum(i["size"] for i in items)
+
+    def send_offer(self, ip: str, port: int, device_name: str, items: list, total_files: int, total_bytes: int,
+                   expected_fingerprints: Optional[frozenset] = None, session: Optional[dict] = None,
+                   allow_pin: bool = False) -> Optional[str]:
+        """Alıcıya gönderim teklifi (dosya listesi) iletir ve kararını bekler (alıcının kullanıcısı onaylayabilir).
+
+        Kabulde teklif kimliğini döner; alıcı teklifi bilmiyorsa (eski sürüm) None. Ret ya da yanıtsızlık:
+        `OfferDeclined`; beklerken iptal (`session["should_stop"]`): `SendCancelled`. Kimlik/şifreleme hataları
+        `_open_session`teki gibi yükselir."""
+        offer_id = uuid.uuid4().hex
+        session = session if session is not None else {}
+        sock = None
+        try:
+            sock, features = self._open_session(ip, port, device_name, expected_fingerprints=expected_fingerprints,
+                                                session=session, allow_pin=allow_pin)
+            if Protocol.FEATURE_OFFER not in features:
+                return None
+            self._send_message(sock, Protocol.create_offer(offer_id, items, total_files, total_bytes))
+            waiting = session.get("offer_waiting")
+            if waiting is not None:
+                waiting(True)  # teklif alıcıda: kartlar "alıcının onayı bekleniyor" der
+            try:
+                sock.settimeout(OFFER_ANSWER_WAIT)
+            except OSError:
+                pass
+            if not self._wait_readable(sock, session.get("should_stop")):
+                raise SendCancelled()
+            response = self._receive_message(sock)
+            if not response:
+                raise Exception("Gönderim teklifine yanıt alınamadı")
+            msg_type, data = Protocol.parse_message(response)
+            if msg_type != MessageType.OFFER_ACK or data.get('offer_id') != offer_id:
+                raise Exception("Geçersiz gönderim teklifi yanıtı")
+            if data.get('accepted') is True:
+                self.logger.info(f"Gönderim teklifi kabul edildi: {ip}:{port} ({total_files} dosya)")
+                return offer_id
+            raise OfferDeclined(str(data.get('reason') or ''))
+        finally:
+            waiting = session.get("offer_waiting")
+            if waiting is not None:
+                waiting(False)
+            session.pop("socket", None)
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+
+    def send_batch(self, transfers: list) -> bool:
+        """Aynı cihaza giden aktarımları tek gönderim olarak başlatır: önce alıcıya dosya listesi (teklif), kabul
+        edilirse dosyalar (her biri kendi iş parçacığında, aynı anda en fazla N). Arka planda yürür; hemen döner.
+
+        Alıcı teklifi bilmiyorsa (eski sürüm) dosyalar doğrudan gönderilir. Ret / yanıtsızlık: bütün aktarımlar
+        "kabul edilmedi" hatasıyla biter (hiçbir dosya gitmez). Kimlik/şifreleme hatası da hepsine yazılır. Geçici
+        hatada (kopan bağlantı) teklif dosya gönderimiyle aynı aralıklarla yeniden denenir; yine olmazsa hata bütün
+        aktarımlara yazılır (teklifsiz gönderime düşülmez: alıcının sorusu atlanmasın). Teklif beklenirken iptal
+        edilen aktarım gönderilmez."""
+        batch = [t for t in transfers if t is not None and t.transfer_id not in self._active_sends]
+        if not batch:
+            return False
+        for transfer in batch:
+            self._active_sends.add(transfer.transfer_id)
+        threading.Thread(target=self._batch_thread, args=(batch,), daemon=True, name="send-batch").start()
         return True
+
+    def _batch_thread(self, batch: list) -> None:
+        first = batch[0]
+        def offer_waiting(on: bool) -> None:
+            for transfer in batch:
+                transfer.awaiting_acceptance = on
+
+        session = {"should_stop": lambda: all(t.status == TransferStatus.CANCELLED for t in batch),
+                   "offer_waiting": offer_waiting, "batch": batch}
+        for transfer in batch:
+            transfer.session = session  # komut satırı kesmede teklif soketini kapatabilsin (`abort`)
+        error: Optional[BaseException] = None
+        try:
+            port = getattr(first, "device_port", None) or self.config.get('transfer', 'port', DEFAULT_TRANSFER_PORT)
+            for part in self._offer_parts(batch):
+                items, files, size = self.offer_items(part)
+                offer_id = self._offer_with_retries(first, port, items, files, size, session)
+                for transfer in part:
+                    transfer.offer_id = offer_id
+                pinned_now = bool(session.get("pinned_now"))
+                if pinned_now:
+                    for transfer in batch:
+                        transfer.identity_pinned_now = True
+        except SendCancelled:
+            error = None
+        except Exception as failed:  # noqa: BLE001 - ret, kimlik, ağ: teklif kabul edilmeden hiçbir dosya gitmez
+            error = failed
+        finally:
+            for transfer in batch:
+                transfer.awaiting_acceptance = False
+        if isinstance(error, CertificateChangeDeclined):
+            for transfer in batch:  # pencere: değişen sertifikaya güvenilmedi -> gönderim iptal (tek dosyadaki gibi)
+                self._active_sends.discard(transfer.transfer_id)
+                if transfer.status != TransferStatus.CANCELLED:
+                    self.transfer_manager.cancel_transfer(transfer.transfer_id)
+            return
+        for transfer in batch:
+            if transfer.status == TransferStatus.CANCELLED:
+                self._active_sends.discard(transfer.transfer_id)
+                continue
+            if error is not None:
+                self._active_sends.discard(transfer.transfer_id)
+                transfer.failure = SendFailure.from_error(error)
+                self.transfer_manager.complete_transfer(transfer.transfer_id, success=False,
+                                                        error_message=self._user_error(error))
+                continue
+            self._start_send_thread(transfer)
+        if error is not None:
+            self.logger.info(f"{first.device_ip}: toplu gönderim başlamadı: {error}")
+
+    def _offer_with_retries(self, first: Transfer, port: int, items: list, files: int, size: int,
+                            session: dict) -> Optional[str]:
+        """Teklifi gönderir; kopan bağlantı / kilitli güven listesi gibi geçici hatalarda dosya gönderimiyle aynı
+        aralıklarla yeniden dener. Ret, kimlik ve şifreleme hataları ile iptal hemen yükselir."""
+        delays = list(self._retry_delays)
+        attempt = 0
+        while True:
+            try:
+                return self.send_offer(
+                    first.device_ip, port, first.device_name or first.device_ip, items, files, size,
+                    expected_fingerprints=getattr(first, "expected_fingerprints", None), session=session,
+                    allow_pin=bool(getattr(first, "allow_pin", False)),
+                )
+            except SendCancelled:
+                raise
+            except Exception as error:  # noqa: BLE001
+                should_stop = session.get("should_stop") or (lambda: False)
+                if should_stop() or not delays or not self._is_retryable(error, first):
+                    raise
+                attempt += 1
+                delay = delays.pop(0)
+                self.logger.warning(f"{first.device_ip}: gönderim teklifi iletilemedi ({error}); {delay}s sonra "
+                                    f"deneme {attempt}/{len(self._retry_delays)}")
+                for transfer in session.get("batch") or ():
+                    transfer.retry_attempt = attempt  # kart "Yeniden deneniyor (n)" der
+                    transfer.advance(TransferStatus.CONNECTING)
+                deadline = time.monotonic() + delay
+                while time.monotonic() < deadline:
+                    if should_stop():
+                        raise SendCancelled() from error
+                    time.sleep(0.1)
+
+    @staticmethod
+    def _offer_parts(batch: list) -> list:
+        """Teklif başına en çok OFFER_MAX_ITEMS üst düzey öğe: aynı klasörün dosyaları aynı parçada kalır."""
+        parts: list = []
+        current: list = []
+        names: set = set()
+        for transfer in batch:
+            relative = str(getattr(transfer, "relative_path", None) or "").strip("/")
+            key = ("d", relative.split("/", 1)[0]) if relative and "/" in relative else ("f", transfer.transfer_id)
+            if key not in names and len(names) >= Protocol.OFFER_MAX_ITEMS:
+                parts.append(current)
+                current, names = [], set()
+            names.add(key)
+            current.append(transfer)
+        if current:
+            parts.append(current)
+        return parts
     
     def _is_retryable(self, error: Exception, transfer: Transfer) -> bool:
         if transfer.status == TransferStatus.CANCELLED:
@@ -377,7 +593,7 @@ class TCPClient:
         # Okunamayan güven deposu (TrustStoreUnavailable) geçicidir (kilit): yeniden denenir.
         if isinstance(error, (ReceiverReportedError, CompletionNotConfirmed, PeerIdentityMismatch,
                               EncryptionRequired, PinnedPeerNotEncrypted, CertificateChangeDeclined,
-                              SendCancelled)):
+                              SendCancelled, OfferDeclined)):
             return False
         message = str(error)
         fatal = (
@@ -401,7 +617,11 @@ class TCPClient:
 
     def _user_error(self, error: Exception) -> str:
         error_msg = str(error)
+        if isinstance(error, OfferDeclined):
+            return error.reason_text
         if isinstance(error, ReceiverReportedError):
+            if error.reported_message in _DECLINE_REASONS:
+                return error.reported_message
             return f"Alıcı cihaz hatası: {error.reported_message}"
         if isinstance(error, TextNotSupported):
             return "Karşı cihazdaki TransferTCP metin almayı bilmiyor; önce onu güncelleyin."
@@ -559,6 +779,25 @@ class TCPClient:
                       expected_fingerprints: Optional[frozenset] = None,
                       session: Optional[dict] = None,
                       allow_pin: bool = False):
+        """Bağlan, el sıkış, TLS'e geç ve alıcının kimliğini denetle (bkz. `_open_session_once`). Sabitlenmiş sertifika
+        değiştiyse bağlantı kapatılır, kullanıcıya sorulur ve onaylanırsa yeniden bağlanılır: alıcı, kullanıcı
+        düşünürken ilk isteği beklemez (birkaç sn sonra bağlantıyı kapatırdı). Art arda üç kez farklı sertifika
+        gelirse gönderilmez."""
+        session = session if session is not None else {}
+        for _round in range(3):
+            try:
+                return self._open_session_once(ip, port, trust_name, diag, expected_fingerprints, session, allow_pin)
+            except _AskCertificateFirst as question:
+                self._confirm_certificate_change(question.fingerprint, question.cert, question.device_name, ip,
+                                                 session.get("should_stop"))
+        self.logger.warning(f"{ip}: sertifika onaydan sonra yine değişti; gönderilmedi")
+        raise Exception(IDENTITY_CHANGED_TEXT)
+
+    def _open_session_once(self, ip: str, port: int, trust_name: str,
+                           diag: Optional["SendAttemptDiag"] = None,
+                           expected_fingerprints: Optional[frozenset] = None,
+                           session: Optional[dict] = None,
+                           allow_pin: bool = False):
         """Bağlan, el sıkış, (iki taraf destekliyorsa) TLS'e geç ve alıcının kimliğini denetle.
 
         Dosya ve metin gönderimi aynı yolu kullanır. (soket, ortak özellikler) döner; bir adım başarısız olursa
@@ -599,6 +838,13 @@ class TCPClient:
             hostname = get_hostname()
             supports_enc = True if strict else is_encryption_enabled()
             local_fp = get_local_fingerprint()
+            # Şifreli oturumda alıcı göndericinin kimliğini bu sertifikayla doğrular (karşılıklı TLS)
+            cert_pem = None
+            if supports_enc:
+                try:
+                    cert_pem = local_cert_pem()
+                except Exception as cert_error:  # noqa: BLE001 - kimlik okunamazsa eski biçimle devam
+                    self.logger.warning(f"Kimlik sertifikası el sıkışmaya eklenemedi: {cert_error}")
 
             handshake = Protocol.create_handshake(
                 device_name,
@@ -607,6 +853,7 @@ class TCPClient:
                 supports_encryption=supports_enc,
                 proto=Protocol.PROTO_VERSION,
                 features=Protocol.LOCAL_FEATURES,
+                cert=cert_pem,
             )
             self._send_message(sock, handshake)
 
@@ -677,9 +924,12 @@ class TCPClient:
                 if pinned and pinned != cert:
                     if not cert:
                         raise Exception(IDENTITY_CHANGED_TEXT)
-                    self._confirm_certificate_change(peer_claim, cert, trust_name or ip, ip,
-                                                     session.get("should_stop"))
-                trust_device(peer_claim, trust_name or ip, ip, cert_sha256=cert or None)
+                    with self._cert_lock:
+                        approved = (peer_claim.lower(), cert) in self._cert_approved
+                    if not approved:
+                        # Soru sürerken bağlantı tutulmaz: kapanır (aşağıda), sorulur, onaylanırsa yeniden bağlanılır
+                        raise _AskCertificateFirst(peer_claim, cert, trust_name or ip)
+                self._record_receiver(peer_claim, record, pinned, trust_name or ip, ip, cert)
             return sock, features
         except BaseException:
             try:
@@ -687,6 +937,34 @@ class TCPClient:
             except OSError:
                 pass
             raise
+
+    def _record_receiver(self, fingerprint: str, record: Optional[dict], pinned: str, name: str, ip: str,
+                         cert: Optional[str]) -> None:
+        """Gönderilen alıcının güven kaydı. Aynı güven listesini bu bilgisayarın alıcısı da kullandığı için, alıcının
+        yalnızca İDDİA ettiği kimlik kayda güç vermez:
+
+        * kayıt yok: ad, adres ve sunduğu sertifika kaydedilir; "sormadan kabul" ALMAZ (kullanıcı ilk gelen gönderimde
+          kendisi seçer)
+        * sabit sertifikası eşleşti (ya da kullanıcı değişikliği onayladı): ad, adres, son görülme güncellenir
+        * sertifikası sabitlenmemiş eski kayıt, KAYITLI adresinden cevap verdi: ilk kanıt sabitlenir ama "sormadan
+          kabul" KAPANIR (alıcı tarafıyla aynı kural: ilk kanıt kendiliğinden sormadan kabul vermez; o adreste
+          başka bir cihaz da olabilir. Bu cihazdan ilk gelen gönderim bir kez, "her zaman" kutusuyla sorulur)
+        * sertifikası sabitlenmemiş eski kayıt, BAŞKA adresten cevap verdi: kayda dokunulmaz (kimlik yayından
+          kopyalanmış olabilir; aksi hâlde taklitçinin sertifikası sabitlenir ve bize sorulmadan gönderebilirdi)
+        """
+        if record is None:
+            trust_device(fingerprint, name, ip, cert_sha256=cert or None, auto_accept=False,
+                         min_touch_seconds=TRUST_TOUCH_SECONDS)
+        elif pinned:
+            trust_device(fingerprint, name, ip, min_touch_seconds=TRUST_TOUCH_SECONDS)
+        elif str(record.get("ip") or "") == ip:
+            trust_device(fingerprint, name, ip, cert_sha256=cert or None,
+                         auto_accept=False if cert else None, min_touch_seconds=TRUST_TOUCH_SECONDS)
+        else:
+            self.logger.warning(
+                f"{ip}: alıcının bildirdiği kimlik başka adreste ({record.get('ip')}) kayıtlı ve sertifikası sabit "
+                f"değil; güvenilen kayıt değiştirilmedi"
+            )
 
     def _confirm_certificate_change(self, fingerprint: str, cert: str, device_name: str, ip: str,
                                     should_stop: Optional[Callable[[], bool]] = None) -> None:
@@ -885,6 +1163,7 @@ class TCPClient:
                 folder_total=getattr(transfer, 'folder_total', None),
                 folder_id=getattr(transfer, 'folder_id', None),
                 mtime_ns=source_stat.st_mtime_ns if use_meta else None,
+                offer_id=getattr(transfer, 'offer_id', None),
             )
             diag.stage = "file_info"
             self._send_message(sock, file_info)
@@ -1160,6 +1439,8 @@ class TCPClient:
                         raise CompletionNotConfirmed(str(send_error)) from send_error
                 else:
                     self._await_completion(sock, transfer, strict)
+                    # Alıcı (complete_ack + sha256) özeti kendi akış özetiyle karşılaştırıp onayladı
+                    transfer.integrity_verified = bool(strict and hasher is not None)
 
                 elapsed = time.time() - start_time
                 final_speed = bytes_sent / elapsed if elapsed > 0 else 0

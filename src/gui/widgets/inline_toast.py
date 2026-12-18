@@ -12,6 +12,7 @@ from PyQt6.QtCore import QEasingCurve, QEvent, QPropertyAnimation, QSize, Qt, QT
 from PyQt6.QtWidgets import QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel, QPushButton, QWidget
 
 from .glyph_icons import glyph_icon
+from .plain_text import plain_tip
 from .smooth_progress import _system_animations_enabled
 
 FADE_MS = 180
@@ -177,7 +178,7 @@ class InlineToast(QFrame):
             room = self._label.width() - (hint.width() - width)
             metrics = self._label.fontMetrics()
             self._label.setText(metrics.elidedText(self._full_text, Qt.TextElideMode.ElideRight, max(40, room)))
-        self.setToolTip(self._full_text if self._label.text() != self._full_text else "")
+        self.setToolTip(plain_tip(self._full_text) if self._label.text() != self._full_text else "")
         self.resize(width, height)
         self.move((host.width() - width) // 2, max(0, host.height() - height - self.MARGIN_BOTTOM))
 

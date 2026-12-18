@@ -3,7 +3,7 @@
 from PyQt6.QtWidgets import (QWidget, QListWidget, QListWidgetItem, QLabel,
                             QHBoxLayout, QVBoxLayout, QPushButton, QMenu,
                             QSizePolicy, QFrame, QDialog)
-from PyQt6.QtCore import Qt, pyqtSignal, QSize
+from PyQt6.QtCore import QItemSelectionModel, Qt, pyqtSignal, QSize
 from PyQt6.QtGui import QFont, QCursor
 
 from ..models.device import Device
@@ -17,6 +17,28 @@ from .widgets.card_list import CardListWidget
 from .widgets.elided_label import ElidedLabel
 from .widgets.hover_fix import settle_hover
 from .widgets.tone import set_tone
+from .widgets.plain_text import plain_label
+
+
+def select_with_modifiers(view: QListWidget, item: QListWidgetItem, modifiers) -> None:
+    """Kart tıklaması: Ctrl seçime ekler/çıkarır, Shift geçerli karttan bu karta kadar seçer, düz tık yalnızca bunu
+    seçer. Geçerli kart her durumda tıklanan olur (klavye ve Shift sonraki seçimi buradan sürdürür)."""
+    Flag = QItemSelectionModel.SelectionFlag
+    anchor = getattr(view, "_selection_anchor", None)
+    anchor_row = view.row(anchor) if anchor is not None else -1  # silinen kart: -1
+    if modifiers & Qt.KeyboardModifier.ShiftModifier and anchor_row >= 0:
+        start, end = sorted((anchor_row, view.row(item)))
+        view.selectionModel().clearSelection()
+        for row in range(start, end + 1):
+            view.item(row).setSelected(True)
+        view.setCurrentItem(item, Flag.NoUpdate)
+        return
+    view._selection_anchor = item  # Shift aralığı buradan başlar
+    if modifiers & Qt.KeyboardModifier.ControlModifier:
+        view.setCurrentItem(item, Flag.NoUpdate)
+        item.setSelected(not item.isSelected())
+        return
+    view.setCurrentItem(item, Flag.ClearAndSelect)
 
 
 class DeviceItemWidget(QWidget):
@@ -82,7 +104,7 @@ class DeviceItemWidget(QWidget):
         set_tone(self.state_label, "ok" if self.device.is_online else "muted")
 
         # IP and hostname
-        self.info_label = QLabel(self._info_text())
+        self.info_label = plain_label(QLabel(self._info_text()))
         self.info_label.setObjectName("deviceInfo")
         font = QFont()
         font.setPointSize(8)
@@ -112,6 +134,8 @@ class DeviceItemWidget(QWidget):
         layout.addWidget(self.favorite_btn, alignment=Qt.AlignmentFlag.AlignVCenter)
 
     def mousePressEvent(self, event):
+        """Kart tıklamayı listeden önce alır: seçim burada yapılır. Ctrl+tık seçime ekler/çıkarır, Shift+tık geçerli
+        karttan tıklanana kadar seçer (birden çok cihaza gönderim); düz tık yalnızca bu kartı seçer."""
         if event.button() == Qt.MouseButton.LeftButton:
             parent = self.parent()
             while parent is not None:
@@ -119,7 +143,7 @@ class DeviceItemWidget(QWidget):
                     for i in range(parent.count()):
                         item = parent.item(i)
                         if parent.itemWidget(item) is self:
-                            parent.setCurrentItem(item)
+                            select_with_modifiers(parent, item, event.modifiers())
                             parent.itemClicked.emit(item)
                             break
                     break
@@ -246,7 +270,8 @@ class DeviceListWidget(QWidget):
         # Panel daralınca kartlar da daralır (yoksa genişleyen kart geri küçülmüyor, yıldız kesiliyordu)
         self.list_widget = CardListWidget()
         self.list_widget.setObjectName("device_list_view")
-        self.list_widget.setSelectionMode(QListWidget.SelectionMode.SingleSelection)
+        # Birden çok seçim (Ctrl/Shift+tık, Ctrl+A): dosyalar seçili bütün çevrimiçi cihazlara gider
+        self.list_widget.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
         self.list_widget.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
         self.list_widget.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list_widget.setSpacing(4)
@@ -255,6 +280,7 @@ class DeviceListWidget(QWidget):
         self.list_widget.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.list_widget.customContextMenuRequested.connect(self._show_context_menu)
         self.list_widget.currentItemChanged.connect(self._on_selection_changed)
+        self.list_widget.itemSelectionChanged.connect(self._on_items_selection_changed)
         
         # Connect refresh button
         self.refresh_btn.clicked.connect(self._on_refresh_clicked)
@@ -321,7 +347,7 @@ class DeviceListWidget(QWidget):
 
         # If there's only one device, automatically select it
         if len(self.devices) == 1:
-            self.list_widget.setCurrentItem(item)
+            self.list_widget.setCurrentItem(item, QItemSelectionModel.SelectionFlag.ClearAndSelect)
             self.device_selected.emit(device)
         
         # Update styles to ensure proper selection state
@@ -362,22 +388,35 @@ class DeviceListWidget(QWidget):
             self.selection_changed.emit()
     
     def select_device(self, device: Device) -> bool:
-        """Cihazın kartını seçili yap (ör. kaldırma geri alınınca)."""
+        """Yalnızca bu cihazın kartını seçili yap (ör. kaldırma geri alınınca, sağ tıkla gönderimde)."""
         entry = self.devices.get(f"{device.ip}:{device.port}")
         if entry is None:
             return False
-        self.list_widget.setCurrentItem(entry[0])
+        self.list_widget.setCurrentItem(entry[0], QItemSelectionModel.SelectionFlag.ClearAndSelect)
         self._update_all_widget_styles()
         return True
 
     def get_selected_device(self) -> Device:
-        """Get currently selected device"""
+        """Seçili cihaz: geçerli kart seçiliyse o, değilse seçili ilk kart (birden çok seçimde de tek cihaz isteyen
+        işler için: metin gönder, çift tık). Seçim yoksa None."""
         current_item = self.list_widget.currentItem()
-        if current_item:
+        if current_item is not None and current_item.isSelected():
             widget = self.list_widget.itemWidget(current_item)
             if widget:
                 return widget.device
-        return None
+        selected = self.get_selected_devices()
+        return selected[0] if selected else None
+
+    def get_selected_devices(self) -> list:
+        """Seçili bütün cihazlar (liste sırasıyla)."""
+        devices = []
+        for i in range(self.list_widget.count()):
+            item = self.list_widget.item(i)
+            if item.isSelected():
+                widget = self.list_widget.itemWidget(item)
+                if widget:
+                    devices.append(widget.device)
+        return devices
     
     def begin_refresh(self):
         """Yenileme sırasında boş durum panelini gizle (flicker önleme)."""
@@ -453,10 +492,7 @@ class DeviceListWidget(QWidget):
         self._render_count()
 
     def _on_item_clicked(self, item):
-        """Handle item click"""
-        # Set as current item to trigger selection visual
-        self.list_widget.setCurrentItem(item)
-        
+        """Handle item click (seçim kartın kendi tık olayında ya da listenin kendisinde yapıldı)"""
         widget = self.list_widget.itemWidget(item)
         if widget:
             # Update all widgets to clear previous selection
@@ -473,16 +509,20 @@ class DeviceListWidget(QWidget):
         """Handle selection change - update widget styles"""
         self._update_all_widget_styles()
         self.selection_changed.emit()
-    
+
+    def _on_items_selection_changed(self):
+        """Ctrl/Shift ile seçime kart eklendi/çıkarıldı (geçerli kart değişmeden de olabilir)."""
+        self._update_all_widget_styles()
+        self.selection_changed.emit()
+
     def _update_all_widget_styles(self):
         """Mark selected device cards so the theme QSS can style them."""
-        current_item = self.list_widget.currentItem()
         for i in range(self.list_widget.count()):
             item = self.list_widget.item(i)
             widget = self.list_widget.itemWidget(item)
             if not widget:
                 continue
-            is_selected = item == current_item
+            is_selected = item.isSelected()
             widget.setProperty("selected", is_selected)
             widget.style().unpolish(widget)
             widget.style().polish(widget)

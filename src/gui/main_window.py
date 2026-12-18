@@ -1,5 +1,6 @@
 """Main application window"""
 
+import threading
 from PyQt6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
                             QPushButton, QFileDialog, QLabel,
                             QSplitter, QFrame, QMenu, QApplication,
@@ -15,10 +16,12 @@ from .widgets.glyph_icons import glyph_color, glyph_icon
 from .widgets.hover_fix import settle_after_menu
 from .widgets.inline_toast import InlineToast
 from .widgets.taskbar_progress import TaskbarProgress
+from .widgets.plain_text import plain_label, plain_tip
 from .widgets.tone import set_tone
 from .widgets.title_glyphs import WINDOW_BUTTON_SIZE, TitleGlyphButton, update_ink
 from .chrome_dialog import ChromeDialog
 from .message_box import MessageBox
+from .trust_dialog import plain_box
 from .palette import (ACCENTS, DEFAULT_ACCENT, accent_color, accent_key, accent_label, accent_spec, is_dark,
                       nav_colors, set_accent_override)
 from .settings import SettingsDialog
@@ -81,6 +84,52 @@ def clamp_to_screens(rect: QRect, screens: list, min_visible: int = 120) -> QRec
     return QRect(x, y, width, height)
 
 
+def refresh_shell_menu(lang: str) -> bool:
+    """Sağ tık menüsü açıksa program yolunu ve yazıyı günceller (taşınabilir exe taşındıysa / dil değiştiyse).
+    Kapalıysa ya da Windows değilse hiçbir şey yapmaz. Yeniden yazıldıysa True."""
+    from ..utils import shell_menu
+    if not shell_menu.supported():
+        return False
+    try:
+        return shell_menu.ShellMenu().refresh(t("shell_menu_verb", lang))
+    except Exception:  # noqa: BLE001 - kayıt defteri okunamazsa uygulama yine açılır
+        return False
+
+
+class _TextFanOut:
+    """Bir metni birden çok cihaza sırayla gönderir (metin penceresinin arka plan işi). Başarısız olanlar sonraki
+    denemede yeniden denenir; ulaşan cihaza ikinci kez gitmez. Her cihazın sonucu ayrı (geçmiş + durum satırı)."""
+
+    def __init__(self, sender, targets: list, lang: str) -> None:
+        self._sender = sender
+        self._pending = list(targets)
+        self._lang = lang
+        self._results: list = []
+        self._lock = threading.Lock()
+
+    def send(self, text: str) -> str:
+        from ..utils.error_text import localize_error
+
+        results = []
+        for device in list(self._pending):
+            try:
+                results.append((device, True, str(self._sender(device, text) or ""), ""))
+            except Exception as error:  # noqa: BLE001 - cihaz başına sonuç
+                results.append((device, False, "", str(error) or error.__class__.__name__))
+        with self._lock:
+            self._results = results
+        self._pending = [d for d, ok, _mid, _err in results if not ok]
+        if self._pending:
+            raise RuntimeError("\n".join(f"{d.display_name}: {localize_error(err, self._lang)}"
+                                          for d, ok, _mid, err in results if not ok))
+        return ",".join(mid for _d, _ok, mid, _err in results)
+
+    def take_results(self) -> list:
+        with self._lock:
+            results, self._results = self._results, []
+        return results
+
+
 class DropZone(QFrame):
     """Drag and drop zone for files"""
     
@@ -140,10 +189,10 @@ class DropZone(QFrame):
         buttons_layout.addWidget(self.send_text_btn)
         
         # Hedef cihaz satiri: dosyalarin kime gidecegi (ya da neden gonderilemeyecegi) birakma alaninda yazar
-        self.target_label = QLabel("")
+        self.target_label = plain_label(QLabel(""))  # cihaz adları karşıdan gelir: HTML yorumlanmaz
         self.target_label.setObjectName("dropTarget")
         self.target_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._target = None
+        self._targets: list = []
         self._target_lang = "tr"
         self.ready = False
 
@@ -166,17 +215,33 @@ class DropZone(QFrame):
         self.icon_label.setPixmap(glyph_icon("upload", glyph_color(dark, "muted"), 34).pixmap(34, 34))
 
     def set_target(self, device, lang: str | None = None) -> None:
-        """Secili hedef cihazi gosterir; gonderilemeyecekse (cihaz yok / cevrimdisi) dugmeler pasif olur."""
+        """Tek hedef cihaz (ya da None): `set_targets` kısayolu."""
+        self.set_targets([device] if device is not None else [], lang)
+
+    def set_targets(self, devices, lang: str | None = None) -> None:
+        """Seçili hedef cihaz(lar)ı gösterir; gönderilemeyecekse (cihaz yok / hepsi çevrimdışı) düğmeler pasif olur.
+        Birden çok cihazda dosyalar çevrimiçi olanların hepsine gider; çevrimdışı olanlar atlanır (satırda yazar)."""
         if lang is not None:
             self._target_lang = lang
         lang = self._target_lang
-        self._target = device
-        if device is None:
+        devices = [d for d in (devices or []) if d is not None]
+        self._targets = devices
+        online = [d for d in devices if d.is_online]
+        if not devices:
             state, tone, text = "none", "warn", t("drop_target_none", lang)
-        elif not device.is_online:
-            state, tone, text = "offline", "err", t("drop_target_offline", lang).format(name=device.display_name)
-        else:
+        elif not online:
+            state, tone = "offline", "err"
+            text = (t("drop_target_offline", lang).format(name=devices[0].display_name) if len(devices) == 1
+                    else t("drop_target_all_offline", lang).format(n=len(devices)))
+        elif len(devices) == 1:
+            device = devices[0]
             state, tone, text = "ready", "ok", t("drop_target_ready", lang).format(name=device.display_name, ip=device.ip)
+        else:
+            state, tone = "ready", "ok"
+            names = ", ".join(d.display_name for d in online[:3]) + ("…" if len(online) > 3 else "")
+            text = t("drop_target_many", lang).format(n=len(online), names=names)
+            if len(online) < len(devices):
+                text += " · " + t("drop_target_skipped", lang).format(n=len(devices) - len(online))
         self.target_label.setText(text)
         set_tone(self.target_label, tone)
         ready = state == "ready"
@@ -185,7 +250,7 @@ class DropZone(QFrame):
         self.select_folder_btn.setEnabled(ready)
         self.send_text_btn.setEnabled(ready)
         # Gönderilemiyorsa diyalog açılmaz: düğmeler pasif, nedeni ipucunda ve hedef satırında yazar
-        hint = "" if ready else text
+        hint = "" if ready else plain_tip(text)
         for widget in (self.select_btn, self.select_folder_btn, self.send_text_btn, self):
             widget.setToolTip(hint)
         self.setAcceptDrops(ready)
@@ -199,7 +264,7 @@ class DropZone(QFrame):
         self.select_btn.setText(t("select_file", lang))
         self.select_folder_btn.setText(t("select_folder", lang))
         self.send_text_btn.setText(t("send_text", lang))
-        self.set_target(self._target, lang)
+        self.set_targets(self._targets, lang)
     
     def dragEnterEvent(self, event: QDragEnterEvent):
         """Handle drag enter"""
@@ -420,6 +485,9 @@ class MainWindow(QMainWindow):
     
     # Signals for core operations
     send_files_requested = pyqtSignal(list, Device, str)  # files, target_device, folder_path (empty string if not folder)
+    # Kullanıcının tek gönderimi (bırakılan / seçilen dosya ve klasörler) seçili bütün çevrimiçi cihazlara:
+    # [{"folder": klasör yolu ya da "", "files": [tam yol, ...]}, ...], [Device, ...]
+    send_groups_requested = pyqtSignal(list, list)
     pause_transfer_requested = pyqtSignal(str)  # transfer_id
     resume_transfer_requested = pyqtSignal(str)
     cancel_transfer_requested = pyqtSignal(str)
@@ -569,6 +637,8 @@ class MainWindow(QMainWindow):
         self.transfer_list.cancel_transfer.connect(self.cancel_transfer_requested.emit)
         self.transfer_list.clear_requested.connect(self._clear_transfer_list)
         self.transfer_list.retry_transfer.connect(self._retry_transfer)
+        self.transfer_list.checksum_copied.connect(
+            lambda: self.show_status_message(t("sha256_copied", self.lang), 2000, tone="ok"))
         self.transfer_list.retry_target = self._retry_target
         
         # Kurulum aktarımların bitmesini bekliyorsa: "↑ Güncelleme hazır · aktarımlar bitince kurulacak" (yalnızca o sırada)
@@ -1257,22 +1327,35 @@ class MainWindow(QMainWindow):
         self.setStyleSheet(basic_style)
     
     def _send_target(self):
-        """Gönderime hazır hedef cihaz (seçili ve çevrimiçi) ya da None. Hazır değilken düğmeler/menü pasiftir;
-        bu yüzden kullanıcıya diyalog gösterilmez, neden bırakma alanındaki hedef satırında ve ipucunda yazar."""
-        device = self.device_list.get_selected_device()
-        if device is None or not device.is_online:
-            return None
-        return device
+        """Gönderime hazır hedef cihaz (seçili ve çevrimiçi; birden çok seçimde ilki) ya da None. Hazır değilken
+        düğmeler/menü pasiftir; bu yüzden kullanıcıya diyalog gösterilmez, neden bırakma alanındaki hedef satırında
+        ve ipucunda yazar."""
+        targets = self._send_targets()
+        return targets[0] if targets else None
+
+    def _send_targets(self) -> list:
+        """Gönderimin gideceği cihazlar: seçili ve çevrimiçi olanların hepsi (liste sırasıyla)."""
+        return [d for d in self.device_list.get_selected_devices() if d.is_online]
+
+    def known_devices(self) -> list:
+        """Listedeki bütün cihazlar (Gezgin'den gönderimde seçim penceresi için)."""
+        return [widget.device for _item, widget in self.device_list.devices.values()]
+
+    def _targets_name(self, targets: list) -> str:
+        """Pencere başlıkları / sorular için hedef adı: tek cihazda adı, birden çokta "3 cihaz"."""
+        if len(targets) == 1:
+            return targets[0].name
+        return t("devices_count", self.lang).format(n=len(targets))
 
     def _select_files(self):
         """Open file dialog to select files"""
-        selected_device = self._send_target()
-        if selected_device is None:
+        targets = self._send_targets()
+        if not targets:
             return
         lang = self.lang
         files, _ = QFileDialog.getOpenFileNames(
             self,
-            t("dlg_send_files_title", lang).format(name=selected_device.name),
+            t("dlg_send_files_title", lang).format(name=self._targets_name(targets)),
             "",
             t("all_files", lang)
         )
@@ -1282,13 +1365,13 @@ class MainWindow(QMainWindow):
 
     def _select_folder(self):
         """Open folder dialog to select folder"""
-        selected_device = self._send_target()
-        if selected_device is None:
+        targets = self._send_targets()
+        if not targets:
             return
         lang = self.lang
         folder = QFileDialog.getExistingDirectory(
             self,
-            t("dlg_send_folder_title", lang).format(name=selected_device.name),
+            t("dlg_send_folder_title", lang).format(name=self._targets_name(targets)),
             ""
         )
 
@@ -1311,119 +1394,90 @@ class MainWindow(QMainWindow):
     def _refresh_drop_target(self):
         """Birakma alanindaki "Hedef: ..." satirini secili cihaza gore guncelle; gonderim eylemleri de buna uyar."""
         if hasattr(self, "drop_zone") and hasattr(self, "device_list"):
-            self.drop_zone.set_target(self.device_list.get_selected_device(), self.lang)
+            self.drop_zone.set_targets(self.device_list.get_selected_devices(), self.lang)
             ready = self.drop_zone.ready
             for name in ("send_action", "send_folder_action", "send_text_action"):
                 action = getattr(self, name, None)
                 if action is not None:
                     action.setEnabled(ready)
-                    action.setToolTip("" if ready else self.drop_zone.target_label.text())
+                    action.setToolTip("" if ready else plain_tip(self.drop_zone.target_label.text()))
 
     def _on_files_dropped(self, files: list):
-        """Handle files dropped or selected"""
-        from os.path import isdir
-        lang = self.lang
-        
-        # Check if any device is selected
-        selected_device = self.device_list.get_selected_device()
-        
-        if not selected_device:
-            MessageBox.information(
-                self,
-                t("msg_target_required_title", lang),
-                t("msg_target_files_text", lang)
-            )
-            return
-        
-        if not selected_device.is_online:
-            MessageBox.warning(
-                self,
-                t("msg_device_unavailable_title", lang),
-                t("msg_device_unavailable_text", lang).format(name=selected_device.name)
-            )
-            return
-        
-        # Separate files and folders
-        file_list = []
-        folder_list = []
-        
-        for path in files:
-            if isdir(path):
-                folder_list.append(path)
-            else:
-                file_list.append(path)
-        
-        # If there are folders, handle them separately
-        if folder_list:
-            # If multiple folders or mix of files and folders, handle each folder separately
-            for folder_path in folder_list:
-                self._on_folder_selected(folder_path)
-        
-        # If there are regular files, send them
-        if file_list:
-            self.send_files_requested.emit(file_list, selected_device, "")  # kart hemen görünür: ayrıca ileti yok
-    
+        """Bırakılan / seçilen dosya ve klasörler: seçili bütün çevrimiçi cihazlara tek gönderim olarak gider."""
+        self._send_paths(files)
+
     def _on_folder_selected(self, folder_path: str):
         """Handle folder selected"""
-        lang = self.lang
-        # Check if any device is selected
-        selected_device = self.device_list.get_selected_device()
-        
-        if not selected_device:
-            MessageBox.information(
-                self,
-                t("msg_target_required_title", lang),
-                t("msg_target_folder_text", lang)
-            )
-            return
-        
-        if not selected_device.is_online:
-            MessageBox.warning(
-                self,
-                t("msg_device_unavailable_title", lang),
-                t("msg_device_unavailable_text", lang).format(name=selected_device.name)
-            )
-            return
-        
-        # Scan folder for all files
-        from ..utils.helpers import scan_folder
-        files = scan_folder(folder_path)
-        
-        if not files:
-            MessageBox.warning(
-                self,
-                t("msg_folder_empty_title", lang),
-                t("msg_folder_empty_text", lang)
-            )
-            return
-        
-        # Extract full paths
-        file_paths = [full_path for full_path, _ in files]
-        file_count = len(file_paths)
-        
-        # Warn if folder contains more than 10 files
-        if file_count > 10:
-            reply = MessageBox.question(
-                self,
-                t("msg_many_files_title", lang),
-                t("msg_many_files_confirm", lang).format(count=file_count, name=selected_device.name),
-                MessageBox.StandardButton.Yes | MessageBox.StandardButton.No,
-                MessageBox.StandardButton.No
-            )
+        self._send_paths([folder_path], folder_only=True)
 
-            if reply != MessageBox.StandardButton.Yes:
-                return
-        
-        
-        # Send files with folder context
-        self.send_files_requested.emit(file_paths, selected_device, folder_path)
-    
+    def _send_paths(self, paths: list, folder_only: bool = False, targets: list | None = None) -> bool:
+        """Yolları gruplar (her klasör bir grup, tek dosyalar bir grup) ve hedeflere (verilmezse seçili çevrimiçi
+        cihazlara) gönderim ister. Boş klasör uyarılır; 10'dan çok dosyalı klasör için onay istenir. Gönderim
+        istendiyse True."""
+        from os.path import isdir
+        from ..utils.helpers import scan_folder
+        lang = self.lang
+
+        if targets is not None:
+            targets = [d for d in targets if d is not None and d.is_online]
+            if not targets:
+                return False
+        else:
+            targets = self._send_targets()
+        if not targets:
+            selected = self.device_list.get_selected_device()
+            if selected is None:
+                MessageBox.information(
+                    self,
+                    t("msg_target_required_title", lang),
+                    t("msg_target_folder_text" if folder_only else "msg_target_files_text", lang)
+                )
+            else:
+                plain_box(  # cihaz adı: düz metin
+                    MessageBox.Icon.Warning,
+                    self,
+                    t("msg_device_unavailable_title", lang),
+                    t("msg_device_unavailable_text", lang).format(name=selected.name)
+                )
+            return False
+
+        groups = []
+        loose = []
+        for path in paths:
+            if not isdir(path):
+                loose.append(path)
+                continue
+            files = [full_path for full_path, _ in scan_folder(path)]
+            if not files:
+                MessageBox.warning(
+                    self,
+                    t("msg_folder_empty_title", lang),
+                    t("msg_folder_empty_text", lang)
+                )
+                continue
+            if len(files) > 10:
+                reply = plain_box(  # cihaz adları: düz metin
+                    MessageBox.Icon.Question,
+                    self,
+                    t("msg_many_files_title", lang),
+                    t("msg_many_files_confirm", lang).format(count=len(files), name=self._targets_name(targets)),
+                    MessageBox.StandardButton.Yes | MessageBox.StandardButton.No,
+                    MessageBox.StandardButton.No
+                )
+                if reply != MessageBox.StandardButton.Yes:
+                    continue
+            groups.append({"folder": path, "files": files})
+        if loose:
+            groups.append({"folder": "", "files": loose})
+        if not groups:
+            return False
+        self.send_groups_requested.emit(groups, targets)  # kartlar hemen görünür: ayrıca ileti yok
+        return True
+
     def _on_device_selected_for_send(self, device: Device):
         """Cihaza çift tık: seç ve (çevrimiçiyse) dosya seçiciyi aç. Çevrimdışıysa yalnızca seçilir; bırakma alanı
         "X çevrimdışı" der ve gönder düğmeleri pasif kalır (diyalog yok)."""
-        entry = self.device_list.devices.get(f"{device.ip}:{device.port}")  # çift tıklanan cihazın satırı
-        if entry is not None:
-            self.device_list.list_widget.setCurrentRow(self.device_list.list_widget.row(entry[0]))
+        self.device_list.select_device(device)  # çift tıklanan cihaz tek başına seçilir
         if device.is_online:
             self._select_files()
 
@@ -1439,6 +1493,7 @@ class MainWindow(QMainWindow):
                 self._settings_dialog = None
         dialog = SettingsDialog(self)
         self._settings_dialog = dialog
+        dialog.forget_device = self.forget_device
         dialog.settings_changed.connect(self._on_settings_changed)
         try:
             dialog.exec()  # İptal/Esc/✕: pencere önizlemeyi kendisi geri alır (reject)
@@ -1452,6 +1507,7 @@ class MainWindow(QMainWindow):
         self._load_theme()
         self._refresh_local_info()
         self._sync_tray_menus()
+        refresh_shell_menu(self.lang)  # dil değiştiyse sağ tık öğesinin yazısı da değişir
         self.show_status_message(t("status_saved", self.lang), 2500)
 
     def preview_appearance(self, theme: str | None = None, language: str | None = None, accent: str | None = None):
@@ -1605,21 +1661,19 @@ class MainWindow(QMainWindow):
     # -- metin gönder / gelen metin ---------------------------------------------------------------------------
     # Uygulama bağlar: `text_sender(device, text) -> ileti kimliği` (engelleyen; arka planda çağrılır)
     text_sender = None
+    # Uygulama bağlar: güvenilenlerden çıkarılan cihazın (sunucudaki) kabul edilmiş gönderim izinleri düşer
+    forget_device = None
     MAX_OPEN_TEXT_VIEWS = 5  # art arda gelen metinler ekranı pencereyle doldurmasın (hepsi geçmişte)
 
     def _on_device_folder_requested(self, device: Device):
         """Cihaz sağ tık "Klasör Gönder…": o cihazı seç ve (çevrimiçiyse) klasör seçiciyi aç."""
-        entry = self.device_list.devices.get(f"{device.ip}:{device.port}")
-        if entry is not None:
-            self.device_list.list_widget.setCurrentRow(self.device_list.list_widget.row(entry[0]))
+        self.device_list.select_device(device)
         if device.is_online:
             self._select_folder()
 
     def _on_device_text_requested(self, device: Device):
         """Cihaz sağ tık "Metin Gönder": o cihazı seç ve (çevrimiçiyse) gönderme penceresini aç."""
-        entry = self.device_list.devices.get(f"{device.ip}:{device.port}")
-        if entry is not None:
-            self.device_list.list_widget.setCurrentRow(self.device_list.list_widget.row(entry[0]))
+        self.device_list.select_device(device)
         if device.is_online:
             self.open_send_text(device)
 
@@ -1629,16 +1683,24 @@ class MainWindow(QMainWindow):
         from .text_dialogs import SendTextDialog
 
         if device is not None:
-            target = device if device.is_online else None  # verilen cihaz çevrimdışıysa başka cihaza açılmaz
+            targets = [device] if device.is_online else []  # verilen cihaz çevrimdışıysa başka cihaza açılmaz
         else:
-            target = self._send_target()
+            targets = self._send_targets()
         sender = self.text_sender
-        if target is None or sender is None:
+        if not targets or sender is None:
             return None
-        name = target.display_name
-        dialog = SendTextDialog(self, self.lang, name, lambda text: sender(target, text), initial_text)
-        dialog.job_started.connect(lambda job: job.finished.connect(
-            lambda ok, message_id, error: self._on_text_send_finished(target, job.text, ok, message_id, error, dialog)))
+        if len(targets) == 1:
+            target = targets[0]
+            dialog = SendTextDialog(self, self.lang, target.display_name, lambda text: sender(target, text), initial_text)
+            dialog.job_started.connect(lambda job: job.finished.connect(
+                lambda ok, message_id, error: self._on_text_send_finished(target, job.text, ok, message_id, error,
+                                                                          dialog)))
+        else:
+            fan_out = _TextFanOut(sender, targets, self.lang)
+            dialog = SendTextDialog(self, self.lang, self._targets_name(targets), fan_out.send, initial_text)
+            dialog.job_started.connect(lambda job: job.finished.connect(
+                lambda *_result: [self._on_text_send_finished(d, job.text, ok, mid, err, dialog)
+                                  for d, ok, mid, err in fan_out.take_results()]))
         self._send_text_dialog = dialog
         try:
             dialog.exec()
@@ -1726,7 +1788,7 @@ class MainWindow(QMainWindow):
             return
         reason = self.transfer_list.retry_block(transfer)
         if reason:  # menü açıkken cihaz düşmüş ya da dosya silinmiş olabilir
-            MessageBox.warning(self, t("retry", self.lang), reason)
+            plain_box(MessageBox.Icon.Warning, self, t("retry", self.lang), reason)  # cihaz / dosya adı: düz metin
             return
         device = self._retry_target(transfer)
         self.transfer_list.remove_transfer(transfer_id)

@@ -33,6 +33,8 @@ from src.utils.error_text import localize_error
 from src.utils.locales import get_active_language, t
 from typing import Optional
 
+INCOMING_TOAST_GAP = 10.0  # gelen gönderim sorusu bildirimi en sık bu aralıkla (sn)
+
 
 def _refresh_taskbar(app, active=None) -> None:
     """Görev çubuğu düğmesindeki toplam aktarım ilerlemesi (Windows). Hata asla aktarım akışını bozmaz."""
@@ -193,12 +195,14 @@ class Application(QObject):
         """Setup signal/slot connections"""
         # Window signals
         self.window.send_files_requested.connect(self._on_send_files)
+        self.window.send_groups_requested.connect(self._on_send_groups)
         self.window.pause_transfer_requested.connect(self._on_pause_transfer)
         self.window.resume_transfer_requested.connect(self._on_resume_transfer)
         self.window.cancel_transfer_requested.connect(self._on_cancel_transfer)
         self.window.refresh_devices_requested.connect(self._on_user_refresh_devices)
         self.window.manual_device_requested.connect(self._on_manual_device)
         self.window.text_sender = self._send_text
+        self.window.forget_device = self.tcp_server.admission.forget
         self.window.device_remove_requested.connect(self._on_remove_device)
         self.window.device_restore_requested.connect(self._on_restore_device)
 
@@ -334,6 +338,10 @@ class Application(QObject):
 
                 # Update connection status
                 self.window.update_connection_status(True)
+
+                # Sağ tık menüsü açıksa: program taşındıysa komutu yenile
+                from src.gui.main_window import refresh_shell_menu
+                refresh_shell_menu(get_active_language(self.config))
 
                 # If this was first run, trigger an initial network scan after a short delay
                 if was_first_run:
@@ -557,9 +565,27 @@ class Application(QObject):
 
     # Transfer event handlers
     def _on_send_files(self, files: list, device: Device, folder_path: Optional[str] = None):
-        """Handle send files request"""
-        self.logger.info(f"Sending {len(files)} files to {device.name}")
+        """Tek grup tek cihaza (ör. "Tekrar Dene"): `_on_send_groups` ile aynı yol."""
+        self._on_send_groups([{"folder": folder_path or "", "files": list(files)}], [device])
 
+    def _on_send_groups(self, groups: list, devices: list):
+        """Kullanıcının tek gönderimi: her cihaza bütün gruplar (klasörler + tek dosyalar) TEK toplu gönderim olarak
+        gider (alıcı tek soru görür: dosya listesi ve toplam boyut). Kartlar hemen listede görünür."""
+        for device in devices:
+            if device is None:
+                continue
+            transfers = []
+            for group in groups:
+                created = self._create_send_transfers(group.get("files") or [], device, group.get("folder") or None)
+                transfers.extend(created)
+            if transfers:
+                self.logger.info(f"Sending {len(transfers)} files to {device.name}")
+                self.tcp_client.send_batch(transfers)
+        # Kartlar hemen listede görünür: ayrıca "gönderiliyor" iletisi gösterilmez
+        _refresh_taskbar(self)
+
+    def _create_send_transfers(self, files: list, device: Device, folder_path: Optional[str] = None) -> list:
+        """Gönderim aktarımlarını oluşturur, kartlarını ekler, kuyruğa ve geçmişe yazar (göndermeye başlamaz)."""
         # If folder_path is provided, scan folder to get relative paths
         relative_paths_map = {}
         folder_id = None
@@ -589,12 +615,14 @@ class Application(QObject):
                 'failed_ids': set(),
                 'created_at': time.time(),
             }
+        else:
+            folder_path = None
 
+        created = []
         for filepath in files:
             # Get relative path if this is part of a folder transfer
             relative_path = relative_paths_map.get(filepath)
 
-            # Create transfer
             transfer = self.transfer_manager.create_transfer(
                 filepath=filepath,
                 device_ip=device.ip,
@@ -603,31 +631,59 @@ class Application(QObject):
                 relative_path=relative_path,
                 device_port=getattr(device, "port", DEFAULT_TRANSFER_PORT),
             )
+            if not transfer:
+                continue
+            if folder_path:
+                transfer.folder_name = basename(folder_path)
+                transfer.folder_total = len(files)
+                transfer.folder_path = folder_path
+                transfer.folder_id = folder_id
+            self.window.add_transfer(transfer)
+            self.transfer_manager.queue_transfer(transfer)
+            self.database.add_transfer(transfer)
+            if folder_key and folder_key in self._folder_transfers:
+                self._folder_transfers[folder_key]['transfer_ids'].append(transfer.transfer_id)
+            created.append(transfer)
+        return created
 
-            if transfer:
-                if folder_path:
-                    transfer.folder_name = basename(folder_path)
-                    transfer.folder_total = len(files)
-                    transfer.folder_path = folder_path
-                    transfer.folder_id = folder_id
-                # Add to UI first
-                self.window.add_transfer(transfer)
+    def open_send_picker(self, paths: list):
+        """Gezgin'den "TransferTCP ile Gönder" / "Gönder" menüsü: yollar için cihaz seçme penceresi; seçilen
+        cihazlara tek gönderim. Pencere açıkken yeni yollar gelirse aynı pencereye eklenir."""
+        import os
+        from PyQt6.QtWidgets import QDialog
+        from src.gui.send_picker_dialog import SendPickerDialog
 
-                # Queue the transfer (will be processed by transfer manager)
-                self.transfer_manager.queue_transfer(transfer)
-
-                # Send file in background
-                self.tcp_client.send_file(transfer)
-
-                # Save to database
-                self.database.add_transfer(transfer)
-
-                # Track transfer ID if folder transfer
-                if folder_key and folder_key in self._folder_transfers:
-                    self._folder_transfers[folder_key]['transfer_ids'].append(transfer.transfer_id)
-
-        # Kartlar hemen listede görünür: ayrıca "gönderiliyor" iletisi gösterilmez
-        _refresh_taskbar(self)
+        lang = get_active_language(self.config)
+        unique = []
+        for path in paths or []:
+            full = os.path.abspath(path)
+            if full not in unique and os.path.exists(full):
+                unique.append(full)
+        try:
+            self._show_window()
+        except Exception:
+            pass
+        if not unique:
+            self.window.show_status_message(t("send_picker_missing", lang), 6000)
+            return
+        current = getattr(self, "_send_picker", None)
+        if current is not None:
+            current.add_paths(unique)
+            current.raise_()
+            current.activateWindow()
+            return
+        dialog = SendPickerDialog(self.window, lang, unique, self.window.known_devices,
+                                  preselect=self.window._send_targets())
+        self._send_picker = dialog
+        try:
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+            targets = dialog.selected_devices()
+            chosen = list(dialog.paths)
+        finally:
+            self._send_picker = None
+            dialog.deleteLater()
+        if accepted and targets:
+            self.window._send_paths(chosen, targets=targets)
 
     def _on_pause_transfer(self, transfer_id: str):
         """Handle pause transfer request"""
@@ -1180,46 +1236,45 @@ class Application(QObject):
         self.approval_requested.emit(request)
 
     def _handle_device_approval_gui(self, request):
-        """Ask the user whether to trust an incoming device."""
-        from src.core.crypto import format_fingerprint
-        from src.gui.trust_dialog import TrustDeviceDialog
-        from src.utils.locales import get_active_language, t
+        """Gelen gönderim / metin sorusu (kabul kapısı, `core.admission.IncomingRequest`): göndericiyi, öğeleri ve
+        boyutları gösteren pencere. Pencere yanıtı düğmeye basılınca iletir; süre dolarsa ya da gönderici vazgeçerse
+        kendiliğinden kapanır. Ne olursa olsun yanıt verilir ki gönderici takılmasın."""
+        from src.gui.incoming_dialog import IncomingDialog, headline
 
+        if request.event.is_set():  # kuyrukta beklerken süresi doldu / gönderici vazgeçti
+            return
         lang = get_active_language(self.config)
-        is_foreground = bool(self.window and self.window.isVisible() and self.window.isActiveWindow())
         try:
-            if self.config.get('general', 'notifications_enabled', True) and not is_foreground:
-                SystemToast.show(
-                    t("trust_toast_title", lang),
-                    f"{request.device_name} ({request.ip})",
-                    duration="long",
-                )
+            is_foreground = bool(self.window and self.window.isVisible() and self.window.isActiveWindow())
+            # Bildirim seyreltilir: soru açtırıp kapatan bir gönderici bildirim yağdıramasın
+            now = time.monotonic()
+            quiet = now - getattr(self, "_last_incoming_toast", -1e9) < INCOMING_TOAST_GAP
+            if self.config.get('general', 'notifications_enabled', True) and not is_foreground and not quiet:
+                self._last_incoming_toast = now
+                SystemToast.show(t("trust_toast_title", lang), headline(request, lang), duration="long")
         except Exception:
             pass
-
         try:
-            self._show_window()
-        except Exception:
-            pass
-
-        body = t("trust_device_text", lang).format(
-            name=request.device_name,
-            ip=request.ip,
-        )
-        fingerprint = t("trust_device_fingerprint", lang).format(
-            fingerprint=format_fingerprint(request.fingerprint)
-        )
-        box = TrustDeviceDialog(
-            t("trust_device_title", lang),
-            body,
-            fingerprint,
-            t("trust_accept", lang),
-            t("trust_reject", lang),
-            self.window,
-        )
-        box.exec()
-        request.approved = bool(box.approved)
-        request.event.set()
+            # Ana pencere öne getirilmez ve pencere odağı çalmaz: kullanıcı başka yere yazarken açılan soru tuş
+            # vuruşlarını yakalamasın (kabul bilinçli bir tıklama olmalı). Pencere kendi başına en üstte açılır;
+            # ana pencere görünür ve simge durumunda değilse onun üstünde ortalanır.
+            window = self.window
+            visible = bool(window is not None and window.isVisible() and not window.isMinimized())
+            dialog = IncomingDialog(window if visible else None, lang, request)
+            if QApplication.activeWindow() is None:
+                dialog.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+            dialog.exec()
+            dialog.deleteLater()
+        except Exception as error:
+            self.logger.error(f"Gelen gönderim sorusu gösterilemedi: {error}")
+        finally:
+            if not request.event.is_set():
+                answer = getattr(request, "answer", None)
+                if answer is not None:
+                    answer(False)
+                else:
+                    request.approved = False
+                    request.event.set()
 
     def _on_certificate_changed_callback(self, request):
         """Gönderim iş parçacığından: güvenilen cihazın sertifikası değişti; soru arayüz iş parçacığına iletilir

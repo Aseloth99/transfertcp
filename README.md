@@ -25,7 +25,7 @@
 ## Highlights
 
 - **Finds other devices by itself.** Computers running TransferTCP on the same network show up in the device list; you can also add one by IP address.
-- **Encrypted.** Transfers run over TLS 1.3. The first time a device sends you something, you decide whether to trust it.
+- **Encrypted, and you decide.** Transfers run over TLS 1.3 and both computers prove who they are. Before anything is written to disk you see who is sending which files and folders, and how much; trusted devices can be accepted without asking, per device.
 - **Robust.** Interrupted transfers are retried and resume from the partial file. A SHA-256 check confirms the received file, and a half-received file never replaces the real one.
 - **In your control.** Pause, resume and cancel; speed limit, concurrent-transfer limit and chunk size are settings; waiting transfers are listed as queued.
 - **Folders included.** Drag files or whole folders onto the window; folders arrive with their inner structure.
@@ -40,10 +40,10 @@
 | Feature | Details |
 |---|---|
 | Device discovery | UDP broadcast on the local network; devices that stop answering are marked offline. Favorites (star) and manual add by IP address and port. |
-| Sending | Drag and drop, or **Select File** / **Select Folder**. A target must be selected first; while no online device is selected the send controls are disabled. |
-| Receiving | Files go to the download folder you choose. An existing file with the same name is replaced atomically only if **Overwrite Files with the Same Name** is on (it is by default); otherwise, or if the target is locked, the new file is saved as `name (1).ext`. |
+| Sending | Drag and drop, or **Select File** / **Select Folder**. A target must be selected first; while no online device is selected the send controls are disabled. Select several devices (Ctrl+click, Shift+click, Ctrl+A) to send the same files, folders or text to all of them at once. |
+| Receiving | Each send arrives as one question: the sender's name and address, the top-level files and folders with their sizes, and the total; accepting lets exactly those files in, under those names. **Decline** is the default button and writes nothing; an unanswered question is declined after 2 minutes. **Trusted Devices** (Settings > Security > **Manage**) sets **Accept Without Asking** per device (once the device has proved its identity) or removes a device. Files go to the download folder you choose. An existing file with the same name is replaced atomically only if **Overwrite Files with the Same Name** is on (it is by default); otherwise, or if the target is locked, the new file is saved as `name (1).ext`. |
 | Text | **Send Text** (drop zone button, **File > Send Text…** with **Ctrl+T**, or a device's right-click menu) sends up to 100,000 characters; dragging text or a web link onto the drop zone opens it prefilled. The receiver sees it in a window with **Copy** (and **Open Link** when the text is a single web address); the notification names only the sender, not the text. Both sides keep it in the history. Needs version 1.0.9 or later on both computers. |
-| Reliability | Automatic retries after a dropped connection, resume from the partial `.part` file, SHA-256 verification of the finished file. |
+| Reliability | Automatic retries after a dropped connection, resume from the partial `.part` file, SHA-256 verification of the finished file. A verified transfer says **SHA-256 verified** on its card; **Copy SHA-256** in its right-click menu copies the digest. |
 | Control | Pause, resume and cancel a transfer; **Cancel Transfers** cancels everything active (the button appears when more than three transfers are active). Speed limit in MB/s (0 = unlimited), 1 to 10 concurrent transfers, 512 KB to 4 MB chunk size. |
 | History | Finished transfers and texts are stored in a local SQLite database and can be viewed (**Ctrl+H**), searched (also inside texts) and cleared. |
 
@@ -57,6 +57,7 @@
 | Appearance | Theme, language and accent color can be changed from the title bar or from Settings, where the choice is previewed live and reverts on Cancel. |
 | First run | A single welcome window asks for the device name and download folder. Closing it keeps the computer name and the Downloads folder. |
 | Single instance | Starting a second copy brings the running window to the front. |
+| File Explorer | **Add to Right-Click Menu** (Settings > General, off by default, current user only) adds **Send with TransferTCP** to the right-click menu of files and folders and TransferTCP to the **Send to** menu (for several items). It opens a window to pick one or more online devices. |
 | Updates | Daily update check, optional automatic install, server notices. See [Updates and notices](#updates-and-notices). |
 
 ## Installation
@@ -120,7 +121,7 @@ The configuration file is `config.json` in the per-user application folder (`%AP
 | Transfers | TCP, port 38520 by default (changeable in Settings). |
 | Discovery | UDP broadcast, port 38521; if it is busy the app falls back to 38522, then 38523. |
 | Encryption | After a JSON handshake that negotiates capabilities, the connection is upgraded to TLS 1.3 when both sides allow it. |
-| Trust | Each device presents a fingerprint, a SHA-256 hash of local hardware and OS identifiers. It is advertised during discovery and shown in the trust dialog. The first contact needs your approval; a device whose identity changes is flagged. When sending, TransferTCP also remembers a trusted device's TLS certificate from the first encrypted transfer. If a different certificate shows up later, it asks before sending (a reinstall or another Windows account on that PC changes it too), and it never sends to that device without encryption. |
+| Trust | Each device presents a fingerprint, a SHA-256 hash of local hardware and OS identifiers. It is advertised during discovery and shown in the incoming-transfer window. Over an encrypted connection the sender must also prove its identity with its own TLS certificate (mutual TLS); the receiver pins that certificate when you accept the device, so a copied fingerprint is never enough to send you files. The first contact needs your approval, and so does a device trusted with an earlier version the first time it proves its identity; a device whose identity or certificate changes, or that cannot prove a pinned identity, is always asked about with a warning. When sending, TransferTCP also remembers a trusted device's TLS certificate from the first encrypted transfer to the address it already knows for that device; this never turns on **Accept Without Asking** for files from that device. If a different certificate shows up later, it asks before sending (a reinstall or another Windows account on that PC changes it too), and it never sends to that device without encryption. |
 
 TLS uses a self-signed certificate generated on first run and no certificate authority, so protection rests on you approving the fingerprint the first time. Treat it as a tool for networks you trust. Turning encryption off in Settings sends data in plain TCP.
 

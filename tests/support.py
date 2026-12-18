@@ -25,6 +25,8 @@ import uuid
 from typing import Callable, Dict, List, Optional
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+if sys.platform == "win32":  # offscreen Qt gerçek yazı tiplerini görsün (yoksa yedek yazı tipiyle ölçüler şaşar)
+    os.environ.setdefault("QT_QPA_FONTDIR", os.path.join(os.environ.get("WINDIR", "C:\\Windows"), "Fonts"))
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -108,6 +110,16 @@ def _install_registry_guard() -> None:
 
 
 _install_registry_guard()
+
+
+def _redirect_send_to() -> None:
+    """"Gönder" menüsü kısayolu gerçek SendTo klasörüne yazılmaz/silinmez (sağ tık menüsü kayıtları zaten engelli)."""
+    from src.utils import shell_menu
+
+    shell_menu.SENDTO_OVERRIDE = os.path.join(SANDBOX_ROOT, "sendto")
+
+
+_redirect_send_to()
 
 
 # --------------------------------------------------------------------------- ses / dosya acma korumasi
@@ -456,13 +468,16 @@ class Loopback:
 class RawPeer:
     """TCPServer'a protokol duzeyinde konusan test istemcisi (eski/bozuk gondericileri taklit eder)."""
 
-    def __init__(self, port: int, *, name: str = "RawPeer", fingerprint: Optional[str] = None):
+    def __init__(self, port: int, *, name: str = "RawPeer", fingerprint: Optional[str] = None,
+                 source: Optional[str] = None):
+        """`source`: başka bir geri döngü adresinden bağlan (ör. "127.0.0.3": alıcı onu ayrı bir makine görür)."""
         from src.core.protocol import Protocol, MessageType
         self.Protocol = Protocol
         self.MessageType = MessageType
         self.name = name
         self.fingerprint = fingerprint or ("ab" * 32)
-        self.sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=10,
+                                             source_address=(source, 0) if source else None)
         self.sock.settimeout(10)
         self.ack_data: dict = {}
 
@@ -601,11 +616,13 @@ class FakeReceiver:
 
         def accept_tls(self, fingerprint: Optional[str], features=None, identity: Optional[tuple] = None) -> dict:
             """El sıkışmayı okur, şifreli oturumu kabul eden onayı (`fingerprint` kimliğiyle) gönderir ve TLS'e geçer.
-            Göndericinin el sıkışma verisini döndürür."""
+            Göndericinin el sıkışma verisini döndürür. Varsayılan özellikler: gönderim teklifi (offer) HARİÇ hepsi;
+            betikli alıcılar dosya başına bağlantı akışını sınar (teklif akışı gerçek sunucuyla sınanır)."""
             _msg_type, data = self.recv()
             self.send(self.Protocol.create_handshake_ack(
                 fingerprint, True, self.Protocol.PROTO_VERSION,
-                self.Protocol.LOCAL_FEATURES if features is None else features,
+                [f for f in self.Protocol.LOCAL_FEATURES if f != self.Protocol.FEATURE_OFFER]
+                if features is None else features,
             ))
             self.start_tls(identity)
             return data

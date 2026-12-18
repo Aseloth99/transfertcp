@@ -20,6 +20,7 @@ from .palette import is_dark
 from .trust_dialog import ask_confirm
 from .icons import menu_icon, trash_icon
 from .widgets.glyph_icons import glyph_color, glyph_icon
+from .widgets.plain_text import plain_tip
 
 _LIMIT = 100
 _SORT_ROLE = Qt.ItemDataRole.UserRole + 1
@@ -243,14 +244,14 @@ class HistoryDialog(ChromeDialog):
             file_cell.setData(_TEXT_ROLE, body)
             file_cell.setData(_ROW_ROLE, dict(item))
             tip = body if len(body) <= _TEXT_TIP_CHARS else body[:_TEXT_TIP_CHARS - 1] + "…"
-            file_cell.setToolTip(tip)
+            file_cell.setToolTip(plain_tip(tip))  # metin, dosya adı, hata: karşıdan gelir; HTML yorumlanmaz
         else:
-            file_cell.setToolTip(path or file_cell.text())
+            file_cell.setToolTip(plain_tip(path or file_cell.text()))
         self.table.setItem(row, COL_FILE, file_cell)
 
         device_cell = _SortItem(str(item.get("device_name") or ""))
         device_cell.setData(_SORT_ROLE, device_cell.text().lower())
-        device_cell.setToolTip(str(item.get("device_ip") or ""))
+        device_cell.setToolTip(plain_tip(str(item.get("device_ip") or "")))
         self.table.setItem(row, COL_DEVICE, device_cell)
 
         size = int(item.get("filesize") or 0)
@@ -267,7 +268,7 @@ class HistoryDialog(ChromeDialog):
             error = str(item.get("error_message") or "")
             if error:
                 detail = f"{detail} · {localize_error(error, lang)}"
-            size_cell.setToolTip(detail)
+            size_cell.setToolTip(plain_tip(detail))
         size_cell.setData(_SORT_ROLE, size)
         self.table.setItem(row, COL_SIZE, size_cell)
 

@@ -25,7 +25,7 @@
 ## Öne Çıkanlar
 
 - **Cihazları kendiliğinden bulur.** Aynı ağda TransferTCP çalıştıran bilgisayarlar cihaz listesinde görünür; istediğiniz cihazı IP adresiyle de ekleyebilirsiniz.
-- **Şifreli.** Aktarımlar TLS 1.3 üzerinden yapılır. Bir cihaz size ilk kez bir şey gönderdiğinde güvenip güvenmeyeceğinize siz karar verirsiniz.
+- **Şifreli ve karar sizde.** Aktarımlar TLS 1.3 üzerinden yapılır ve iki bilgisayar da kimliğini kanıtlar. Diske bir şey yazılmadan önce kimin hangi dosya ve klasörleri, ne boyutta gönderdiğini görürsünüz; güvendiğiniz cihazlar cihaz başına sormadan kabul edilebilir.
 - **Sağlam.** Kopan aktarım yeniden denenir ve yarım dosyadan devam eder. Alınan dosya SHA-256 ile doğrulanır; yarım kalan dosya asıl dosyanın yerine geçmez.
 - **Denetim sizde.** Aktarımı duraklatın, sürdürün, iptal edin; hız sınırı, aynı anda aktarım sayısı ve parça boyutu ayardır; bekleyenler "Sırada" olarak ayrı görünür.
 - **Klasörler dahil.** Dosyaları ya da klasörleri pencereye sürükleyin; klasör iç yapısıyla birlikte gider.
@@ -40,10 +40,10 @@
 | Özellik | Ayrıntı |
 |---|---|
 | Cihaz bulma | Yerel ağda UDP yayını; yanıt vermeyen cihazlar çevrimdışı işaretlenir. Favori (yıldız) ve IP adresi ile port girerek elle ekleme. |
-| Gönderme | Sürükle-bırak ya da **Dosya Seç** / **Klasör Seç**. Önce bir hedef seçilmelidir; çevrimiçi bir cihaz seçili değilken gönderme denetimleri pasiftir. |
-| Alma | Dosyalar seçtiğiniz indirme klasörüne gider. Aynı adlı dosyanın üzerine yalnızca **Aynı Adlı Dosyanın Üzerine Yaz** açıksa (varsayılan açık) atomik olarak yazılır; kapalıysa ya da hedef kilitliyse yeni dosya `ad (1).uzanti` adıyla kaydedilir. |
+| Gönderme | Sürükle-bırak ya da **Dosya Seç** / **Klasör Seç**. Önce bir hedef seçilmelidir; çevrimiçi bir cihaz seçili değilken gönderme denetimleri pasiftir. Birden çok cihaz seçerek (Ctrl+tık, Shift+tık, Ctrl+A) aynı dosya, klasör ya da metni hepsine birden gönderebilirsiniz. |
+| Alma | Her gönderim tek soru olarak gelir: gönderenin adı ve adresi, üst düzey dosya ve klasörler boyutlarıyla, toplam; kabul yalnızca bu dosyaları, bu adlarla içeri alır. Varsayılan düğme **Reddet**'tir ve hiçbir şey yazdırmaz; yanıtlanmayan soru 2 dakika sonra reddedilir. **Güvenilen Cihazlar** (Ayarlar > Güvenlik > **Yönet**) her cihaz için **Sormadan Kabul Et** ayarını (cihaz kimliğini kanıtladıktan sonra) tutar ve cihazı kaldırır. Dosyalar seçtiğiniz indirme klasörüne gider. Aynı adlı dosyanın üzerine yalnızca **Aynı Adlı Dosyanın Üzerine Yaz** açıksa (varsayılan açık) atomik olarak yazılır; kapalıysa ya da hedef kilitliyse yeni dosya `ad (1).uzanti` adıyla kaydedilir. |
 | Metin | **Metin Gönder** (bırakma alanındaki düğme, **Ctrl+T** ile **Dosya > Metin Gönder…** ya da cihazın sağ tık menüsü) en çok 100.000 karakter gönderir; bırakma alanına sürüklenen yazı ya da web bağlantısı pencereyi dolu açar. Alıcı metni **Kopyala** (metin tek bir web adresiyse **Bağlantıyı Aç** da) düğmeli bir pencerede görür; bildirimde metin değil yalnızca gönderen yazar. İki taraf da geçmişte tutar. İki bilgisayarda da 1.0.9 ya da üstü gerekir. |
-| Güvenilirlik | Bağlantı kopunca otomatik yeniden deneme, yarım `.part` dosyasından devam, biten dosyanın SHA-256 ile doğrulanması. |
+| Güvenilirlik | Bağlantı kopunca otomatik yeniden deneme, yarım `.part` dosyasından devam, biten dosyanın SHA-256 ile doğrulanması. Doğrulanan aktarımın kartında **SHA-256 doğrulandı** yazar; sağ tık menüsündeki **SHA-256'yı Kopyala** özeti kopyalar. |
 | Denetim | Aktarımı duraklatma, sürdürme, iptal etme; **Gönderimleri İptal Et** süren her şeyi iptal eder (düğme üçten fazla aktarım sürerken görünür). Hız sınırı MB/s (0 = sınırsız), aynı anda 1 ile 10 aktarım, 512 KB ile 4 MB parça boyutu. |
 | Geçmiş | Biten aktarımlar ve metinler yerel bir SQLite veritabanında saklanır; **Ctrl+H** ile görülür, aranır (metinlerin içinde de), istenince temizlenir. |
 
@@ -57,6 +57,7 @@
 | Görünüm | Tema, dil ve vurgu rengi başlık çubuğundan ya da Ayarlar'dan değiştirilir; Ayarlar'da seçim pencerede anında denenir, İptal edilirse eski görünüme dönülür. |
 | İlk açılış | Tek bir karşılama penceresi cihaz adını ve indirme klasörünü sorar. Pencereyi kapatırsanız bilgisayar adı ve İndirilenler klasörüyle devam edilir. |
 | Tek kopya | İkinci kez başlatmak, çalışan pencereyi öne getirir. |
+| Dosya Gezgini | **Sağ Tık Menüsüne Ekle** (Ayarlar > Genel, varsayılan kapalı, yalnızca geçerli kullanıcı) dosya ve klasörlerin sağ tık menüsüne **TransferTCP ile Gönder**, **Gönder** menüsüne (birden çok öğe için) TransferTCP ekler. Bir ya da birden çok çevrimiçi cihazı seçeceğiniz pencere açılır. |
 | Güncelleme | Günde bir güncelleme denetimi, isteğe bağlı otomatik kurulum, sunucu duyuruları. [Güncelleme ve duyurular](#güncelleme-ve-duyurular) bölümüne bakın. |
 
 ## Kurulum
@@ -120,7 +121,7 @@ Yapılandırma dosyası, kullanıcıya özel uygulama klasöründeki `config.jso
 | Aktarım | TCP, varsayılan port 38520 (Ayarlar'dan değiştirilebilir). |
 | Cihaz bulma | UDP yayını, port 38521; meşgulse sırayla 38522 ve 38523'e geçilir. |
 | Şifreleme | Yetenekleri anlaşan bir JSON el sıkışmasından sonra, iki taraf da izin veriyorsa bağlantı TLS 1.3'e yükseltilir. |
-| Güven | Her cihaz bir parmak izi sunar: yerel donanım ve işletim sistemi tanımlayıcılarının SHA-256 özeti. Cihaz bulma sırasında ağda duyurulur ve güven penceresinde gösterilir. İlk temas onayınızı ister; kimliği değişen cihaz uyarılır. Gönderirken TransferTCP, güvenilen cihazın TLS sertifikasını ilk şifreli aktarımda hatırlar. Sonra farklı bir sertifika görürse göndermeden önce sorar (o bilgisayarda yeniden kurulum ya da başka bir Windows hesabı da sertifikayı değiştirir) ve o cihaza hiçbir zaman şifresiz göndermez. |
+| Güven | Her cihaz bir parmak izi sunar: yerel donanım ve işletim sistemi tanımlayıcılarının SHA-256 özeti. Cihaz bulma sırasında ağda duyurulur ve gelen gönderim penceresinde gösterilir. Şifreli bağlantıda gönderen de kimliğini kendi TLS sertifikasıyla kanıtlar (karşılıklı TLS); alıcı cihazı kabul ettiğinizde bu sertifikayı sabitler, bu yüzden kopyalanan bir parmak izi size dosya göndermeye yetmez. İlk temas ve daha önceki bir sürümle güvenilmiş bir cihazın kimliğini ilk kez kanıtladığı gönderim onayınızı ister; kimliği ya da sertifikası değişen veya sabit kimliğini kanıtlayamayan cihaz her zaman uyarıyla sorulur. Gönderirken TransferTCP, güvenilen cihazın TLS sertifikasını, o cihaz için bildiği adrese yapılan ilk şifreli aktarımda hatırlar; bu, o cihazdan gelen dosyalar için **Sormadan Kabul Et**'i açmaz. Sonra farklı bir sertifika görürse göndermeden önce sorar (o bilgisayarda yeniden kurulum ya da başka bir Windows hesabı da sertifikayı değiştirir) ve o cihaza hiçbir zaman şifresiz göndermez. |
 
 TLS, ilk çalıştırmada üretilen kendinden imzalı bir sertifika kullanır ve bir sertifika otoritesi yoktur; koruma, parmak izini ilk seferde sizin onaylamanıza dayanır. Güvendiğiniz ağlar için bir araç olarak düşünün. Ayarlar'dan şifrelemeyi kapatırsanız veri düz TCP ile gider.
 

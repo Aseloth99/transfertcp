@@ -250,8 +250,9 @@ class ResolveTargetTest(unittest.TestCase):
         os.makedirs(self.base)
 
     def _inside(self, target: str) -> bool:
-        return os.path.commonpath([os.path.realpath(self.base), os.path.realpath(os.path.dirname(target))]) \
-            == os.path.realpath(self.base)
+        # realpath Windows'ta "\\\\?\\" önekli yol döndürebilir (ör. yalnız noktalardan oluşan klasör adı): önekisiz karşılaştır
+        real = filenames._plain_real
+        return os.path.commonpath([real(self.base), real(os.path.dirname(target))]) == real(self.base)
 
     def test_hostile_paths_never_escape_the_download_folder(self) -> None:
         hostile = [
@@ -285,6 +286,46 @@ class ResolveTargetTest(unittest.TestCase):
         if POSIX:  # Windows ana makinede "a:b" surucu belirtimi sayilir; Linux kurali yalnizca POSIX'te anlamli
             linux = filenames.resolve_target(self.base, "a:b/c.txt", "c.txt", "linux")
             self.assertEqual(os.path.relpath(linux, self.base).split(os.sep), ["a:b", "c.txt"])
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows uzun yol öneki")
+    def test_a_long_path_prefix_from_realpath_is_not_an_escape(self) -> None:
+        """Paralel gelen klasör dosyaları: üst klasör tam o sırada oluşturulurken realpath "\\\\?\\" önekli yol
+        döndürebilir (gerçek yarış, 1500 denemede ~1). Önekli yol "dışarıda" sayılıp dosya reddedilmemeli."""
+        real = os.path.realpath
+
+        def prefixed(path):
+            result = real(path)
+            return result if os.path.normcase(result) == os.path.normcase(real(self.base)) else "\\\\?\\" + result
+
+        with mock.patch.object(filenames.os.path, "realpath", prefixed):
+            target = filenames.resolve_target(self.base, "Tatil/alt/b.txt", "b.txt")
+        self.assertEqual(os.path.relpath(target, self.base).split(os.sep), ["Tatil", "alt", "b.txt"])
+
+    def test_concurrent_folder_creation_never_turns_into_an_escape(self) -> None:
+        """Gerçek yarış: bir iş parçacığı üst klasörü oluştururken diğeri alt klasördeki dosyanın hedefini çözer."""
+        import threading
+
+        wrong = []
+        for index in range(300):
+            name = f"Tatil şğ {index}"
+            gate = threading.Barrier(2)
+
+            def create():
+                gate.wait()
+                os.makedirs(os.path.join(self.base, name), exist_ok=True)
+
+            def resolve():
+                gate.wait()
+                target = filenames.resolve_target(self.base, f"{name}/alt/b.txt", "b.txt")
+                if os.path.relpath(target, self.base).split(os.sep) != [name, "alt", "b.txt"]:
+                    wrong.append(target)
+
+            threads = [threading.Thread(target=create), threading.Thread(target=resolve)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual(wrong, [])
 
     def test_empty_or_garbage_filename_gets_a_default_name(self) -> None:
         for name in ("", "   ", None, "/", "\\"):

@@ -1608,7 +1608,8 @@ class PinRequiredTests(CliTestCase):
                 mock.patch.object(cli, "_new_client", one_retry):
             code, lines = run_cli("send", path, "--to", self.target)
         self.assertEqual(code, 0, lines[-1])
-        self.assertEqual(len(calls), 2)
+        # teklif oturumu (kilitli liste: yeniden denendi) + yeniden denemesi + dosya oturumu: her biri doğrulanır
+        self.assertEqual(len(calls), 3)
         self.loop.settle()
         self.assertEqual(self.loop.list_downloads(), ["kilit.txt"])
 
@@ -1743,6 +1744,101 @@ class DiscoveryExtrasTests(CliTestCase):
 
 
 # --------------------------------------------------------------------------------------------- yardımcılar
+class OfferTests(CliTestCase):
+    """Gönderim teklifi: alıcı dosya listesini görür; kullanıcısı reddederse ya da yanıt vermezse hiçbir dosya gitmez."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.trust_pinned_self("Laptop")
+
+    def offering_receiver(self, answer: tuple, log: list, delay: float = 0.0):
+        """Teklifi bilen sahte alıcı: teklifi `log`a yazar, `delay` sn sonra `answer` = (kabul, gerekçe) döner."""
+        def handler(conn):
+            conn.accept_tls(self.local_fp, features=list(Protocol.LOCAL_FEATURES))
+            msg_type, data = conn.recv()
+            log.append((msg_type, data))
+            if msg_type != MessageType.OFFER:
+                return
+            time.sleep(delay)
+            conn.send(Protocol.create_offer_ack(data["offer_id"], answer[0], answer[1]))
+        return handler
+
+    def test_a_declined_offer_sends_nothing_and_says_so(self) -> None:
+        from src.core import admission
+
+        log: list = []
+        folder = fresh_dir("teklif")
+        write_file(os.path.join(folder, "Tatil", "a.jpg"), b"a" * 10)
+        write_file(os.path.join(folder, "Tatil", "b.jpg"), b"b" * 20)
+        loose = write_file(os.path.join(folder, "not.txt"), b"n" * 5)
+        with FakeReceiver(self.offering_receiver((False, admission.DECLINED_TEXT), log, delay=1.4)) as fake:
+            code, lines = run_cli("send", os.path.join(folder, "Tatil"), loose, "--to", f"127.0.0.1:{fake.port}")
+            connections = fake.connections
+        self.assertEqual((code, lines[-1]["error"]["code"]), (1, "declined_by_receiver"), lines[-1])
+        self.assertEqual(lines[-1]["error"]["message"], "The receiver declined the transfer.")
+        self.assertEqual(connections, 1, "only the offer: no file connection")
+        self.assertEqual([f["status"] for f in lines[-1]["files"]], ["failed"] * 3)
+        self.assertEqual({f["error_code"] for f in lines[-1]["files"]}, {"declined_by_receiver"})
+        offer = log[0][1]
+        self.assertEqual(log[0][0], MessageType.OFFER)
+        self.assertEqual((offer["total_files"], offer["total_bytes"]), (3, 35), "one question for the whole send")
+        self.assertEqual(sorted((i["name"], i["files"], i["folder"]) for i in offer["items"]),
+                         [("Tatil", 2, True), ("not.txt", 1, False)])
+        waiting = progress(lines, "waiting_for_receiver")
+        self.assertEqual(len(waiting), 1, "the wait for the receiver's user is reported once")
+        self.assertEqual(waiting[0]["files"], 3)
+
+    def test_no_answer_and_unknown_reasons(self) -> None:
+        from src.core import admission
+
+        for reason, expected in ((admission.TIMEOUT_TEXT, "no_answer_from_receiver"),
+                                 ("<b>Kendi metnim</b>", "declined_by_receiver")):
+            with self.subTest(reason=reason):
+                log: list = []
+                path = write_file(os.path.join(fresh_dir(), "a.txt"), b"a")
+                with FakeReceiver(self.offering_receiver((False, reason), log)) as fake:
+                    code, lines = run_cli("send", path, "--to", f"127.0.0.1:{fake.port}")
+                self.assertEqual((code, lines[-1]["error"]["code"]), (1, expected))
+                self.assertNotIn("Kendi metnim", json.dumps(lines[-1], ensure_ascii=False),
+                                 "the receiver's own words never reach the result")
+                self.assertEqual(progress(lines, "waiting_for_receiver"), [], "a quick answer is not a wait")
+
+    def test_an_accepted_offer_carries_its_id_to_every_file(self) -> None:
+        loop = Loopback(accept_anyone=False)
+        self.encrypt(loop)
+        loop.start()
+        self.addCleanup(loop.stop)
+        crypto.trust_device(self.local_fp, "Laptop", "127.0.0.1", cert_sha256=self.own_cert(), auto_accept=True)
+        asked: list = []
+        loop.server.on_device_approval = asked.append
+        seen: list = []
+        real = Protocol.create_file_info
+
+        def spy(*args, **kwargs):
+            seen.append(kwargs.get("offer_id"))
+            return real(*args, **kwargs)
+
+        folder = fresh_dir("kabul")
+        write_file(os.path.join(folder, "K", "1.txt"), b"1")
+        write_file(os.path.join(folder, "K", "2.txt"), b"22")
+        with mock.patch.object(Protocol, "create_file_info", side_effect=spy):
+            code, lines = run_cli("send", os.path.join(folder, "K"), "--to", f"127.0.0.1:{loop.server.port}")
+        self.assertEqual(code, 0, lines[-1])
+        self.assertEqual(asked, [], "a trusted device with auto-accept is not asked")
+        self.assertEqual(len(seen), 2)
+        self.assertTrue(seen[0] and seen[0] == seen[1], "both files belong to the accepted offer")
+        loop.settle()
+        self.assertEqual(loop.list_downloads(), ["K/1.txt", "K/2.txt"])
+
+    def test_devices_shows_auto_accept(self) -> None:
+        crypto.trust_device(OTHER_FP, "Sorar", "127.0.0.5", auto_accept=False)
+        code, lines = run_cli("devices", "--wait", "0")
+        self.assertEqual(code, 0)
+        rows = {row["name"]: row for row in lines[-1]["devices"]}
+        self.assertIs(rows["Laptop"]["auto_accept"], True, "old and new records accept without asking by default")
+        self.assertIs(rows["Sorar"]["auto_accept"], False)
+
+
 class FolderPathsTests(unittest.TestCase):
     def test_folder_relative_paths_start_with_the_folder_name(self) -> None:
         from src.utils.helpers import folder_relative_paths

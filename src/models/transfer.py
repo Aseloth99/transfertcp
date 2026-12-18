@@ -78,6 +78,11 @@ class Transfer:
         self.identity_pinned_now: bool = False  # bu gönderimde (herhangi bir denemede) sertifika ilk kez sabitlendi
         self.session: dict = {}  # açık oturum (soket; kesmede bloke iş parçacığını çözmek için) ve kimlik bilgisi
         self.cancelled_by: Optional[str] = None  # "receiver": alıcı iptal etti
+        # Toplu gönderim: dosya listesi (teklif) alıcıda, kullanıcısının kabulü bekleniyor (kartta yazar)
+        self.awaiting_acceptance: bool = False
+        self.offer_id: Optional[str] = None  # alıcının kabul ettiği teklif (dosya bilgisinde gider)
+        # İki uçtaki SHA-256 özeti karşılaştırıldı ve aynı (kartta "SHA-256 doğrulandı")
+        self.integrity_verified: bool = False
         # Gönderim başarısız olduysa son hatanın özeti (client.SendFailure: tür, metin; geri izleme tutulmaz)
         self.failure: Optional[Any] = None
         self._status_lock = threading.Lock()

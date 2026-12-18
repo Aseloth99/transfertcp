@@ -52,6 +52,14 @@ _EXACT_EN: dict[str, str] = {
         "This device was verified over an encrypted connection; nothing was sent because encryption is off.",
     "Sertifikası değişen cihaza gönderilmedi.": "Nothing was sent to the device whose certificate changed.",
     "El sıkışma yanıtı alınamadı": "No handshake response received",
+    # kabul kapısı (core.admission) ve gönderim teklifi
+    "Alıcı gönderimi kabul etmedi.": "The receiver declined the transfer.",
+    "Alıcı gönderime yanıt vermedi.": "The receiver did not answer the transfer request.",
+    "Dosya alıcının kabul ettiği gönderimde yok.": "The file is not part of the transfer the receiver accepted.",
+    "Dosyanın hedef yolu indirme klasörünün dışına çıkıyor.": "The file's destination path leads outside the download folder.",
+    "Geçersiz gönderim teklifi.": "Invalid transfer request.",
+    "Gönderim teklifine yanıt alınamadı": "No answer to the transfer request",
+    "Geçersiz gönderim teklifi yanıtı": "Invalid answer to the transfer request",
     "Geçersiz el sıkışma yanıtı": "Invalid handshake response",
     "Dosya bilgisi yanıtı alınamadı (zaman aşımı veya bağlantı kapandı)":
         "No file information response (timed out or the connection closed)",

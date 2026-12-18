@@ -4,6 +4,7 @@ Eskiden gönderici yuvası (aynı anda en fazla N gönderim) dolu olduğu için 
 transferler 0 B'de "Bekliyor..." gösteriyordu; kullanıcı bunu takılma sanıyordu. Burada
 durumlar ayrılır:
 
+* ``awaiting``  — gönderim teklifi alıcıda: kullanıcısı kabul edene kadar hiçbir dosya gitmez
 * ``queued``    — sırada: başka gönderimler bitince başlayacak (üst sınır belirtilir)
 * ``retrying``  — bağlantı koptu, yeniden deneniyor (deneme no ile)
 * ``connecting``— bağlantı kuruluyor / alıcı onayı bekleniyor
@@ -18,6 +19,7 @@ from typing import Optional, Tuple
 from ..models.transfer import TransferStatus
 from .locales import t
 
+AWAITING = "awaiting"
 QUEUED = "queued"
 RETRYING = "retrying"
 CONNECTING = "connecting"
@@ -28,6 +30,9 @@ OTHER = "other"
 def wait_state(transfer) -> str:
     """Transferin bekleme türünü döndürür (bkz. modül açıklaması)."""
     status = getattr(transfer, "status", None)
+    if getattr(transfer, "awaiting_acceptance", False) and status in (TransferStatus.PENDING,
+                                                                     TransferStatus.CONNECTING):
+        return AWAITING
     if status == TransferStatus.CONNECTING:
         if int(getattr(transfer, "retry_attempt", 0) or 0) > 0:
             return RETRYING
@@ -57,6 +62,8 @@ def wait_labels(transfer, lang: Optional[str] = None) -> Optional[Tuple[Optional
     ``"warn"`` (turuncu), ``"muted"`` (gri).
     """
     state = wait_state(transfer)
+    if state == AWAITING:
+        return None, t("status_awaiting_receiver", lang), "muted"
     if state == QUEUED:
         return None, queued_text(getattr(transfer, "queue_limit", 0), lang), "muted"
     if state == RETRYING:

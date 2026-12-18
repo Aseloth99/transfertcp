@@ -19,6 +19,7 @@ from .widgets.card_list import CardListWidget
 from .widgets.elided_label import ElidedLabel
 from .widgets.glyph_icons import glyph_color, glyph_icon
 from .widgets.tone import set_tone
+from .widgets.plain_text import plain_label, plain_tip
 from .widgets.smooth_progress import SmoothProgressBar
 
 
@@ -163,12 +164,12 @@ class TransferItemWidget(QWidget):
         bar_layout.addWidget(self.percent_label)
 
         # Alt satır: bilgi (sol) ve hız / kalan süre (sağ)
-        self.info_label = QLabel()
+        self.info_label = plain_label(QLabel())  # cihaz adı / hata gerekçesi karşıdan gelebilir
         info_font = QFont()
         info_font.setPointSize(8)
         self.info_label.setFont(info_font)
         set_tone(self.info_label, "body")
-        self.speed_label = QLabel()
+        self.speed_label = plain_label(QLabel())
         self.speed_label.setFont(info_font)
         set_tone(self.speed_label, "muted")
         info_layout = QHBoxLayout()
@@ -252,7 +253,11 @@ class TransferItemWidget(QWidget):
         
         lang = self.lang
         if transfer.status == TransferStatus.COMPLETED:
-            self.info_label.setText(t("transfer_info_completed", lang).format(device=device_text))
+            verified = bool(getattr(transfer, "integrity_verified", False) and transfer.checksum)
+            key = "transfer_info_verified" if verified else "transfer_info_completed"
+            self.info_label.setText(t(key, lang).format(device=device_text))
+            self.info_label.setToolTip(plain_tip(t("integrity_tooltip", lang).format(hash=transfer.checksum))
+                                       if verified else "")
             set_tone(self.info_label, "ok")
             elapsed = transfer.elapsed_time
             size_str = format_bytes(transfer.filesize)
@@ -472,6 +477,7 @@ class TransferListWidget(QWidget):
     cancel_all_requested = pyqtSignal()
     clear_requested = pyqtSignal()
     retry_transfer = pyqtSignal(str)  # sağ tık "Tekrar Dene": başarısız / iptal edilen gönderim yeniden gönderilir
+    checksum_copied = pyqtSignal()  # sağ tık "SHA-256'yı Kopyala": pencere "Kopyalandı" der
 
     # Biten kart bu kadar yerinde kalır (kullanıcı tamamlandığını görsün), sonra bitenlerin arasına iner
     REGROUP_DELAY_MS = 1500
@@ -569,7 +575,7 @@ class TransferListWidget(QWidget):
                 - sum(w.sizeHint().width() for w in others) - layout.spacing() * len(others))
         fits = self.stats_label.fontMetrics().horizontalAdvance(full) <= room
         self.stats_label.setText(full if fits else compact)
-        self.stats_label.setToolTip("" if fits else full)
+        self.stats_label.setToolTip("" if fits else plain_tip(full))
 
     def resizeEvent(self, event):  # noqa: N802
         super().resizeEvent(event)
@@ -701,6 +707,10 @@ class TransferListWidget(QWidget):
             action.setEnabled(exists)
             if done and not exists:
                 action.setToolTip(t("history_file_missing", lang))
+        copy_hash = menu.addAction(menu_icon("copy"), t("copy_sha256", lang))
+        checksum = str(transfer.checksum or "") if done else ""
+        copy_hash.setEnabled(bool(checksum))
+        copy_hash.triggered.connect(lambda *_: self._copy_checksum(checksum))
         menu.addSeparator()
 
         retry = menu.addAction(menu_icon("update"), t("retry", lang))
@@ -708,7 +718,7 @@ class TransferListWidget(QWidget):
             reason = self.retry_block(transfer)
             retry.setEnabled(not reason)
             if reason:
-                retry.setToolTip(reason)
+                retry.setToolTip(plain_tip(reason))
         else:
             retry.setEnabled(False)
         retry.triggered.connect(lambda *_: self.retry_transfer.emit(transfer_id))
@@ -716,6 +726,11 @@ class TransferListWidget(QWidget):
         remove.setEnabled(not transfer.is_active)
         remove.triggered.connect(lambda *_: self.remove_transfer(transfer_id))
         return menu
+
+    def _copy_checksum(self, checksum: str) -> None:
+        if checksum:
+            QApplication.clipboard().setText(checksum)
+            self.checksum_copied.emit()
 
     def _on_cancel_all_clicked(self):
         """Cancel all active transfers"""

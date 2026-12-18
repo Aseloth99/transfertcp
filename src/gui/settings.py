@@ -311,6 +311,14 @@ class SettingsDialog(ChromeDialog):
         self.sounds_check = QCheckBox(t("play_sounds", self.lang))
         notif_group.add(CheckRow(self.sounds_check, t("play_sounds_desc", self.lang)))
         layout.addWidget(notif_group)
+
+        # Dosya Gezgini: sağ tık "TransferTCP ile Gönder" + "Gönder" menüsü (yalnızca Windows'ta)
+        from ..utils import shell_menu
+        self.shell_menu_check = QCheckBox(t("shell_menu", self.lang))
+        self.shell_group = SettingGroup(t("group_explorer", self.lang))
+        self.shell_group.add(CheckRow(self.shell_menu_check, t("shell_menu_desc", self.lang)))
+        self.shell_group.setVisible(shell_menu.supported())
+        layout.addWidget(self.shell_group)
         layout.addStretch(1)
         return page
 
@@ -408,10 +416,18 @@ class SettingsDialog(ChromeDialog):
         fingerprint_row = identity.add(self._row("idcard", t("your_fingerprint", self.lang).rstrip(": "), " "))
         self.fingerprint_label = fingerprint_row.lbl_desc
         self.fingerprint_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.clear_trusted_btn = self._button(t("clear_trusted", self.lang))
+        self.manage_trusted_btn = self._button(t("trusted_manage", self.lang))
+        self.manage_trusted_btn.clicked.connect(self._open_trusted_devices)
+        self.clear_trusted_btn = self._button()
+        self.clear_trusted_btn.setIcon(trash_icon(glyph_color(is_dark(), "muted")))  # nötr; kırmızı onay kutusunda
+        self.clear_trusted_btn.setIconSize(QSize(18, 18))
+        self.clear_trusted_btn.setFixedSize(self._FIELD_H, self._FIELD_H)
+        self.clear_trusted_btn.setToolTip(t("clear_trusted", self.lang))
+        self.clear_trusted_btn.setAccessibleName(t("clear_trusted", self.lang))
         self.clear_trusted_btn.clicked.connect(self._clear_trusted_devices)
         trusted_row = identity.add(self._row("shield_check", t("trusted_devices_title", self.lang), " ",
-                                             self.clear_trusted_btn))
+                                             self.manage_trusted_btn))
+        trusted_row.add_control(self.clear_trusted_btn)
         self.trusted_label = trusted_row.lbl_desc
         layout.addWidget(identity)
         layout.addStretch(1)
@@ -574,6 +590,7 @@ class SettingsDialog(ChromeDialog):
         self.hero.set_app_icon(icon)
         self.history_btn.setIcon(history_icon(glyph_color(is_dark(), "muted")))
         self.clear_history_btn.setIcon(trash_icon(glyph_color(is_dark(), "muted")))
+        self.clear_trusted_btn.setIcon(trash_icon(glyph_color(is_dark(), "muted")))
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
@@ -598,6 +615,8 @@ class SettingsDialog(ChromeDialog):
 
         from ..utils.startup import is_in_startup
         self.auto_start_check.setChecked(is_in_startup())
+        self._shell_menu_loaded = self._shell_menu_state()
+        self.shell_menu_check.setChecked(self._shell_menu_loaded)
         self._fill_form(self.config.get)
         self._show_update_status()
         self._refresh_security_labels()
@@ -662,6 +681,8 @@ class SettingsDialog(ChromeDialog):
         else:
             remove_from_startup()
             self.config.set("general", "auto_start", False)
+
+        self._apply_shell_menu(lang=self.language_combo.currentData() or self.lang)
 
         self.config.set("general", "start_minimized", self.start_minimized_check.isChecked())
         self.config.set("general", "notifications_enabled", self.notifications_check.isChecked())
@@ -825,6 +846,47 @@ class SettingsDialog(ChromeDialog):
     def _on_auto_start_changed(self, state):
         pass
 
+    @staticmethod
+    def _shell_menu():
+        from ..utils.shell_menu import ShellMenu
+        return ShellMenu()
+
+    def _shell_menu_state(self) -> bool:
+        from ..utils import shell_menu
+        if not shell_menu.supported():
+            return False
+        try:
+            return self._shell_menu().is_enabled()
+        except Exception:
+            return False
+
+    def _apply_shell_menu(self, lang: str) -> None:
+        """Sağ tık menüsü kutusu değiştiyse kayıtları yazar/siler (değişmediyse dokunmaz; dil değiştiyse yazı
+        uygulama dili kaydedilince yenilenir, bkz. app). Yazılamazsa uyarır ve kutu eski hâline döner."""
+        from ..utils import shell_menu
+        wanted = self.shell_menu_check.isChecked()
+        if not shell_menu.supported() or wanted == getattr(self, "_shell_menu_loaded", False):
+            return
+        menu = self._shell_menu()
+        lang = get_active_language(lang)
+        ok = menu.enable(t("shell_menu_verb", lang)) if wanted else menu.disable()
+        if ok:
+            self._shell_menu_loaded = wanted
+            self.config.set("general", "shell_menu", wanted)
+            return
+        MessageBox.warning(self, t("warning", self.lang), t("shell_menu_failed", self.lang))
+        self.shell_menu_check.setChecked(not wanted)
+
+    def _open_trusted_devices(self):
+        from .trusted_devices_dialog import TrustedDevicesDialog
+        dialog = TrustedDevicesDialog(self, self.lang, on_forget=self.forget_device)
+        dialog.exec()
+        dialog.deleteLater()
+        self._refresh_security_labels()
+
+    # Uygulama bağlar: güvenilenlerden çıkarılan cihazın kabul edilmiş gönderim izinleri de düşer
+    forget_device = None
+
     def _refresh_security_labels(self):
         from ..core.crypto import format_fingerprint, get_local_fingerprint, list_trusted_devices
         try:
@@ -838,6 +900,7 @@ class SettingsDialog(ChromeDialog):
     def _clear_trusted_devices(self):
         from .trust_dialog import ask_confirm
         from ..core.crypto import clear_trusted_devices
+        from ..core.crypto import list_trusted_devices
         if not ask_confirm(
             self,
             t("clear_trusted", self.lang),
@@ -846,7 +909,11 @@ class SettingsDialog(ChromeDialog):
             t("no", self.lang),
         ):
             return
+        fingerprints = [str(d.get("fingerprint") or "") for d in list_trusted_devices()]
         clear_trusted_devices()
+        if self.forget_device is not None:
+            for fingerprint in fingerprints:
+                self.forget_device(fingerprint)
         self._refresh_security_labels()  # sonuç satır içi: "0 güvenilen cihaz"
 
     def _open_history(self):

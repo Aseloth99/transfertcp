@@ -100,12 +100,12 @@ class LocalizeErrorTest(unittest.TestCase):
     def test_all_fixed_core_messages_have_an_english_translation(self):
         """Çekirdeğe yeni bir sabit hata metni eklenirse buraya da karşılığı eklenmeli."""
         literals = (
-            _user_facing_literals(SRC / "core" / "client.py", {"_user_error"})
+            _user_facing_literals(SRC / "core" / "client.py", {"_user_error", "send_offer"})
             + _user_facing_literals(
                 SRC / "core" / "server.py",
                 {"_format_receiver_error", "_validate_file_info", "_claim_part"},
             )
-            + _user_facing_literals(SRC / "core" / "protocol.py", {"validate_text_message"})
+            + _user_facing_literals(SRC / "core" / "protocol.py", {"validate_text_message", "validate_offer"})
             + _user_facing_literals(SRC / "utils" / "update_policy.py", {"validate_update_url", "normalize_checksum"})
             + _user_facing_literals(SRC / "utils" / "update_installer.py", {"download_update"})
         )
@@ -116,6 +116,14 @@ class LocalizeErrorTest(unittest.TestCase):
             and "{" not in text
         ]
         self.assertEqual(missing, [], "bu metinlerin error_text.py'de İngilizce karşılığı yok")
+
+    def test_admission_reasons_have_an_english_translation(self):
+        """Alıcının kabul kapısı gerekçeleri göndericide gösterilir (dil göndericininki)."""
+        from src.core import admission
+
+        for text in (admission.DECLINED_TEXT, admission.TIMEOUT_TEXT, admission.OUTSIDE_OFFER_TEXT,
+                     admission.TARGET_ESCAPE_TEXT):
+            self.assertNotEqual(localize_error(text, "en"), text, text)
 
 
 if __name__ == "__main__":

@@ -790,7 +790,8 @@ class MenuIconTableTest(_QtCase):
 
 
 # Aktarım kartının sağ tık menüsü: sıra, duruma göre açık/pasif satırlar, kartın düğmeleriyle aynı yollar
-TRANSFER_MENU = ["Duraklat", "İptal", "", "Dosyayı Aç", "Klasörde Göster", "", "Tekrar Dene", "Listeden Kaldır"]
+TRANSFER_MENU = ["Duraklat", "İptal", "", "Dosyayı Aç", "Klasörde Göster", "SHA-256'yı Kopyala", "", "Tekrar Dene",
+                 "Listeden Kaldır"]
 
 
 def _menu_rows(menu) -> list:
@@ -861,30 +862,32 @@ class TransferCardMenuTest(_QtCase):
         self.assertEqual(_menu_rows(menu), TRANSFER_MENU)
         self.assertTrue(menu.toolTipsVisible())
         icons = [a.icon() for a in menu.actions() if not a.isSeparator()]
-        for icon, name in zip(icons, ("pause", "exit", "file", "folder", "update", "trash")):
+        for icon, name in zip(icons, ("pause", "exit", "file", "folder", "copy", "update", "trash")):
             self.assertTrue(_same_icon(icon, menu_icon(name)), name)
         paused = self._menu(self._add(S.PAUSED))
         self.assertEqual(_menu_rows(paused)[0], "Sürdür", "tek satır, etiket duruma göre")
         self.assertTrue(_same_icon(paused.actions()[0].icon(), menu_icon("play")))
         self.list.lang = "en"
         self.assertEqual(_menu_rows(self._menu(self._add(S.PAUSED))),
-                         ["Resume", "Cancel", "", "Open File", "Show in Folder", "", "Try Again", "Remove from List"])
+                         ["Resume", "Cancel", "", "Open File", "Show in Folder", "Copy SHA-256", "", "Try Again",
+                          "Remove from List"])
 
     def test_entries_are_enabled_only_when_they_make_sense(self) -> None:
         from src.models.transfer import TransferStatus as S
 
-        #                       Duraklat İptal  Aç     Göster Tekrar Kaldır
-        cases = {S.PENDING:      [False, True, False, False, False, False],
-                 S.CONNECTING:   [False, True, False, False, False, False],
-                 S.TRANSFERRING: [True, True, False, False, False, False],
-                 S.PAUSED:       [True, True, False, False, False, False],
-                 S.COMPLETED:    [False, False, True, True, False, True],
-                 S.FAILED:       [False, False, False, False, True, True],
-                 S.CANCELLED:    [False, False, False, False, True, True]}
+        # SHA-256'yı Kopyala yalnızca özeti olan tamamlanmış aktarımda açık (burada özet yok: hep pasif)
+        #                       Duraklat İptal  Aç     Göster SHA    Tekrar Kaldır
+        cases = {S.PENDING:      [False, True, False, False, False, False, False],
+                 S.CONNECTING:   [False, True, False, False, False, False, False],
+                 S.TRANSFERRING: [True, True, False, False, False, False, False],
+                 S.PAUSED:       [True, True, False, False, False, False, False],
+                 S.COMPLETED:    [False, False, True, True, False, False, True],
+                 S.FAILED:       [False, False, False, False, False, True, True],
+                 S.CANCELLED:    [False, False, False, False, False, True, True]}
         for status, expected in cases.items():
             self.assertEqual(_enabled(self._menu(self._add(status))), expected, status)
         missing = self._menu(self._add(S.COMPLETED, path=self.missing))
-        self.assertEqual(_enabled(missing), [False, False, False, False, False, True], "dosya yerinde değil")
+        self.assertEqual(_enabled(missing), [False, False, False, False, False, False, True], "dosya yerinde değil")
         self.assertEqual(self._act(missing, "Klasörde Göster").toolTip(), "Dosya artık bu konumda değil")
 
     def test_retry_is_offered_only_for_a_send_that_can_go_again(self) -> None:
@@ -948,7 +951,7 @@ class TransferCardMenuTest(_QtCase):
         with mock.patch.object(QMenu, "exec", fake_exec):
             QApplication.sendEvent(card, QContextMenuEvent(QContextMenuEvent.Reason.Mouse, QPoint(30, 20), where))
             lw.customContextMenuRequested.emit(QPoint(2, lw.viewport().height() - 2))  # kartsız boşluk: menü yok
-        self.assertEqual(opened, [([False, False, True, True, False, True], where)])
+        self.assertEqual(opened, [([False, False, True, True, False, False, True], where)])
         self.assertIs(lw.currentItem(), self.list.transfers[second][0], "sağ tık seçimi değiştirmez")
 
     def test_disabled_rows_are_greyed_text_and_icon(self) -> None:

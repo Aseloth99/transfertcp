@@ -3,6 +3,9 @@
 from sys import argv, exit
 import sys
 import os
+
+# Başlatıldığı klasör (main() kendi klasörüne geçmeden önce): "--send" ile verilen göreli yollar buna göre çözülür
+_LAUNCH_CWD = os.getcwd()
 from os.path import exists
 
 # Komut satırı (--cli; betikler ve yapay zekâ ajanları için): pencere, tepsi, tek kopya kilidi, Katılımsız kurulum ve
@@ -54,16 +57,71 @@ def _set_app_id():
             pass
 
 
-def _try_raise_existing(socket_name: str) -> bool:
+def _try_raise_existing(socket_name: str, message: bytes = b"raise") -> bool:
+    """Çalışan kopyaya ileti (bkz. utils/instance_ipc): pencereyi öne getir ya da Gezgin'den gelen yolları gönder."""
     from PyQt6.QtNetwork import QLocalSocket
+    from src.utils import instance_ipc
     sock = QLocalSocket()
     sock.connectToServer(socket_name)
     if sock.waitForConnected(300):
-        sock.write(b"raise")
-        sock.waitForBytesWritten(300)
+        # Kanalı dinleyen süreç bu kullanıcının değilse (ad başka bir kullanıcı tarafından önceden alınmış) hiçbir şey
+        # gönderilmez: Gezgin'den gelen yollar ona gitmesin
+        if not instance_ipc.pipe_server_is_ours(int(sock.socketDescriptor())):
+            sock.abort()
+            try:
+                from src.utils.logger import get_logger
+                get_logger().warning("Tek kopya kanalı başka bir kullanıcıya ait; iletilmedi")
+            except Exception:  # noqa: BLE001
+                pass
+            return False
+        # Yollar taşıyan ileti çalışan kopya okuyana kadar yazılmış sayılmaz: kapatmadan önce yeterince beklenir
+        patience = 5000 if message != b"raise" else 300
+        sock.write(message)
+        sock.waitForBytesWritten(patience)
         sock.disconnectFromServer()
+        if sock.state() != QLocalSocket.LocalSocketState.UnconnectedState:
+            sock.waitForDisconnected(patience)
         return True
     return False
+
+
+def serve_instance_connection(conn, transfer_app) -> None:
+    """Çalışan kopyaya gelen yerel bağlantı: pencere hemen öne gelir; ileti bağlantı kapanınca okunur ve "send"
+    ise cihaz seçme penceresi açılır (bkz. utils/instance_ipc)."""
+    from src.utils import instance_ipc
+    buffer = bytearray()
+
+    def _read():
+        buffer.extend(bytes(conn.readAll()))
+        if len(buffer) > instance_ipc.MAX_MESSAGE:
+            conn.abort()
+
+    done = []
+
+    def _finished():
+        if done:
+            return
+        done.append(True)
+        _read()
+        kind, paths = instance_ipc.parse(bytes(buffer))
+        conn.deleteLater()
+        if kind == "send":
+            transfer_app.open_send_picker(paths)
+
+    conn.readyRead.connect(_read)
+    conn.disconnected.connect(_finished)
+    transfer_app._show_window()
+    from PyQt6.QtNetwork import QLocalSocket
+    if conn.state() == QLocalSocket.LocalSocketState.UnconnectedState:
+        _finished()  # gönderen iletisini yazıp bağlantıyı biz bağlanmadan kapattı
+
+
+def _instance_message(args) -> bytes:
+    """`--send <yol>...` ile başlatıldıysa yolları taşıyan ileti, değilse "raise"."""
+    from src.utils.instance_ipc import RAISE, encode_send
+    from src.utils.shell_menu import send_paths
+    paths = send_paths(list(args), base=_LAUNCH_CWD)
+    return encode_send(paths) if paths else RAISE
 
 
 def _wait_for_previous_instance() -> None:
@@ -138,7 +196,12 @@ def _tektik():
         from src.utils.paths import get_asset_path
         return tektik.qt_ui(MessageBox, "TransferTCP", get_asset_path("icons", "app_icon.png"))
 
-    return tektik.handle(sys.argv, "TransferTCP", __version__, "TransferTCP.App", ui)
+    def cleanup():
+        # "--kaldir": Gezgin'deki "TransferTCP ile Gönder" öğesi ve Gönder menüsü kısayolu da silinir
+        from src.utils.shell_menu import ShellMenu
+        ShellMenu().disable()
+
+    return tektik.handle(sys.argv, "TransferTCP", __version__, "TransferTCP.App", ui, cleanup=cleanup)
 
 
 def main():
@@ -161,7 +224,7 @@ def main():
     if tektik_code is not None:
         return tektik_code
 
-    from PyQt6.QtCore import Qt, QLockFile
+    from PyQt6.QtCore import Qt, QLockFile, QTimer
     from PyQt6.QtNetwork import QLocalServer
     import tempfile
 
@@ -169,13 +232,14 @@ def main():
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough
     )
 
-    SOCKET_NAME = "TransferTCP.SingleInstanceServer"
+    from src.utils.instance_ipc import socket_name
+    SOCKET_NAME = socket_name()  # kullanıcıya / oturuma özgü (başka kullanıcı aynı adı dinleyip yolları alamasın)
     LOCK_NAME = "TransferTCP.single.lock"
     lock_path = os.path.join(tempfile.gettempdir(), LOCK_NAME)
     lock = QLockFile(lock_path)
     lock.setStaleLockTime(10000)
     if not _acquire_lock(lock, Application._is_update_restart(argv)):
-        if _try_raise_existing(SOCKET_NAME):
+        if _try_raise_existing(SOCKET_NAME, _instance_message(argv)):
             return 0
         try:
             if os.path.exists(lock_path):
@@ -216,7 +280,10 @@ def main():
     # Single instance local server
     QLocalServer.removeServer(SOCKET_NAME)
     server = QLocalServer()
-    server.listen(SOCKET_NAME)
+    server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)  # yalnızca bu kullanıcı bağlanabilir
+    if not server.listen(SOCKET_NAME):
+        from src.utils.logger import get_logger
+        get_logger().warning(f"Tek kopya soketi dinlenemedi ({server.errorString()}); ikinci başlatma iletileri alınmaz")
 
     # Create and start application
     transfer_app = Application()
@@ -224,14 +291,17 @@ def main():
     def _on_incoming_connection():
         conn = server.nextPendingConnection()
         if conn:
-            conn.disconnected.connect(conn.deleteLater)
-            conn.readyRead.connect(lambda: transfer_app._show_window())
-            transfer_app._show_window()
+            serve_instance_connection(conn, transfer_app)
 
     server.newConnection.connect(_on_incoming_connection)
 
     _install_shutdown_hook(app, transfer_app)
     transfer_app.start()
+    # Gezgin'den "TransferTCP ile Gönder" ile açıldı (çalışan kopya yoktu): pencere hazır olunca cihaz seçimi
+    from src.utils.shell_menu import send_paths
+    launch_paths = send_paths(list(argv), base=_LAUNCH_CWD)
+    if launch_paths:
+        QTimer.singleShot(600, lambda: transfer_app.open_send_picker(launch_paths))
 
     # Run event loop
     try:

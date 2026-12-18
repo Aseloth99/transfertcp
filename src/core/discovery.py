@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 from ..models.device import Device
 from .netio import open_discovery_socket
 from .protocol import Protocol, MessageType
+from ..utils.filenames import clean_display_name
 from ..utils.logger import get_logger
 from ..utils.config import get_config
 from ..utils import netif
@@ -344,11 +345,10 @@ class NetworkDiscovery:
         return value if 1 <= value <= 65535 else None
 
     def _clean_text(self, value, default: str = 'Unknown') -> str:
-        """Ağdan gelen ad/hostname: yalnızca metin, kontrol karakterleri atılır, uzunluk sınırlı."""
-        if not isinstance(value, str):
-            return default
-        cleaned = ''.join(ch for ch in value if ch.isprintable()).strip()
-        return cleaned[:self.MAX_TEXT_LENGTH] or default
+        """Ağdan gelen ad/hostname: yalnızca metin; kontrol / yazı yönü karakterleri ve < > atılır (ekranda zengin
+        metin olarak yorumlanamaz), uzunluk sınırlı."""
+        cleaned = clean_display_name(value, limit=self.MAX_TEXT_LENGTH)
+        return ''.join(ch for ch in cleaned if ch.isprintable()).strip() or default
 
     def _clean_fingerprint(self, value) -> Optional[str]:
         """Ağdan gelen cihaz kimliği: yalnızca onaltılık metin (küçük harf), uzunluk sınırlı; değilse None."""
