@@ -1,0 +1,69 @@
+[package]
+name = "transfertcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "TransferTCP: files, folders and texts between computers on the same network"
+
+[lib]
+name = "transfertcp_lib"
+crate-type = ["rlib"]
+
+[features]
+# Embeds the built UI (../build) into the exe; release builds use it: cargo build --release -p transfertcp --features custom-protocol
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dev-dependencies]
+# tests/cli.rs shares the receivers of tt-net's tests.
+log.workspace = true
+
+[dependencies]
+tt-core = { path = "../crates/tt-core" }
+tt-win = { path = "../crates/tt-win" }
+tt-net = { path = "../crates/tt-net" }
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-single-instance = "2"
+# Self-update (updater.rs): the same HTTP client as the other apps' updaters. 3.6 switched its default TLS crypto to
+# aws-lc-rs (needs cmake, a bigger exe): stay on 3.5.
+ureq = "~3.5"
+url = "2"
+# SHA-256 of the downloaded exe and of the anonymous client id.
+ring = "0.17.14"
+# The hidden popup and tray menu web views give their memory back (ICoreWebView2_19).
+webview2-com = "0.39"
+
+[dependencies.windows]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Dwm",
+    "Win32_Media_Audio",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Registry",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+]

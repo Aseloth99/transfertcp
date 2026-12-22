@@ -2,140 +2,186 @@
 
 # TransferTCP
 
-**Send files and folders between computers on the same network. No account, no cloud.**
+**Send files, folders and texts between computers on the same network. No account, no cloud, no size limit.**
 
-[English](README.md) | [Türkçe](README.tr.md)
+![License: MIT](https://img.shields.io/badge/license-MIT-blue)
+![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6)
+![Built with Rust](https://img.shields.io/badge/built%20with-Rust-B7410E?logo=rust&logoColor=white)
+![Tauri 2](https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white)
+![Svelte 5](https://img.shields.io/badge/Svelte-5-FF3E00?logo=svelte&logoColor=white)
+![Transport: TLS 1.3](https://img.shields.io/badge/transport-TLS%201.3-informational)
 
-![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
-![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078D6.svg)
-![Python 3.12](https://img.shields.io/badge/python-3.12-3776AB.svg)
-![GUI: PyQt6](https://img.shields.io/badge/GUI-PyQt6-41CD52.svg)
-![Transport: TLS 1.3](https://img.shields.io/badge/transport-TLS%201.3-informational.svg)
+English | [Türkçe](README.tr.md)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/transfertcp-dark.webp">
   <source media="(prefers-color-scheme: light)" srcset="docs/images/transfertcp-light.webp">
-  <img alt="TransferTCP main window: nearby devices on the left, drop zone and active transfers on the right" src="docs/images/transfertcp-light.webp" width="860">
+  <img src="docs/images/transfertcp-dark.webp" alt="TransferTCP main window: devices on the left; the send bar, the speed graph and the transfers on the right" width="860">
 </picture>
-
-<sub>Screenshots show the Turkish interface with sample data.</sub>
 
 </div>
 
+TransferTCP is a Windows desktop app. Open it on two computers on the same network and they find each other; drop a
+file or a folder on the other computer's card and it goes there directly, encrypted. Phones can join too, with nothing
+but their browser. The app lives in the system tray and can start with Windows.
+
+Version 2 is a rewrite in Rust (Tauri 2 with a Svelte 5 interface). It keeps the settings, the known devices and the
+history of version 1, and it still sends to and receives from computers that run version 1.
+
 ## Highlights
 
-- **Finds other devices by itself.** Computers running TransferTCP on the same network show up in the device list; you can also add one by IP address.
-- **Encrypted, and you decide.** Transfers run over TLS 1.3 and both computers prove who they are. Before anything is written to disk you see who is sending which files and folders, and how much; trusted devices can be accepted without asking, per device.
-- **Robust.** Interrupted transfers are retried and resume from the partial file. A SHA-256 check confirms the received file, and a half-received file never replaces the real one.
-- **In your control.** Pause, resume and cancel; speed limit, concurrent-transfer limit and chunk size are settings; waiting transfers are listed as queued.
-- **Folders included.** Drag files or whole folders onto the window; folders arrive with their inner structure.
-- **Text and links too.** **Send Text** sends a short note or a link to a trusted device; it opens there in a window with a one-click **Copy**.
-- **Stays out of the way.** Closing the window hides the app in the system tray; optional start at login.
-- **Looks the way you want.** Light, dark or system theme, ten accent colors, Turkish and English.
+- **Drop on a card.** Devices show up by themselves; drop files or folders on one and they are on their way. Choose
+  several devices with Ctrl or Shift and the same files go to all of them.
+- **Nothing starts over.** An interrupted transfer waits for the device and goes on from the byte where it stopped,
+  even after both computers were restarted. SHA-256 confirms that what arrived is what was sent.
+- **Speed at a glance.** A live graph of the last minute, both ways, with the time left and what is still to go.
+- **Folder Sync.** Keep a folder up to date on another computer: new and changed files go by themselves, one way, and
+  nothing is ever deleted on the other side.
+- **Share with Phone.** Scan a code and a page opens on the phone, no app needed: send photos to the computer, take files
+  from it, pass texts and links both ways.
+- **Ctrl+V sends.** Files copied in File Explorer, a screenshot or a text on the clipboard: paste, pick the device, done.
+- **Encrypted, and you decide.** TLS 1.3 with post-quantum key exchange between two computers with version 2, and both prove who
+  they are. Before anything is written you see who sends which files and how much; devices you know can be accepted
+  without asking.
+- **Two designs**, Neumorphic and Glass, each in light, dark or system theme, with ten accent colors; Turkish and English
+  interface.
+- **A command line** for scripts and AI agents (`--cli`, JSON Lines).
+
+<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/transfertcp-dark-cam.webp">
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/transfertcp-light-cam.webp">
+  <img src="docs/images/transfertcp-dark-cam.webp" alt="The Glass design" width="860">
+</picture>
+</div>
 
 ## Features
 
-### Transfers
+### Sending
 
-| Feature | Details |
+| | |
 |---|---|
-| Device discovery | UDP broadcast on the local network; devices that stop answering are marked offline. Favorites (star) and manual add by IP address and port. |
-| Sending | Drag and drop, or **Select File** / **Select Folder**. A target must be selected first; while no online device is selected the send controls are disabled. Select several devices (Ctrl+click, Shift+click, Ctrl+A) to send the same files, folders or text to all of them at once. |
-| Receiving | Each send arrives as one question: the sender's name and address, the top-level files and folders with their sizes, and the total; accepting lets exactly those files in, under those names. **Decline** is the default button and writes nothing; an unanswered question is declined after 2 minutes. **Trusted Devices** (Settings > Security > **Manage**) sets **Accept Without Asking** per device (once the device has proved its identity) or removes a device. Files go to the download folder you choose. An existing file with the same name is replaced atomically only if **Overwrite Files with the Same Name** is on (it is by default); otherwise, or if the target is locked, the new file is saved as `name (1).ext`. |
-| Text | **Send Text** (drop zone button, **File > Send Text…** with **Ctrl+T**, or a device's right-click menu) sends up to 100,000 characters; dragging text or a web link onto the drop zone opens it prefilled. The receiver sees it in a window with **Copy** (and **Open Link** when the text is a single web address); the notification names only the sender, not the text. Both sides keep it in the history. Needs version 1.0.9 or later on both computers. |
-| Reliability | Automatic retries after a dropped connection, resume from the partial `.part` file, SHA-256 verification of the finished file. A verified transfer says **SHA-256 verified** on its card; **Copy SHA-256** in its right-click menu copies the digest. |
-| Control | Pause, resume and cancel a transfer; **Cancel Transfers** cancels everything active (the button appears when more than three transfers are active). Speed limit in MB/s (0 = unlimited), 1 to 10 concurrent transfers, 512 KB to 4 MB chunk size. |
-| History | Finished transfers and texts are stored in a local SQLite database and can be viewed (**Ctrl+H**), searched (also inside texts) and cleared. |
+| Targets | A click on a device makes it the target of the send bar; Ctrl+click, Shift+click or Ctrl+A choose several. A target that is offline can be chosen as well: what you send waits and goes by itself when the device is back. |
+| Files and folders | Drag them onto a device or anywhere on the window, use **File** and **Folder**, paste them with Ctrl+V, or use **Send with TransferTCP** in File Explorer's right-click menu (Settings → General, off by default). Folders keep their inner structure. |
+| Texts | Up to 100,000 characters. They open on the other computer with a **Copy** button (and **Open Link** when there is a link in them). |
+| Control | Pause, resume and cancel one transfer or all of them. One to ten files at the same time, the rest waits in a queue. The speed limit holds for everything sent and received together. |
+
+### Receiving
+
+| | |
+|---|---|
+| One question | A send arrives as one question with the sender, whether its identity is proven, the files and folders and the total size. A yes lets in exactly what was listed. An unanswered question is declined after two minutes. |
+| Known devices | **Always accept from this device** ends the questions for one device, once its identity is proven. Settings → Security lists the known devices and takes them back. |
+| Safe on disk | Files arrive under a temporary name and get their own name only when they are complete and their SHA-256 matches. A click on *Done · verified* copies the hash. Names that try to leave the download folder are cleaned. |
+
+### Share with Phone
+
+The card under the devices opens a page on the local network. A phone reaches it with a QR code, or with the address and
+a six-digit code. On the page the phone sends photos and files, takes what you put there (folders come as one .zip) and
+exchanges texts with the computer. The address holds a long random key, ten wrong codes end the code, and sharing ends by
+itself after an hour without use. Phones' browsers connect **without encryption**, because no browser trusts a certificate
+of a home network; use it on networks you trust.
+
+<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/transfertcp-dark-telefon.webp">
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/transfertcp-light-telefon.webp">
+  <img src="docs/images/transfertcp-dark-telefon.webp" alt="Share with Phone: the code, the steps and the files for the phone" width="860">
+</picture>
+</div>
+
+### Folder Sync
+
+Choose a folder and a device: what is new or changed goes there by itself, a few seconds after you save it, and whatever
+was missed goes when the device is back online. It works one way and only adds or replaces; deleting a file on
+this side deletes nothing on the other. Both computers need version 2 with encryption on.
 
 ### Application
 
-| Feature | Details |
+| | |
 |---|---|
-| Tray | Closing the window (X) hides it to the tray. Quit with **Ctrl+Q**, **File > Exit** or the tray menu. A tray menu offers Show/Hide, Settings, Theme, Language and Exit. |
-| Notifications | Desktop notifications when a file or folder transfer finishes or fails, and for trust requests, shown while the window is not in the foreground. Can be turned off. |
-| Start at login | **Start at Login** setting, off by default. Optionally start minimized to the tray. |
-| Appearance | Theme, language and accent color can be changed from the title bar or from Settings, where the choice is previewed live and reverts on Cancel. |
-| First run | A single welcome window asks for the device name and download folder. Closing it keeps the computer name and the Downloads folder. |
-| Single instance | Starting a second copy brings the running window to the front. |
-| File Explorer | **Add to Right-Click Menu** (Settings > General, off by default, current user only) adds **Send with TransferTCP** to the right-click menu of files and folders and TransferTCP to the **Send to** menu (for several items). It opens a window to pick one or more online devices. |
-| Updates | Daily update check, optional automatic install, server notices. See [Updates and notices](#updates-and-notices). |
+| History | Everything sent and received, by day, with a search that also looks inside texts. |
+| Tray | Closing the window keeps the app in the tray, ready to receive. |
+| Notifications | What arrived while the window is closed, and every question. |
+| Single instance | Starting a second copy brings the first window forward. |
+| Settings | General, Transfer, Security, Updates and About; every change is saved at once, and one button brings the defaults back. |
+
+<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/transfertcp-dark-gecmis.webp">
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/transfertcp-light-gecmis.webp">
+  <img src="docs/images/transfertcp-dark-gecmis.webp" alt="The history, grouped by day" width="860">
+</picture>
+</div>
 
 ## Installation
 
-### Official binary
+**Official binary.** Download `TransferTCP.exe` from [macik.com.tr](https://macik.com.tr) on both computers. It is a single
+file and needs no installer. If Windows Firewall asks on the first start, allow access on **private networks**. Put it in a
+folder you can write to (for example the Desktop) so that updates can replace it. It needs the Microsoft Edge WebView2
+Runtime, which Windows 11 and current Windows 10 already have.
 
-A single-file Windows build is available from **https://macik.com.tr**. It needs no installation. Run it on both computers. If Windows Defender Firewall asks on first start, allow access on **private networks**.
+Each [GitHub release](https://github.com/Aseloth99/transfertcp/releases/latest) also carries an exe built from this
+repository's source at that version's tag. It takes its updates from the same channel as the official build.
 
-Each [GitHub release](https://github.com/Aseloth99/transfertcp/releases/latest) also carries an exe built from this repository's source at that version's tag. It takes its updates from the same channel as the official build.
+**Unattended install:** the same exe saved as `TransferTCP-Katılımsız.exe` (any file name containing "Katılımsız" or
+"Katilimsiz" works) installs TransferTCP for the current user when opened, without questions or administrator rights: it
+goes to `%LOCALAPPDATA%\Programs\TransferTCP`, gets Start menu and desktop shortcuts and an entry in Settings > Apps, where
+it can be removed (or `TransferTCP.exe --kaldir`, with `--sessiz` for a silent removal). Under any other name the exe runs
+as a portable app.
 
-**Unattended install:** the same exe saved as `TransferTCP-Katılımsız.exe` (any file name containing "Katılımsız" or "Katilimsiz" works) installs TransferTCP for the current user when opened, without questions or administrator rights: it goes to `%LOCALAPPDATA%\Programs\TransferTCP`, gets Start menu and desktop shortcuts and an entry in Settings > Apps, where it can be removed (or `TransferTCP.exe --kaldir`, with `--sessiz` for a silent removal). Under any other name the exe runs as a portable app.
+Where things are stored:
 
-### From source
-
-Requires Python 3.12 and a desktop session.
-
-```bash
-git clone https://github.com/Aseloth99/transfertcp.git
-cd transfertcp
-python -m pip install -r requirements.txt
-python main.py
-```
-
-`python main.py --minimized` starts the app hidden in the tray. For scripts, see [Command line](#command-line-for-scripts-and-ai).
-
-## Usage
-
-1. Start TransferTCP on both computers (same local network).
-2. Pick the other computer in the **Devices** list on the left. Use **+** to add one by IP address if it is not listed (for example on a different subnet), and **Refresh** to rescan.
-3. Drop files or folders on the drop zone, or use **Select File** / **Select Folder**.
-4. On the receiving computer, confirm the trust request the first time (the dialog shows the sender's fingerprint). Later transfers from a trusted device need no confirmation.
-5. Watch progress in the transfer list. Use the pause and cancel buttons on an item, **Clear List** to remove finished entries, or **Cancel Transfers** to stop everything that is active.
-
-After the first run the app starts hidden in the tray by default (**Start Minimized to System Tray**). Click the tray icon, or start the program a second time, to bring the window up.
-
-### Keyboard shortcuts
-
-| Shortcut | Action |
+| What | Where |
 |---|---|
-| `Ctrl+O` | Send File (File menu) |
-| `Ctrl+T` | Send Text (File menu) |
-| `Ctrl+H` | Transfer History |
+| Settings | `%APPDATA%\TransferTCP\config.json` (the same file as version 1) |
+| Identity of this computer | `%LOCALAPPDATA%\TransferTCP\certs\` |
+| Known devices | `%LOCALAPPDATA%\TransferTCP\trusted_devices.json` |
+| History, folder syncs, waiting transfers | `%LOCALAPPDATA%\TransferTCP\transfertcp.db` |
+| Log | `%LOCALAPPDATA%\TransferTCP\logs\` (never file contents or texts) |
+| Previous version after an update | `%LOCALAPPDATA%\TransferTCP\update\` until the new one has run for a minute |
+
+### Keyboard shortcuts of the window
+
+| Keys | Action |
+|---|---|
+| `Ctrl+O`, `Ctrl+Shift+O` | Send files, send folders |
+| `Ctrl+T` | Send a text |
+| `Ctrl+V` | Send what was copied |
+| `Ctrl+A` | Choose all online devices |
+| `Ctrl+F` | Search the history |
 | `Ctrl+,` | Settings |
-| `F1` | About |
-| `Ctrl+Q` | Quit the application (the window's X only hides it) |
-
-### Settings
-
-| Tab | Options |
-|---|---|
-| General | Device name; theme and language; **Start at Login**, **Start Minimized to System Tray** (on by default); desktop notifications. |
-| Transfer | Download folder; transfer port (1024 to 65535, default 38520); chunk size; speed limit; concurrent transfers; **Automatically Open File After Transfer**; **Overwrite Files with the Same Name**. |
-| Network & Advanced | Logging and log level; transfer history; **Check for Updates Automatically**, **Install Updates Automatically**; **End-to-End Encryption (TLS 1.3)**; **Accept Files from Anyone Without Asking** (off by default); **Clear Trusted Devices**. |
-
-The configuration file is `config.json` in the per-user application folder (`%APPDATA%\TransferTCP` on Windows). A `config.json` next to the program is only read once, as a seed, when no user configuration exists yet.
+| `Ctrl+Q` | Quit (closing the window only hides it) |
 
 ## Network and security
 
-| Item | Value |
+| | |
 |---|---|
-| Transfers | TCP, port 38520 by default (changeable in Settings). |
-| Discovery | UDP broadcast, port 38521; if it is busy the app falls back to 38522, then 38523. |
-| Encryption | After a JSON handshake that negotiates capabilities, the connection is upgraded to TLS 1.3 when both sides allow it. |
-| Trust | Each device presents a fingerprint, a SHA-256 hash of local hardware and OS identifiers. It is advertised during discovery and shown in the incoming-transfer window. Over an encrypted connection the sender must also prove its identity with its own TLS certificate (mutual TLS); the receiver pins that certificate when you accept the device, so a copied fingerprint is never enough to send you files. The first contact needs your approval, and so does a device trusted with an earlier version the first time it proves its identity; a device whose identity or certificate changes, or that cannot prove a pinned identity, is always asked about with a warning. When sending, TransferTCP also remembers a trusted device's TLS certificate from the first encrypted transfer to the address it already knows for that device; this never turns on **Accept Without Asking** for files from that device. If a different certificate shows up later, it asks before sending (a reinstall or another Windows account on that PC changes it too), and it never sends to that device without encryption. |
+| Ports | TCP 38520 for transfers (Settings → Transfer), UDP 38521 to find devices (38522 or 38523 when it is taken), and a TCP port for the phone's page while sharing is on. |
+| Encryption | TLS 1.3 with [rustls](https://github.com/rustls/rustls) and aws-lc-rs. Between two computers with version 2 the key exchange is X25519MLKEM768, which also protects against a later decryption with a quantum computer. |
+| Identity | Every installation makes its own certificate on the first run. Both sides show theirs, and it is remembered with the first accepted or confirmed transfer; from then on nobody else can pass for that device. A changed certificate is asked about, with a code you can compare with **Identity Code of This Computer** on the other side. |
+| Limits | Requests from one address are limited, a declined device cannot ask again right away, and names, sizes and paths that come from outside are checked before use. |
 
-TLS uses a self-signed certificate generated on first run and no certificate authority, so protection rests on you approving the fingerprint the first time. Treat it as a tool for networks you trust. Turning encryption off in Settings sends data in plain TCP.
+There is no certificate authority on a home network: the first contact rests on your yes. **Encrypt Transfers** can be
+turned off for old devices; then anyone on the network can read what is sent, and folder sync is not available.
 
-## Updates and notices
+## Updates and announcements
 
-- Once a day (if **Check for Updates Automatically** is on) the app asks `macik.com.tr` whether a newer version exists. An **Update · vX** button appears in the title bar and tray menu when one does.
-- Downloads are accepted only over HTTPS from `macik.com.tr` and are checked against the SHA-256 checksum supplied by the server. The running executable is then swapped and the app restarts. If the new version fails to start twice in a row, the previous executable is restored and that version is not offered again.
-- With **Install Updates Automatically** the update is installed silently while the app is idle (no active transfers, no open dialog, main window hidden or minimized), and only if the server supplied a checksum. Otherwise the update button opens a dialog with the release notes.
-- In-app installation works for the packaged Windows executable. A copy running from source only reports that an update exists.
-- The server can also publish a one-line notice. It appears at the top of the window and can be dismissed with its close button.
+TransferTCP asks `https://macik.com.tr/api/updates/check` once a day whether a newer version exists (turn it off in
+Settings → Updates, or press **Check for Updates** there). The request carries the app's name and its version, nothing else.
+
+- The download address must use `https` and belong to `macik.com.tr`; the file must be a Windows program for this CPU and
+  match the SHA-256 checksum the server sends.
+- The running exe is replaced in place and the app restarts. If the new version fails to start twice, the previous one comes
+  back and that version is not offered again.
+- With **Install Updates Automatically** on (the default), an update goes in by itself when nothing is being transferred and
+  the window is closed. An update never interrupts a transfer unless you say so.
+
+The server can also send an announcement: one line at the top of the window, plain text, gone for good once dismissed.
 
 ## Command line (for scripts and AI)
 
-`TransferTCP.exe --cli <command> [options]` sends files, folders and text to devices this PC already trusts, and lists devices, without opening a window: no tray icon, no notifications, no update check. It also works while the window is open. From source: `python main.py --cli <command>`.
+`TransferTCP.exe --cli <command> [options]` sends files, folders and text to devices this PC already trusts, and lists devices, without opening a window: no tray icon, no notifications, no update check. It also works while the window is open.
 
 Every line on stdout is one JSON object: progress lines `{"event":"progress",...}` and, last, exactly one result, `{"ok":true,...}` or `{"ok":false,"error":{"code":"...","message":"..."}}`. Keys are English. Exit codes: `0` success, `1` the job failed, `2` wrong command, option or value. `--result FILE` also writes the result to a JSON file.
 
@@ -158,91 +204,57 @@ True
 
 Only devices this PC already trusts can be targets: a device becomes trusted after one transfer in the window, in either direction, once it is accepted. The command line never pairs, accepts or receives; receiving stays in the window. `--to` takes a device name (a name you gave it in the window works too), its `id` from `devices`, or its IP address; `IP:PORT` connects without searching the network, for other subnets or VPNs. The command line sends only over TLS; if the receiver has encryption turned off, nothing is sent and the result reports `encryption_required`. Before anything is sent, the receiver must present the trusted device's identity and the TLS certificate remembered for it; otherwise nothing is sent and the result reports `identity_mismatch`. The command line never asks and never replaces a remembered certificate. A certificate is remembered when you send to that device once from the window. If none is remembered yet, nothing is sent and the result reports `identity_not_pinned`: send to it once from the window, or add `--pin` to trust the certificate it presents now (the result then says `identity_pinned_now: true`). With `IP:PORT` at an address where no trusted device was last seen, only devices with a remembered certificate are accepted, or, with `--pin`, the single trusted device without one. A name you gave a device in the window belongs to its address, as in the window, and is used only if that trusted device answers there. The command line never adds devices to the trusted list. TransferTCP must be running on the receiving computer. Each entry in `files` reports `ok`, `failed` (with `error_code` and `error`) or `cancelled`; while a send runs, `file_progress` lines carry bytes, percentage, speed and remaining time. A dropped connection is retried for about a minute, as in the window. Non-ASCII characters on stdout are written as `\uXXXX` escapes, so Windows PowerShell 5.1 reads them correctly. In `cmd.exe`, use `start /wait` or pipe the output so the shell waits for the result. To stop a send, end the process or press `Ctrl+C` in the terminal: unfinished files are cancelled, the receiver is told, and the result reports `cancelled`. If the receiving computer cancels, the result reports `cancelled_by_receiver` (exit code `1`).
 
+## Building from source
+
+Requirements: Windows 10 or 11, [Rust](https://rustup.rs) (the toolchain is pinned in `rust-toolchain.toml`; rustup
+installs it by itself; like every Rust program on Windows it needs the C++ build tools of Visual Studio),
+[Node.js](https://nodejs.org) 22 or newer, and [CMake](https://cmake.org) (for the encryption library).
+
+```powershell
+git clone https://github.com/Aseloth99/transfertcp.git
+cd transfertcp
+npm ci
+npm run build
+cargo build --release -p transfertcp --features custom-protocol
+```
+
+The program is `target\release\transfertcp.exe`. For development, `npm run tauri dev` starts the interface with live reload;
+`npm run dev` alone serves the interface in a browser with sample data. A development build keeps its settings and data in a
+folder of its own and never updates itself.
+
+Tests:
+
+```powershell
+cargo test --workspace
+cargo clippy --workspace --all-targets
+npm run check
+npm test
+```
+
+`cargo test` stays on this computer (127.0.0.1) and in temporary folders; it never touches your settings, your clipboard or the
+registry.
+
 ## Architecture
 
-```mermaid
-flowchart LR
-    subgraph GUI["src/gui"]
-        MW["Main window"]
-        DL["Device list"]
-        TI["Transfer items"]
-        TR["Tray, toasts, dialogs"]
-    end
-    APP["src/app.py<br/>Application controller"]
-    subgraph CORE["src/core"]
-        DISC["discovery.py<br/>UDP broadcast"]
-        SRV["server.py<br/>receive"]
-        CLI["client.py<br/>send, retries"]
-        TM["transfer.py<br/>queue and workers"]
-        CR["crypto.py<br/>TLS identity, trust"]
-        PR["protocol.py<br/>messages, capabilities"]
-    end
-    DB[("SQLite<br/>history, devices")]
-    GUI <--> APP
-    APP --> DISC
-    APP --> SRV
-    APP --> CLI
-    APP --> TM
-    SRV --> CR
-    CLI --> CR
-    SRV --> PR
-    CLI --> PR
-    APP --> DB
+```
+transfertcp/
+├── crates/
+│   ├── tt-core/       pure logic, no network: protocol messages, settings, trust records, admission of incoming sends,
+│   │                  file names, transfer states
+│   ├── tt-win/        Windows layer: network interfaces, files and free space, the identity of the device
+│   └── tt-net/        the engine: device discovery, TLS, sending and receiving with resume, folder sync, the phone's page
+│                      (web/), the SQLite store
+├── src-tauri/         the app: windows, tray, notifications, updater, Explorer menu, unattended install, start at login,
+│                      --cli
+├── src/               Svelte 5 interface: main window, dialogs, settings, tray menu; app.css (Neumorphic) and glass.css
+│                      (Glass)
+├── tests/             tests of the interface logic (node --test)
+└── docs/              README images
 ```
 
-```text
-main.py                  entry point: single-instance lock, DPI, crash log, start/stop wiring
-src/
-  cli.py                 command line (--cli): devices, send, send-text, status
-  app.py                 Application controller: connects core components and GUI
-  core/
-    discovery.py         UDP presence broadcasts, device table, manual devices
-    server.py            TCP listener: handshake, trust approval, receive, resume, integrity
-    client.py            Sender: handshake, TLS upgrade, chunks, retries
-    transfer.py          Transfer queue and worker threads
-    protocol.py          Length-prefixed JSON messages, capability negotiation
-    crypto.py            Device certificate, TLS 1.3 contexts, fingerprint, trust store
-    netio.py             Socket helpers (keepalive, listen sockets, exact reads)
-  models/                Device and Transfer models, SQLite database
-  gui/                   Main window, device list, transfer items, settings, dialogs, tray, toasts
-  utils/
-    config.py, paths.py  Settings and per-user folders (Windows, macOS, Linux)
-    locales.py           Turkish and English strings
-    updater.py           Update check
-    update_installer.py  Download, SHA-256 check, install
-    self_update.py       In-process executable swap with rollback
-    update_policy.py     URL and checksum rules for updates
-    remote_notice.py     Server notice parsing
-    startup.py           Start at login (Windows Run key; macOS and Linux via autostart_unix.py)
-    notify.py            Desktop notifications
-    cli_io.py            --cli plumbing: JSON Lines output, argument parsing, console attach
-tests/                   unittest suite (isolated user folders, loopback sockets, no real registry writes)
-assets/                  Icons and QSS themes (dark, light)
-```
-
-## Build
-
-```bash
-python -m pip install -r requirements-build.txt
-python -m PyInstaller TransferTCP.spec --noconfirm --clean
-```
-
-The single-file executable is written to `dist/TransferTCP.exe`. The spec embeds `assets/` and the icon, and `file_version_info.txt` provides the Windows version resource (its version must match `UpdateChecker.CURRENT_VERSION` in `src/utils/updater.py`; a test checks that).
-
-## Tests
-
-```bash
-python -X utf8 -m unittest discover -s tests
-```
-
-The tests use the Qt offscreen platform, redirect the user's application folders to a temporary directory, bind loopback sockets only and block writes to the real Windows registry. Some tests are skipped on Windows because they cover POSIX-only behavior.
-
-## Platform support
-
-Windows is the primary platform and the only one the project is run on. The macOS and Linux code paths (configuration folders, start at login, notifications) are covered by unit tests with fakes but have never been run on those systems; treat them as experimental. In-app self-update is Windows-only.
+Transfers use one thread per connection and non-blocking sockets, no async runtime. Reading, encrypting and writing overlap, so a
+fast network and not the program is the limit.
 
 ## License
 
-The source code is released under the [MIT License](LICENSE).
-
-TransferTCP uses PyQt6, which is available under GPL-3.0 or a commercial license. The source code here is MIT; if you distribute binaries, PyQt6's license terms apply to them. TLS and certificate handling use the [cryptography](https://cryptography.io) package.
+[MIT](LICENSE) © 2026 Mustafa Açık

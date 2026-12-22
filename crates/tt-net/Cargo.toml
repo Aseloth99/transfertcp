@@ -1,0 +1,24 @@
+[package]
+name = "tt-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "TransferTCP: identity, TLS, discovery, receiving, sending, history"
+
+[dependencies]
+tt-core = { path = "../tt-core" }
+tt-win = { path = "../tt-win" }
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+aws-lc-rs.workspace = true
+rustls.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+notify = "9.0.1"
+# web/: sharing with a phone's browser (request heads, the QR code, checksums of a .zip)
+httparse = "1.10"
+qrcodegen = "1.8"
+crc32fast = "1.5"

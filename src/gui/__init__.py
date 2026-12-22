@@ -1,2 +1,0 @@
-"""GUI components and widgets"""
-

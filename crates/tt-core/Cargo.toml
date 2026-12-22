@@ -1,0 +1,13 @@
+[package]
+name = "tt-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "TransferTCP: protocol, names, trust, admission (no sockets, no Windows calls)"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+unicode-normalization.workspace = true
