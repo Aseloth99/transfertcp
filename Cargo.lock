@@ -3995,7 +3995,7 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "transfertcp"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "chrono",
  "log",
@@ -4043,7 +4043,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "tt-core"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "chrono",
  "serde",
@@ -4053,7 +4053,7 @@ dependencies = [
 
 [[package]]
 name = "tt-net"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "aws-lc-rs",
  "chrono",
@@ -4073,7 +4073,7 @@ dependencies = [
 
 [[package]]
 name = "tt-win"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "aws-lc-rs",
  "windows",
