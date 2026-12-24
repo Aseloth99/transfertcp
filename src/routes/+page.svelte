@@ -15,8 +15,10 @@
   import { update, type CheckResult } from "#lib/update.svelte.ts";
   import { tr } from "#lib/tr.ts";
   import { applyLook } from "#lib/prefs.ts";
+  import { calm } from "#lib/calm.ts";
 
   onMount(() => {
+    calm();
     // Dev only (vite + mock, for screenshots): open a view / tab / dialog straight from the URL.
     if (import.meta.env.DEV && !("__TAURI_INTERNALS__" in window)) {
       const q = new URLSearchParams(window.location.search);

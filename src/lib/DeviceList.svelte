@@ -137,7 +137,7 @@
       </div>
     {:else}
       <div class="empty">
-        <span class="rings" aria-hidden="true"><i></i><i></i><i></i><Icon name="laptop" size={24} /></span>
+        <span class="rings living" aria-hidden="true"><i></i><i></i><i></i><Icon name="laptop" size={24} /></span>
         <b>{tr("devicesNone")}</b>
         <p>{tr("devicesNoneHint")}</p>
         <button class="btn sm" onclick={() => (store.panel = { kind: "add" })}><Icon name="plus" size={14} />{tr("devicesAdd")}</button>

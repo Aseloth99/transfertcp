@@ -1,6 +1,6 @@
 {
   "name": "transfertcp",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "Files, folders and texts between computers on the same network",
   "type": "module",
   "private": true,

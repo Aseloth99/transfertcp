@@ -438,6 +438,15 @@ textarea:focus-visible,
   margin: 4px 6px;
   background: color-mix(in srgb, var(--text) 10%, transparent);
 }
+/* decorations rest while nobody is at the window (calm.ts) */
+:root[data-calm] .living,
+:root[data-calm] .living * {
+  animation-play-state: paused !important;
+}
+/* what says "working" goes on, in steps: a tenth of the cost */
+:root[data-calm] .spin {
+  animation-timing-function: steps(10) !important;
+}
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

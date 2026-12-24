@@ -91,6 +91,9 @@
   .tile.run :global(svg) {
     animation: spin 1.6s linear infinite;
   }
+  :global(:root[data-calm]) .tile.run :global(svg) {
+    animation-timing-function: steps(20);
+  }
   .mid {
     flex: 1;
     min-width: 0;
