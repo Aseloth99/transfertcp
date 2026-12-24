@@ -40,6 +40,16 @@ impl Device {
     pub fn key(&self) -> String {
         format!("{}:{}", self.ip, self.port)
     }
+
+    /// This device at this address: what was found out about the way does not count for another name there.
+    pub fn way(&self) -> String {
+        format!("{} {}", self.key(), self.fingerprint.as_deref().unwrap_or("").to_lowercase())
+    }
+
+    /// Outside this network, over a tunnel.
+    pub fn remote(&self) -> bool {
+        crate::remote::is_own_address(&self.ip)
+    }
 }
 
 struct Seen {
@@ -72,6 +82,8 @@ pub struct Discovery {
     running: AtomicBool,
     devices: Mutex<HashMap<String, Seen>>,
     blocked: Mutex<HashSet<String>>,
+    /// Addresses that led to the device they name (`ways`).
+    proven: Mutex<HashSet<String>>,
     own: Mutex<HashSet<String>>,
     wake: (Mutex<bool>, Condvar),
     socket: Mutex<Option<Arc<UdpSocket>>>,
@@ -118,7 +130,7 @@ impl Discovery {
             port: AtomicU16::new(0),
             running: AtomicBool::new(false),
             devices: Mutex::default(),
-            blocked: Mutex::default(),
+            blocked: Mutex::default(), proven: Mutex::default(),
             own: Mutex::default(),
             wake: Default::default(),
             socket: Mutex::default(),
@@ -226,6 +238,42 @@ impl Discovery {
         self.store(Device { manual: true, ..device });
     }
 
+    /// Every device once. A paired one can be in this network and at the end of a tunnel at the same time: the straight way
+    /// is the better one, but while the tunnel stands it is only taken when it has led to that very device (`set_proven`).
+    /// Anybody can call out a name here, and a firewall can let the call through and nothing else.
+    pub fn ways(&self) -> Vec<Device> {
+        let mut all = self.devices();
+        let proven = lock(&self.proven);
+        let same = |a: &Device, b: &Device| a.fingerprint.is_some() && a.fingerprint == b.fingerprint;
+        let paired: Vec<Device> = all.iter().filter(|d| d.remote()).cloned().collect();
+        all.retain(|d| d.remote() || match paired.iter().find(|p| same(p, d)) {
+            Some(p) => d.online && (!p.online || proven.contains(&d.way())),
+            None => true,
+        });
+        let here: Vec<Device> = all.iter().filter(|d| d.online && !d.remote()).cloned().collect();
+        all.retain(|d| !d.remote() || !here.iter().any(|h| same(h, d)));
+        all
+    }
+
+    /// Whether this way (`Device::way`) led to the device it names; true when that is news.
+    pub fn set_proven(&self, way: &str, proven: bool) -> bool {
+        let mut all = lock(&self.proven);
+        if proven { all.insert(way.into()) } else { all.remove(way) }
+    }
+
+    /// A paired device outside this network (`remote.rs` knows whether it is there).
+    pub fn put_remote(&self, device: Device) {
+        self.store(device);
+    }
+
+    pub fn drop_remote(&self, key: &str) {
+        lock(&self.blocked).remove(key);
+        if let Some(mut gone) = lock(&self.devices).remove(key) {
+            gone.device.online = false;
+            (self.changed)(&gone.device);
+        }
+    }
+
     fn store(&self, device: Device) {
         let key = device.key();
         if lock(&self.blocked).contains(&key) {
@@ -308,7 +356,7 @@ impl Discovery {
             drop(woken);
             let silent: Vec<String> = lock(&self.devices)
                 .iter()
-                .filter(|(_, s)| s.device.online && !s.device.manual && s.at.elapsed() > OFFLINE_AFTER)
+                .filter(|(_, s)| s.device.online && !s.device.manual && !s.device.remote() && s.at.elapsed() > OFFLINE_AFTER)
                 .map(|(key, _)| key.clone())
                 .collect();
             for key in silent {
@@ -343,6 +391,10 @@ impl Discovery {
                 }
             };
             let SocketAddr::V4(from) = from else { continue };
+            // no other computer calls from there; the addresses of paired devices are not to be claimed by a program here
+            if from.ip().is_loopback() && !self.ports.host.is_loopback() {
+                continue;
+            }
             let Some(message) = Message::decode(&buffer[..len]) else { continue };
             let ip = from.ip().to_string();
             if self.is_self(&message.data, &ip) {

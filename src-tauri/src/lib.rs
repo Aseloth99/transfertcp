@@ -127,7 +127,8 @@ fn on_event(app: &AppHandle, state: &Arc<AppState>, event: Event) -> bool {
             asked(app, state);
         }
         Event::PortChanged(port) => notify(app, "warn", "port_changed", &port.to_string(), "", true),
-        Event::Finished(_) | Event::Job(_) | Event::Device(_) | Event::Trust | Event::Sync | Event::Web => {}
+        Event::Finished(_) | Event::Job(_) | Event::Device(_) | Event::Trust | Event::Sync | Event::Web | Event::Remote => {}
+        Event::Paired(name) => notify(app, "success", "remote_paired", &name, "", true),
     }
     state.bump();
     true
@@ -338,6 +339,11 @@ pub fn run() {
             commands::scan,
             commands::add_device,
             commands::forget_device,
+            commands::remote_show,
+            commands::remote_type,
+            commands::remote_cancel,
+            commands::remote_retry,
+            commands::remote_remove,
             commands::star_device,
             commands::rename_device,
             commands::answer,

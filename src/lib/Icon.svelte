@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { hue } from "./hues";
+
   /** Line icons (24 px grid, 2 px stroke, round joins): the family's drawings plus TransferTCP's own. */
   const paths: Record<string, string> = {
     swap: '<path d="M4 9h14M14 5l4 4-4 4"/><path d="M20 15H6M10 11l-4 4 4 4"/>',
@@ -73,7 +75,8 @@
     volume: '<path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11"/>',
     ban: '<circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/>',
   };
-  let { name, size = 16 }: { name: string; size?: number } = $props();
+  /** `hued`: in the icon's own colour (menus, the settings' pages). */
+  let { name, size = 16, hued = false }: { name: string; size?: number; hued?: boolean } = $props();
 </script>
 
 <svg
@@ -85,6 +88,7 @@
   stroke-width="2"
   stroke-linecap="round"
   stroke-linejoin="round"
+  style:color={hued ? hue(name) : undefined}
   aria-hidden="true"
 >
   {@html paths[name] ?? ""}

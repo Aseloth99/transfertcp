@@ -19,7 +19,7 @@
 
 <div class={["peer", peer.tone && `p-${peer.tone}`]}>
   <Icon name={peer.tone === "ok" ? "shield" : peer.tone ? "warning" : "info"} size={15} />
-  <span>{peer.text}<small class="mono">{ask.ip}</small>{#if ask.announced}<small>{say("announcedAs", { name: ask.announced })}</small>{/if}</span>
+  <span>{peer.text}{#if ask.ip.startsWith("127.77.")}<small>{say("remotePlain")}</small>{:else}<small class="mono">{ask.ip}</small>{/if}{#if ask.announced}<small>{say("announcedAs", { name: ask.announced })}</small>{/if}</span>
 </div>
 
 {#if ask.kind !== "text" && shown.length}

@@ -14,6 +14,7 @@ use tt_core::transfer::Transfer;
 use tt_net::discovery::{Device, Ports};
 use tt_net::engine::Engine;
 use tt_net::shared::{CertQuestion, Events, Paths, Settings};
+use tt_net::store::KnownDevice;
 
 use crate::groups::{Group, Speed, groups};
 use app_shell::update::Updates;
@@ -123,7 +124,7 @@ pub struct AppState {
 }
 
 /// The window's name of a setting → its place in config.json.
-const KEYS: [(&str, &str, &str); 22] = [
+const KEYS: [(&str, &str, &str); 23] = [
     ("firstRun", "general", "first_run"),
     ("deviceName", "general", "device_name"),
     ("startMinimized", "general", "start_minimized"),
@@ -145,6 +146,7 @@ const KEYS: [(&str, &str, &str); 22] = [
     ("autoUpdateInstall", "advanced", "auto_update_install"),
     ("encrypt", "advanced", "encryption_enabled"),
     ("acceptAnyone", "advanced", "accept_from_anyone"),
+    ("remote", "advanced", "remote_enabled"),
     ("dismissedNotice", "advanced", "dismissed_notice"),
 ];
 
@@ -451,6 +453,7 @@ impl AppState {
             "syncs": engine.map(|e| json!(e.syncer.pairs())).unwrap_or_else(|| json!([])),
             "trusted": shared.map(|s| trusted(s)).unwrap_or_else(|| json!([])),
             "web": engine.map(|e| e.web.view()).unwrap_or(Value::Null),
+            "remote": engine.map(|e| e.remote.view()).unwrap_or_else(|| json!({"on": false, "devices": [], "pairing": null})),
             "notice": notice,
             "dataDir": self.dir.display().to_string(),
         })
@@ -459,19 +462,41 @@ impl AppState {
     /// Devices in sight and known ones that are away; the names and stars the user gave them come from the database.
     fn devices(&self, engine: &Engine) -> Vec<Value> {
         let known = engine.shared.store.devices();
-        let live = engine.discovery.devices();
-        let same = |d: &Device, k: &tt_net::store::KnownDevice| d.ip == k.ip && d.port == k.port;
+        let all = engine.discovery.devices();
+        let live = engine.discovery.ways();
+        let same = |d: &Device, k: &KnownDevice| d.ip == k.ip && d.port == k.port;
+        let twin = |d: &Device, k: &KnownDevice| is_twin(&all, d, k);
         let mut out: Vec<Value> = live.iter().map(|d| {
-            let k = known.iter().find(|k| same(d, k));
-            device_view(d, k)
+            let own = known.iter().find(|k| same(d, k));
+            let others = || known.iter().filter(|k| twin(d, k));
+            let mut k = own.cloned();
+            if let Some(k) = &mut k {
+                k.favorite |= others().any(|o| o.favorite);
+                k.custom_name = k.custom_name.take().or_else(|| others().find_map(|o| o.custom_name.clone()));
+            }
+            device_view(d, k.as_ref().or_else(|| others().next()))
         }).collect();
         // the starred ones stay in the list while they are away
-        out.extend(known.iter().filter(|k| k.favorite && !live.iter().any(|d| same(d, k))).map(|k| {
+        out.extend(known.iter().filter(|k| k.favorite && !live.iter().any(|d| same(d, k) || twin(d, k))).map(|k| {
             let away = Device { ip: k.ip.clone(), port: k.port, name: k.name.clone(), hostname: k.hostname.clone(), fingerprint: None, online: false, manual: false };
             device_view(&away, Some(k))
         }));
         out
     }
+}
+
+/// A paired device has two addresses, one here and one at the end of the tunnel, but it is one device: its star and the name
+/// the user gave it count for both.
+fn is_twin(all: &[Device], d: &Device, k: &KnownDevice) -> bool {
+    !k.hostname.is_empty() && k.hostname == d.hostname && k.name == d.name && tt_net::remote::is_own_address(&k.ip) != d.remote()
+        && all.iter().any(|r| r.remote() && r.fingerprint == d.fingerprint)
+}
+
+/// Where the user's words about this device are written down.
+pub fn records_of(engine: &Engine, d: &Device) -> Vec<(String, u16)> {
+    let all = engine.discovery.devices();
+    let twins = engine.shared.store.devices().into_iter().filter(|k| is_twin(&all, d, k)).map(|k| (k.ip, k.port));
+    std::iter::once((d.ip.clone(), d.port)).chain(twins).collect()
 }
 
 fn modified(path: &Path) -> Option<SystemTime> {
@@ -493,6 +518,7 @@ fn device_view(d: &Device, known: Option<&tt_net::store::KnownDevice>) -> Value 
         "favorite": known.is_some_and(|k| k.favorite),
         "lastSeen": known.and_then(|k| k.last_seen.clone()),
         "syncable": d.fingerprint.is_some(),
+        "remote": d.remote(),
     })
 }
 
@@ -564,6 +590,20 @@ mod tests {
         assert_eq!(checked("downloadFolder", &json!("")), Ok(json!("")));
         assert_eq!(checked("deviceName", &json!("  Kasa  ")), Ok(json!("Kasa")));
         assert_eq!(checked("nope", &json!(true)), Err("invalid_value"));
+    }
+
+    #[test]
+    fn a_paired_device_has_one_star_for_both_addresses() {
+        let device = |ip: &str, print: &str| Device { ip: ip.into(), port: 38520, name: "Okul".into(), hostname: "OKUL-PC".into(), fingerprint: Some(print.into()), online: true, manual: false };
+        let known = |ip: &str, hostname: &str| KnownDevice { ip: ip.into(), port: 38520, name: "Okul".into(), hostname: hostname.into(), favorite: true, custom_name: None, last_seen: None };
+        let (here, far) = (device("192.168.1.7", "aa"), device("127.77.3.4", "aa"));
+        let all = [here.clone(), far.clone()];
+        assert!(is_twin(&all, &far, &known("192.168.1.9", "OKUL-PC")) && is_twin(&all, &here, &known("127.77.3.4", "OKUL-PC")));
+        // two computers of this network stay two, also with the same name
+        assert!(!is_twin(&all, &here, &known("192.168.1.9", "OKUL-PC")));
+        assert!(!is_twin(&all, &far, &known("192.168.1.9", "BASKA")) && !is_twin(&all, &far, &known("192.168.1.9", "")));
+        // not paired: no twin
+        assert!(!is_twin(std::slice::from_ref(&here), &here, &known("127.77.3.4", "OKUL-PC")));
     }
 
     #[test]

@@ -7,6 +7,7 @@
   import UpdateCard from "./UpdateCard.svelte";
   import { update } from "./update.svelte";
   import type { Key } from "./i18n";
+  import { remoteLine } from "./remote";
   import { store, SECTIONS, type Section } from "./store.svelte";
   import { ACCENTS, ACCENT_ORDER, DESIGNS, LANG_PREFS, THEME_MODES, langChoiceLabel } from "./prefs";
   import { ago } from "./format";
@@ -96,7 +97,7 @@
   <nav class="side" aria-label={tr("settings")}>
     {#each SECTIONS as sec (sec)}
       <button class={{ on: store.section === sec }} aria-current={store.section === sec ? "page" : undefined} onclick={() => (store.section = sec)}>
-        <Icon name={SECTION[sec].icon} size={16} />
+        <Icon name={SECTION[sec].icon} size={16} hued />
         <span>{tr(SECTION[sec].key)}</span>
       </button>
     {/each}
@@ -284,6 +285,31 @@
           </ul>
         {:else}
           <p class="hint">{tr("trustedNone")}</p>
+        {/if}
+      </section>
+      <section class="card">
+        <h3 class="card-title"><Icon name="globe" size={15} />{tr("groupRemote")}</h3>
+        <Switch checked={st.remote} label={tr("remoteOn")} hint={tr("remoteOnHint")} onchange={(v) => store.set("remote", v)} />
+        {#if app.remote.devices.length}
+          <ul class="trusted">
+            {#each app.remote.devices as d (d.fingerprint)}
+              {const line = $derived(remoteLine(d))}
+              <li>
+                <Avatar name={d.name} online={d.state === "up"} size={34} />
+                <div class="who">
+                  <b>{d.name}</b>
+                  <small class={line.tone}>{tr(line.key)}{line.delay ? ` · ${trf("remoteDelay", { ms: line.delay })}` : ""}</small>
+                  {#if line.tip}<small class="why">{tr(line.tip)}</small>{/if}
+                </div>
+                {#if st.remote && d.state !== "up"}
+                  <button class="icon-btn quiet" {@attach tip(() => tr("remoteRetry"))} aria-label={tr("remoteRetry")} onclick={() => store.run("remote_retry", { fingerprint: d.fingerprint })}><Icon name="refresh" size={14} /></button>
+                {/if}
+                <button class="icon-btn quiet" {@attach tip(() => tr("remoteRemove"))} aria-label={tr("remoteRemove")} onclick={() => store.run("remote_remove", { fingerprint: d.fingerprint })}><Icon name="x" size={14} /></button>
+              </li>
+            {/each}
+          </ul>
+        {:else}
+          <p class="hint">{tr("remoteNone")}</p>
         {/if}
       </section>
       <section class="card">
@@ -715,6 +741,14 @@
     font-size: 11.5px;
     color: var(--muted);
   }
+  .trusted small.warn {
+    color: var(--warn-text);
+  }
+  .trusted .why {
+    line-height: 1.4;
+    white-space: normal;
+  }
+  .trusted small.ok,
   .trusted .pinned {
     color: var(--ok-text);
   }

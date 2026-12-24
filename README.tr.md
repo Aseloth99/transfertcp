@@ -2,7 +2,7 @@
 
 # TransferTCP
 
-**Aynı ağdaki bilgisayarlar arasında dosya, klasör ve metin gönderin. Hesap yok, bulut yok, boyut sınırı yok.**
+**Bilgisayarlar arasında dosya, klasör ve metin gönderin; aynı ağda ya da başka bir şehirde. Hesap yok, bulut yok, boyut sınırı yok.**
 
 ![Lisans: MIT](https://img.shields.io/badge/lisans-MIT-blue)
 ![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6)
@@ -35,6 +35,8 @@ katılabilir. Uygulama sistem tepsisinde durur ve Windows ile başlayabilir.
 - **Hiçbir şey baştan başlamaz.** Yarıda kalan aktarım cihazı bekler ve durduğu bayttan sürer; iki bilgisayar da yeniden
   başlatılmış olsa bile. SHA-256, gelenin gönderilenle aynı olduğunu doğrular.
 - **Hız bir bakışta.** Son bir dakikanın iki yönlü canlı grafiği, kalan süre ve kalan boyut.
+- **Başka ağdaki bilgisayar da listede.** İki bilgisayarı bir kodla bir kez eşleştirin (evdeki ile okuldaki gibi); sonra hangi
+  ağda olurlarsa olsunlar birbirlerini kendiliğinden bulurlar ve dosyalar birinden öbürüne doğrudan, şifreli gider.
 - **Klasör Eşitleme.** Bir klasörü başka bir bilgisayarda güncel tutun: yeni ve değişen dosyalar kendiliğinden gider, tek
   yönlüdür, karşı tarafta hiçbir şey silinmez.
 - **Telefonla Paylaş.** Karekodu okutun, telefonda bir sayfa açılır, uygulama gerekmez: fotoğrafları bilgisayara gönderin,
@@ -90,6 +92,20 @@ kullanın.
 </picture>
 </div>
 
+### Başka ağdaki bilgisayarlar
+
+Cihaz listesinin üstündeki **+** ile **Başka Ağdan** sekmesini açın. Bir bilgisayar 16 harflik bir kod gösterir, kod öbüründe
+yazılır; kod bir kez, en çok 24 saat ve onu gösteren bilgisayarda TransferTCP açıkken geçerlidir. Bundan sonra cihaz iki tarafta da
+listede durur (*Uzakta · doğrudan bağlı*) ve onunla her şey aynı ağdaki gibi çalışır: dosyalar, klasörler, metinler, klasör eşitleme.
+
+- Başında kimsenin olmadığı bilgisayar için **Ondan gelenleri sormadan kabul et** açılabilir.
+- İki program birbirini herkese açık [ntfy.sh](https://ntfy.sh) sunucusuna bırakılan şifreli notlarla bulur. O sunucuya dosya ve ad
+  gitmez; rastgele adlı bir konu, şifreli kısa notlar ve her web sitesi gibi bağlanan adresi görür. Kendi dış adresini öğrenmek için
+  her program ayrıca herkese açık STUN sunucularına sorar.
+- Bağlantı iki yönlendiriciden doğrudan açılır (UDP). Bazı kurum ağları buna izin vermez; pencere bunu ve ne yapılabileceğini söyler.
+- Ayarlar → Güvenlik eşleştirilen cihazları listeler; oradan bitirebilir ya da hepsini bir anahtarla kapatabilirsiniz. Hiç cihaz
+  eşleştirmeyen birinin programı bu sunucuların hiçbirine bağlanmaz.
+
 ### Klasör Eşitleme
 
 Bir klasör ve bir cihaz seçin: yeni ya da değişmiş ne varsa, siz kaydettikten birkaç saniye sonra kendiliğinden oraya gider; cihaz
@@ -136,6 +152,7 @@ Neyin nerede durduğu:
 | Ayarlar | `%APPDATA%\TransferTCP\config.json` (1. sürümle aynı dosya) |
 | Bu bilgisayarın kimliği | `%LOCALAPPDATA%\TransferTCP\certs\` |
 | Tanınan cihazlar | `%LOCALAPPDATA%\TransferTCP\trusted_devices.json` |
+| Başka ağdaki eşleştirilmiş cihazlar | `%LOCALAPPDATA%\TransferTCP\remote_devices.json` (anahtarları Windows hesabınızla korunur) |
 | Geçmiş, klasör eşitlemeleri, bekleyen gönderimler | `%LOCALAPPDATA%\TransferTCP\transfertcp.db` |
 | Günlük | `%LOCALAPPDATA%\TransferTCP\logs\` (dosya içeriği ve metin asla yazılmaz) |
 | Güncellemeden sonra önceki sürüm | `%LOCALAPPDATA%\TransferTCP\update\`, yenisi bir dakika çalışana kadar |
@@ -156,9 +173,10 @@ Neyin nerede durduğu:
 
 | | |
 |---|---|
-| Portlar | Aktarım için TCP 38520 (Ayarlar → Aktarım), cihazları bulmak için UDP 38521 (doluysa 38522 ya da 38523), paylaşım açıkken telefonun sayfası için bir TCP portu. |
+| Portlar | Aktarım için TCP 38520 (Ayarlar → Aktarım), cihazları bulmak için UDP 38521 (doluysa 38522 ya da 38523), paylaşım açıkken telefonun sayfası için bir TCP portu. İnternet üzerinden eşleşen cihazlar için yalnızca giden trafik: ntfy.sh'ye HTTPS (buluşma noktası), dış adresi öğrenmek için STUN ve doğrudan karşı bilgisayara UDP. |
 | Şifreleme | [rustls](https://github.com/rustls/rustls) ve aws-lc-rs ile TLS 1.3. 2. sürüm kullanan iki bilgisayar arasında anahtar değişimi X25519MLKEM768'dir; bugün kaydedilenin ileride kuantum bilgisayarla çözülmesine karşı da korur. |
 | Kimlik | Her kurulum ilk açılışta kendi sertifikasını üretir. İki taraf da kendininkini gösterir ve ilk kabul edilen ya da onaylanan aktarımla hatırlanır; bundan sonra kimse o cihazın yerine geçemez. Değişen bir sertifika, diğer taraftaki **Bu Bilgisayarın Kimlik Kodu** ile karşılaştırabileceğiniz bir kodla sorulur. |
+| Başka ağdaki cihazlar | 80 bitlik bir kod iki bilgisayarı tanıştırır, sonra 32 baytlık ortak bir sır kalır. İki programın arasında o sırrı bilen iki ucun birbirine kanıtladığı bir QUIC tüneli (TLS 1.3) vardır; içinden, sertifikaların denetlendiği olağan şifreli aktarım geçer. |
 | Sınırlar | Tek adresten gelen istekler sınırlıdır, reddedilen cihaz hemen yeniden soramaz; dışarıdan gelen adlar, boyutlar ve yollar kullanılmadan önce denetlenir. |
 
 Ev ağında sertifika makamı yoktur: ilk tanışma sizin evet'inize dayanır. Eski cihazlar için **Aktarımları Şifrele** kapatılabilir; o
@@ -240,8 +258,9 @@ transfertcp/
 │   ├── tt-core/       saf mantık, ağ yok: protokol mesajları, ayarlar, güven kayıtları, gelen gönderimlerin kabulü,
 │   │                  dosya adları, aktarım durumları
 │   ├── tt-win/        Windows katmanı: ağ arabirimleri, dosyalar ve boş alan, cihazın kimliği
-│   └── tt-net/        motor: cihaz bulma, TLS, kaldığı yerden süren gönderme ve alma, klasör eşitleme, telefonun
-│                      sayfası (web/), SQLite deposu
+│   ├── tt-net/        motor: cihaz bulma, TLS, kaldığı yerden süren gönderme ve alma, klasör eşitleme, telefonun
+│   │                  sayfası (web/), SQLite deposu
+│   └── link-kit/      başka ağdaki bilgisayara giden yol: buluşma noktası, geçit açma, QUIC tüneli
 ├── src-tauri/         uygulama: pencereler, tepsi, bildirimler, güncelleyici, Dosya Gezgini menüsü, katılımsız kurulum,
 │                      açılışta başlatma, --cli
 ├── src/               Svelte 5 arayüzü: ana pencere, iletişim kutuları, ayarlar, tepsi menüsü; app.css (Neumorfik) ve
@@ -250,8 +269,8 @@ transfertcp/
 └── docs/              README görselleri
 ```
 
-Aktarımlar bağlantı başına bir iş parçacığı ve engellemeyen soketler kullanır, async çalışma zamanı yoktur. Okuma, şifreleme ve yazma
-üst üste biner; hızlı bir ağda sınır program değil ağdır.
+Aktarımlar bağlantı başına bir iş parçacığı ve engellemeyen soketler kullanır; yalnızca başka ağlara giden tünel tokio üzerinde
+çalışır, o da ancak bir cihaz eşleşince. Okuma, şifreleme ve yazma üst üste biner; hızlı bir ağda sınır program değil ağdır.
 
 ## Lisans
 

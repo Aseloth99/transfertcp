@@ -43,7 +43,7 @@
     {const on = $derived(value.includes(d.key))}
     <button class={{ on }} role={many ? "checkbox" : "radio"} aria-checked={on} onclick={() => click(d.key)} ondblclick={() => double(d.key)}>
       <Avatar name={d.name} online={d.online} size={32} />
-      <span><b>{d.name}</b><small class="mono">{d.ip}</small></span>
+      <span><b>{d.name}</b>{#if d.remote}<small>{tr(d.online ? "remotePlain" : "remoteAway")}</small>{:else}<small class="mono">{d.ip}</small>{/if}</span>
       {#if many && shown.length > 1}<i class="box">{#if on}<Icon name="check" size={13} />{/if}</i>{:else if on}<Icon name="check" size={16} />{/if}
     </button>
   {:else}

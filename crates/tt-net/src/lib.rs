@@ -7,6 +7,7 @@ pub mod identity;
 pub mod job;
 pub mod partfile;
 pub mod receive;
+pub mod remote;
 pub mod send;
 pub mod server;
 pub mod shared;

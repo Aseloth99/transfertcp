@@ -1,0 +1,280 @@
+//! Two programs that do not see each other in the network: paired with a code, they find each other over the board.
+
+use link_kit::rendezvous::Board;
+use serde_json::Value;
+use std::fs;
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tt_core::config::Config;
+use tt_core::transfer::Status;
+use tt_net::discovery::{Device, Ports};
+use tt_net::engine::Engine;
+use tt_net::remote::{Places, is_own_address};
+use tt_net::shared::{Event, Paths, Settings};
+
+fn until(limit: u64, mut done: impl FnMut() -> bool) -> bool {
+    let begun = Instant::now();
+    while begun.elapsed() < Duration::from_secs(limit) {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    false
+}
+
+struct Program {
+    engine: Arc<Engine>,
+    questions: Arc<AtomicUsize>,
+    paired: Arc<Mutex<Vec<String>>>,
+    dir: PathBuf,
+}
+
+fn program(dir: &Path, name: &str, udp: u16, board: &Board, edit: impl FnOnce(&mut Settings)) -> Program {
+    let paths = Paths {
+        data: dir.join("data"),
+        downloads: dir.join("in"),
+        home: dir.into(),
+        ports: Ports { main: udp, spares: vec![], host: Ipv4Addr::LOCALHOST },
+        fingerprint: tt_net::identity::cert_sha256(name.as_bytes()),
+    };
+    let mut settings = Settings::from_config(&Config::load(&dir.join("config.json")), &paths);
+    settings.device_name = name.into();
+    settings.port = 0;
+    edit(&mut settings);
+    let (questions, paired) = (Arc::<AtomicUsize>::default(), Arc::<Mutex<Vec<String>>>::default());
+    let (q, p) = (questions.clone(), paired.clone());
+    let events = move |event| {
+        match event {
+            Event::Question(question) => {
+                q.fetch_add(1, Ordering::SeqCst);
+                question.answer(true, false);
+            }
+            Event::Paired(name) => p.lock().unwrap().push(name),
+            _ => {}
+        }
+        true
+    };
+    let places = Places { board: Arc::new(board.clone()), stun: Vec::new(), relay: String::new(), locals: || vec![(Ipv4Addr::LOCALHOST, 8)], host: Ipv4Addr::LOCALHOST };
+    let engine = Engine::with_places(paths, settings, Arc::new(events), places).unwrap();
+    engine.start(Duration::ZERO).unwrap();
+    Program { engine, questions, paired, dir: dir.into() }
+}
+
+fn folder(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("tt_remote_{name}_{}", tt_net::new_id()));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+impl Program {
+    fn far(&self) -> Option<Device> {
+        self.engine.discovery.devices().into_iter().find(|d| d.online && d.remote())
+    }
+
+    fn pairing(&self) -> Value {
+        self.engine.remote.view()["pairing"].clone()
+    }
+
+    fn send(&self, path: &Path) -> Status {
+        let job = self.engine.send(&self.far().expect("the other one is there"), &[path.to_path_buf()]).remove(0);
+        until(30, || !job.busy.load(Ordering::SeqCst));
+        assert_eq!(job.read(|t| t.error.clone()), None);
+        job.read(|t| t.status)
+    }
+}
+
+/// As the window calls: from a thread of its own tokio runtime.
+fn as_the_window<T: Send + 'static>(engine: &Arc<Engine>, call: impl FnOnce(&Engine) -> T + Send + 'static) -> T {
+    static WINDOW: std::sync::LazyLock<tokio::runtime::Runtime> = std::sync::LazyLock::new(|| tokio::runtime::Runtime::new().unwrap());
+    let (done, end) = std::sync::mpsc::channel();
+    let engine = engine.clone();
+    WINDOW.spawn(async move { done.send(call(&engine)) });
+    end.recv_timeout(Duration::from_secs(10)).expect("the call comes back")
+}
+
+fn pair(a: &Program, b: &Program, a_accepts: bool, b_accepts: bool) {
+    let code = a.engine.remote.pair_show(a_accepts).unwrap();
+    assert_eq!(code.len(), 19, "{code}");
+    assert_eq!(a.engine.remote.pair_type(&code, true), Err("remote_self"));
+    b.engine.remote.pair_type(&code.to_lowercase().replace('-', " "), b_accepts).unwrap();
+    assert!(until(20, || !a.paired.lock().unwrap().is_empty() && !b.paired.lock().unwrap().is_empty()), "{} {}", a.pairing(), b.pairing());
+    assert!(until(20, || a.far().is_some() && b.far().is_some()), "{} {}", a.engine.remote.view(), b.engine.remote.view());
+    assert!(a.pairing().is_null() && b.pairing().is_null());
+}
+
+#[test]
+fn a_paired_device_is_there_and_takes_files() {
+    let (at_home, at_school, board) = (folder("home"), folder("school"), Board::default());
+    let home = program(&at_home, "Ev", 39751, &board, |_| {});
+    // its user has switched encryption off for the local network: over the internet that does not count
+    let school = program(&at_school, "Okul", 39752, &board, |s| s.encrypt = false);
+    pair(&home, &school, false, true);
+    let there = home.far().unwrap();
+    assert_eq!((there.name.as_str(), is_own_address(&there.ip), there.manual), ("Okul", true, false));
+    // nobody sits in front of the one at school: it was told to accept
+    let big = at_home.join("ödev.bin");
+    fs::write(&big, vec![7u8; 5_000_000]).unwrap();
+    assert_eq!(home.send(&big), Status::Completed);
+    assert_eq!(fs::read(at_school.join("in").join("ödev.bin")).unwrap().len(), 5_000_000);
+    assert_eq!(school.questions.load(Ordering::SeqCst), 0);
+    // the other way round the user is asked
+    let note = at_school.join("not.txt");
+    fs::write(&note, "selam").unwrap();
+    assert_eq!(school.send(&note), Status::Completed);
+    assert_eq!(home.questions.load(Ordering::SeqCst), 1);
+    home.engine.send_text(&there, "merhaba").unwrap();
+    // the secret is not readable on the disk
+    let kept = fs::read_to_string(at_home.join("data").join("remote_devices.json")).unwrap();
+    assert!(kept.contains("Okul") && kept.contains("\"side\""));
+    // it goes and comes back: no code, no question
+    school.engine.stop();
+    assert!(until(8, || home.far().is_none()));
+    let stopped = school.dir.clone();
+    drop(school);
+    let school = program(&stopped, "Okul", 39752, &board, |_| {});
+    assert!(until(25, || home.far().is_some() && school.far().is_some()));
+    assert_eq!(home.send(&big), Status::Completed);
+    // switched off and on again
+    let mut off = (*school.engine.shared.settings()).clone();
+    off.remote = false;
+    let door = home.far().unwrap();
+    let off_too = off.clone();
+    as_the_window(&school.engine, move |e| e.apply(off_too)).unwrap();
+    assert!(school.far().is_none(), "away at once");
+    assert!(until(8, || home.far().is_none()));
+    assert_eq!(school.engine.remote.view()["devices"][0]["state"], "off");
+    off.remote = true;
+    as_the_window(&school.engine, move |e| e.apply(off)).unwrap();
+    assert!(until(25, || home.far().is_some()));
+    assert_eq!(home.far().unwrap().key(), door.key(), "the same place in the list");
+    // paired once more without the tick: the one at school keeps taking everything, and the place stays
+    assert!(school.engine.shared.trust.try_read().unwrap().find(&home.engine.shared.paths.fingerprint).unwrap().auto_accept());
+    home.paired.lock().unwrap().clear();
+    school.paired.lock().unwrap().clear();
+    pair(&home, &school, false, false);
+    assert!(school.engine.shared.trust.try_read().unwrap().find(&home.engine.shared.paths.fingerprint).unwrap().auto_accept());
+    assert_eq!(home.far().unwrap().key(), door.key(), "the same place in the list");
+    // removed on one side: the other cannot come back
+    let id = school.engine.shared.paths.fingerprint.clone();
+    let gone = id.clone();
+    assert!(as_the_window(&home.engine, move |e| e.remote.remove(&gone)));
+    assert!(home.engine.discovery.devices().is_empty() && until(8, || school.far().is_none()));
+    assert_eq!(home.engine.remote.view()["devices"], serde_json::json!([]));
+    home.engine.stop();
+    school.engine.stop();
+    let _ = (fs::remove_dir_all(at_home), fs::remove_dir_all(at_school));
+}
+
+#[test]
+fn a_device_that_claims_to_be_a_known_one_is_not_paired() {
+    let (one, two, board) = (folder("one"), folder("two"), Board::default());
+    let a = program(&one, "Bir", 39753, &board, |_| {});
+    let b = program(&two, "İki", 39754, &board, |_| {});
+    // "İki" is known here with another certificate
+    let id = b.engine.shared.paths.fingerprint.clone();
+    a.engine.shared.trust.edit(|l| {
+        let cert = "ab".repeat(32);
+        ((), l.trust(&tt_core::trust::Update { fingerprint: &id, name: "İki", ip: "192.168.1.9", cert: Some(&cert), ..Default::default() }, chrono::Utc::now()))
+    }).unwrap();
+    let code = a.engine.remote.pair_show(true).unwrap();
+    b.engine.remote.pair_type(&code, true).unwrap();
+    assert!(until(20, || a.pairing()["error"] == "remote_identity"), "{}", a.pairing());
+    assert_eq!(a.engine.remote.view()["devices"], serde_json::json!([]));
+    assert_eq!(a.engine.shared.trust.try_read().unwrap().find(&id).unwrap().pin().unwrap(), "ab".repeat(32));
+    // nonsense instead of a code
+    assert_eq!(b.engine.remote.pair_type("1234", true), Err("remote_code"));
+    // no board: said so
+    board.down.store(true, Ordering::SeqCst);
+    b.engine.remote.pair_type(&code, true).unwrap();
+    assert!(until(20, || b.pairing()["error"] == "remote_board"), "{}", b.pairing());
+    b.engine.remote.pair_cancel();
+    assert!(b.pairing().is_null());
+    a.engine.stop();
+    b.engine.stop();
+    let _ = (fs::remove_dir_all(one), fs::remove_dir_all(two));
+}
+
+#[test]
+fn a_folder_stays_in_step_and_the_same_network_comes_first() {
+    let (one, two, board) = (folder("sync1"), folder("sync2"), Board::default());
+    let a = program(&one, "Bir", 39755, &board, |_| {});
+    let b = program(&two, "İki", 39756, &board, |_| {});
+    pair(&a, &b, true, true);
+    let papers = one.join("Belgeler");
+    fs::create_dir_all(&papers).unwrap();
+    fs::write(papers.join("a.txt"), "1").unwrap();
+    let id = b.engine.shared.paths.fingerprint.clone();
+    a.engine.syncer.add(&papers, &id, "İki").unwrap();
+    let there = two.join("in").join("Belgeler").join("a.txt");
+    assert!(until(20, || fs::read_to_string(&there).is_ok_and(|t| t == "1")));
+    // seen in the network as well: that way is taken
+    let near = Device { ip: "127.0.0.1".into(), port: b.engine.shared.listening.load(Ordering::SeqCst), name: "İki".into(), hostname: String::new(), fingerprint: Some(id.clone()), online: true, manual: true };
+    // first somebody else who only uses the name, then a port where nobody is: the tunnel stays the way
+    let c = program(&folder("sync3"), "Üç", 39757, &Board::default(), |_| {});
+    let liar = Device { port: c.engine.shared.listening.load(Ordering::SeqCst), ..near.clone() };
+    let nobody = Device { port: 39650, ..near.clone() };
+    a.engine.discovery.put_manual(liar.clone());
+    a.engine.discovery.put_manual(nobody);
+    fs::write(papers.join("lie.txt"), "0").unwrap();
+    assert!(until(20, || fs::read_to_string(there.with_file_name("lie.txt")).is_ok_and(|t| t == "0")));
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(a.engine.discovery.ways().iter().filter(|d| d.online).map(Device::key).collect::<Vec<_>>(), [a.far().unwrap().key()]);
+    assert_eq!(a.questions.load(Ordering::SeqCst), 0, "nobody is asked about it");
+    a.engine.discovery.put_manual(near.clone());
+    assert!(until(20, || a.engine.discovery.ways().iter().any(|d| d.online && !d.remote())), "the right one is taken");
+    let used = Arc::new(AtomicBool::new(false));
+    fs::write(papers.join("b.txt"), "2").unwrap();
+    assert!(until(20, || {
+        if a.engine.shared.jobs.all().iter().any(|j| j.read(|t| t.device_ip == "127.0.0.1")) {
+            used.store(true, Ordering::SeqCst);
+        }
+        fs::read_to_string(there.with_file_name("b.txt")).is_ok_and(|t| t == "2")
+    }));
+    assert!(used.load(Ordering::SeqCst));
+    let ways = || a.engine.discovery.ways().iter().map(Device::key).collect::<Vec<_>>();
+    assert_eq!(ways(), [near.key()], "once in the list");
+    // another name at the address that was right does not inherit that
+    let other = Device { fingerprint: Some("cd".repeat(16)), ..near.clone() };
+    assert!(other.way() != near.way());
+    // it leaves this network: the tunnel's entry alone is left
+    a.engine.discovery.put_manual(Device { online: false, ..near });
+    assert_eq!(ways(), [a.far().unwrap().key()], "once in the list");
+    a.engine.stop();
+    b.engine.stop();
+    c.engine.stop();
+    let _ = fs::remove_dir_all(&c.dir);
+    let _ = (fs::remove_dir_all(one), fs::remove_dir_all(two));
+}
+
+#[test]
+fn a_list_that_cannot_be_read_is_not_written_over() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (one, two, three, board) = (folder("locked1"), folder("locked2"), folder("locked3"), Board::default());
+    let a = program(&one, "Bir", 39758, &board, |_| {});
+    let b = program(&two, "İki", 39759, &board, |_| {});
+    let c = program(&three, "Üç", 39760, &board, |_| {});
+    pair(&a, &b, true, true);
+    a.engine.stop();
+    drop(a);
+    // another program holds the file while we start
+    let file = one.join("data").join("remote_devices.json");
+    let held = fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+    let a = program(&one, "Bir", 39758, &board, |_| {});
+    assert_eq!(a.engine.remote.view()["devices"], serde_json::json!([]));
+    let code = a.engine.remote.pair_show(true).unwrap();
+    c.engine.remote.pair_type(&code, true).unwrap();
+    assert!(until(20, || a.pairing()["error"] == "remote_save"), "{}", a.pairing());
+    // free again: the new one stands next to the old one
+    drop(held);
+    pair(&a, &c, true, true);
+    let names = || a.engine.remote.view()["devices"].as_array().unwrap().iter().filter(|d| d["state"] == "up").map(|d| d["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert!(until(25, || names() == ["İki", "Üç"]), "{}", a.engine.remote.view());
+    for p in [a, b, c] {
+        p.engine.stop();
+        let _ = fs::remove_dir_all(&p.dir);
+    }
+}

@@ -12,11 +12,14 @@
   import { isActive, PHONE, store } from "./store.svelte";
   import { tr, trf } from "./tr";
   import { ago, percent, rate } from "./format";
+  import { remoteLine } from "./remote";
   import type { DeviceView, Transfer } from "./api";
 
   const devices = $derived(store.app?.devices ?? []);
   const online = $derived(devices.filter((d) => d.online).length);
   const web = $derived(store.app?.web ?? null);
+  const code = $derived(store.app?.remote.pairing?.error ? "" : (store.app?.remote.pairing?.code ?? ""));
+  const far = (d: DeviceView) => (d.remote ? store.app?.remote.devices.find((r) => r.key === d.key) : undefined);
   let scanning = $state(false);
   let menu = $state<{ d: DeviceView; x: number; y: number } | null>(null);
   let menuEl = $state<HTMLDivElement | null>(null);
@@ -109,6 +112,9 @@
                 {d.online ? tr("dropHere") : tr("dropAway")}
               {:else if m}
                 <Icon name={m.send ? "arrowUp" : "arrowDown"} size={11} /> {rate(m.speed, store.lang)}
+              {:else if far(d)}
+                {const line = $derived(remoteLine(far(d)!))}
+                <span class={line.tone} {@attach tip(() => line.tip && tr(line.tip))}>{tr(line.key)}{line.delay ? ` · ${trf("remoteDelay", { ms: line.delay })}` : ""}</span>
               {:else if d.online}
                 <span class="mono">{d.ip}</span>
               {:else if d.lastSeen}
@@ -139,6 +145,13 @@
     {/each}
   </div>
 
+  {#if code}
+    <button class="card phone code" in:fade={{ duration: 180 }} onclick={() => (store.panel = { kind: "add" })}>
+      <span class="pic"><Icon name="key" size={18} /></span>
+      <span class="txt"><b class="mono">{code}</b><small>{tr("remoteOpenHint")}</small></span>
+      <span class="spin" aria-hidden="true"></span>
+    </button>
+  {/if}
   <button class={["card phone", { over: store.over === PHONE, on: web }]} data-device={PHONE} onclick={() => (store.panel = { kind: "phone" })}>
     <span class="pic"><Icon name="phone" size={19} /></span>
     <span class="txt">
@@ -152,18 +165,22 @@
 {#if menu}
   <div class="ctx-back" role="presentation" onmousedown={() => (menu = null)} oncontextmenu={(e) => { e.preventDefault(); menu = null; }}></div>
   <div class="ctx" role="menu" tabindex="-1" bind:this={menuEl} style:visibility="hidden">
-    <button role="menuitem" onclick={() => choose((d) => store.pickAndSend(false, [d.key]))}><Icon name="file" size={15} />{tr("deviceSendFiles")}</button>
-    <button role="menuitem" onclick={() => choose((d) => store.pickAndSend(true, [d.key]))}><Icon name="folder" size={15} />{tr("deviceSendFolder")}</button>
-    <button role="menuitem" onclick={() => choose((d) => (store.panel = { kind: "text", devices: [d.key] }))}><Icon name="text" size={15} />{tr("deviceSendText")}</button>
-    <button role="menuitem" onclick={() => choose((d) => (store.panel = { kind: "sync", folder: "", device: d.key }))}><Icon name="sync" size={15} />{tr("deviceSync")}</button>
+    <button role="menuitem" onclick={() => choose((d) => store.pickAndSend(false, [d.key]))}><Icon name="file" size={15} hued />{tr("deviceSendFiles")}</button>
+    <button role="menuitem" onclick={() => choose((d) => store.pickAndSend(true, [d.key]))}><Icon name="folder" size={15} hued />{tr("deviceSendFolder")}</button>
+    <button role="menuitem" onclick={() => choose((d) => (store.panel = { kind: "text", devices: [d.key] }))}><Icon name="text" size={15} hued />{tr("deviceSendText")}</button>
+    <button role="menuitem" onclick={() => choose((d) => (store.panel = { kind: "sync", folder: "", device: d.key }))}><Icon name="sync" size={15} hued />{tr("deviceSync")}</button>
     <hr />
     {#if devices.length > 1}
       {const on = $derived(store.targets.includes(menu.d.key))}
-      <button role="menuitem" onclick={() => choose((d) => store.choose(d.key, "too"))}><Icon name={on ? "minus" : "check"} size={15} />{tr(on ? "deviceUnselect" : "deviceSelect")}</button>
+      <button role="menuitem" onclick={() => choose((d) => store.choose(d.key, "too"))}><Icon name={on ? "minus" : "check"} size={15} hued />{tr(on ? "deviceUnselect" : "deviceSelect")}</button>
     {/if}
-    <button role="menuitem" onclick={() => choose((d) => void store.copy(d.ip))}><Icon name="copy" size={15} />{tr("deviceCopyIp")}</button>
-    <button role="menuitem" onclick={() => choose((d) => (store.panel = { kind: "rename", device: d.key }))}><Icon name="edit" size={15} />{tr("deviceRename")}</button>
-    <button class="danger" role="menuitem" onclick={() => choose((d) => void store.run("forget_device", { key: d.key }))}><Icon name="trash" size={15} />{tr("deviceForget")}</button>
+    {#if !menu.d.remote}
+      <button role="menuitem" onclick={() => choose((d) => void store.copy(d.ip))}><Icon name="copy" size={15} hued />{tr("deviceCopyIp")}</button>
+    {:else if !menu.d.online}
+      <button role="menuitem" onclick={() => choose((d) => void store.run("remote_retry", { fingerprint: far(d)?.fingerprint ?? "" }))}><Icon name="refresh" size={15} hued />{tr("remoteRetry")}</button>
+    {/if}
+    <button role="menuitem" onclick={() => choose((d) => (store.panel = { kind: "rename", device: d.key }))}><Icon name="edit" size={15} hued />{tr("deviceRename")}</button>
+    <button class="danger" role="menuitem" onclick={() => choose((d) => void store.run("forget_device", { key: d.key }))}><Icon name="trash" size={15} hued />{tr(menu.d.remote ? "remoteRemove" : "deviceForget")}</button>
   </div>
 {/if}
 
@@ -254,6 +271,19 @@
   }
   .phone .txt {
     flex: 1;
+  }
+  .phone.code {
+    margin-bottom: 8px;
+  }
+  .phone.code b {
+    font-size: 12px;
+    letter-spacing: 0.02em;
+  }
+  small .warn {
+    color: var(--warn-text);
+  }
+  small .ok {
+    color: var(--ok-text);
   }
   .phone small {
     overflow: hidden;

@@ -12,7 +12,7 @@ use tt_net::discovery::Device;
 use tt_net::engine::Engine;
 use tt_net::job::Job;
 
-use crate::appstate::{AppState, lock};
+use crate::appstate::{AppState, lock, records_of};
 use crate::groups::group_id;
 use crate::{autostart, dialogs, system};
 
@@ -390,7 +390,7 @@ pub fn scan(state: S) -> Result<usize, String> {
     if SCANNING.swap(true, Ordering::SeqCst) {
         return Err("scan_running".into());
     }
-    let known: Vec<Ipv4Addr> = engine.shared.store.devices().iter().filter_map(|k| k.ip.parse().ok()).collect();
+    let known: Vec<Ipv4Addr> = engine.shared.store.devices().iter().filter(|k| !tt_net::remote::is_own_address(&k.ip)).filter_map(|k| k.ip.parse().ok()).collect();
     let found = engine.discovery.scan(Duration::from_secs(4), &known, true, false, |_| false);
     SCANNING.store(false, Ordering::SeqCst);
     state.bump();
@@ -426,7 +426,10 @@ fn address(key: &str) -> Result<(String, u16), String> {
 pub fn forget_device(state: S, key: String) -> Result<(), String> {
     let engine = engine(&state)?;
     let (ip, port) = address(&key)?;
-    engine.discovery.forget(&key);
+    match engine.discovery.find(&key).filter(Device::remote).and_then(|d| d.fingerprint) {
+        Some(fingerprint) => _ = engine.remote.remove(&fingerprint),
+        None => engine.discovery.forget(&key),
+    }
     engine.shared.store.remove_device(&ip, port);
     state.bump();
     Ok(())
@@ -437,7 +440,9 @@ pub fn star_device(state: S, key: String, on: bool) -> Result<(), String> {
     let engine = engine(&state)?;
     let d = device(engine, &key)?;
     engine.shared.store.put_device(&d.ip, d.port, &d.name, &d.hostname);
-    engine.shared.store.set_favorite(&d.ip, d.port, on);
+    for (ip, port) in records_of(engine, &d) {
+        engine.shared.store.set_favorite(&ip, port, on);
+    }
     state.bump();
     Ok(())
 }
@@ -449,9 +454,57 @@ pub fn rename_device(state: S, key: String, name: String) -> Result<(), String> 
     let d = device(engine, &key)?;
     let name = tt_core::names::clean_display_name(&name);
     engine.shared.store.put_device(&d.ip, d.port, &d.name, &d.hostname);
-    engine.shared.store.set_custom_name(&d.ip, d.port, (!name.is_empty() && name != d.name).then_some(name.as_str()));
+    for (ip, port) in records_of(engine, &d) {
+        engine.shared.store.set_custom_name(&ip, port, (!name.is_empty() && name != d.name).then_some(name.as_str()));
+    }
     state.bump();
     Ok(())
+}
+
+// ------------------------------------------------------------------ devices outside this network
+
+/// A code for the other computer; until it is used, cancelled or a day old. `accept`: what it sends is taken without asking.
+#[tauri::command(async)]
+pub fn remote_show(state: S, accept: bool) -> Result<String, String> {
+    let engine = engine(&state)?;
+    if !state.flag("advanced", "remote_enabled") {
+        state.set("remote", &true.into())?;
+    }
+    Ok(engine.remote.pair_show(accept)?)
+}
+
+/// The code the other computer shows. How it goes stands in the state (`remote.pairing`).
+#[tauri::command(async)]
+pub fn remote_type(state: S, code: String, accept: bool) -> Result<(), String> {
+    let engine = engine(&state)?;
+    if !state.flag("advanced", "remote_enabled") {
+        state.set("remote", &true.into())?;
+    }
+    Ok(engine.remote.pair_type(&code, accept)?)
+}
+
+#[tauri::command(async)]
+pub fn remote_cancel(state: S) -> Result<(), String> {
+    engine(&state)?.remote.pair_cancel();
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub fn remote_retry(state: S, fingerprint: String) -> Result<(), String> {
+    engine(&state)?.remote.retry(&fingerprint);
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub fn remote_remove(state: S, fingerprint: String) -> Result<bool, String> {
+    let engine = engine(&state)?;
+    let key = engine.discovery.devices().into_iter().find(|d| d.remote() && d.fingerprint.as_deref() == Some(&fingerprint)).map(|d| (d.ip, d.port));
+    let gone = engine.remote.remove(&fingerprint);
+    if let Some((ip, port)) = key {
+        engine.shared.store.remove_device(&ip, port);
+    }
+    state.bump();
+    Ok(gone)
 }
 
 // ------------------------------------------------------------------ questions and trust

@@ -1,8 +1,9 @@
 //! One object the app works with: listening, devices, sending, going on by itself after a break, folder sync.
 
-use crate::client::{Policy, Target, send_text};
+use crate::client::{Policy, Session, Target, send_text};
 use crate::discovery::{Device, Discovery};
 use crate::job::{Job, lock};
+use crate::remote::{Places, Remote};
 use crate::send::{gather, launch, send};
 use crate::server::Server;
 use crate::shared::{Event, Events, Paths, Settings, Shared};
@@ -27,6 +28,9 @@ const PROBE_EVERY: Duration = Duration::from_secs(15);
 /// A device in sight whose connections keep breaking: the pause before the next round on our own, and how many rounds.
 const NEXT_ROUND: Duration = Duration::from_secs(30);
 const ROUNDS: u32 = 6;
+/// How often the straight way to a paired device is looked at again: one that was right, and one that was not.
+const WAY_RIGHT: Duration = Duration::from_secs(120);
+const WAY_WRONG: Duration = Duration::from_secs(20);
 
 pub struct Engine {
     pub shared: Arc<Shared>,
@@ -34,11 +38,15 @@ pub struct Engine {
     pub syncer: Arc<Syncer>,
     /// "Telefonla Paylaş"; off until the user starts it.
     pub web: Arc<WebShare>,
+    /// Paired devices outside this network.
+    pub remote: Arc<Remote>,
     server: Server,
     /// Waiting job → (rounds done, when the last one ended).
     rounds: Mutex<HashMap<String, (u32, Instant)>>,
-    /// Devices in sight, by device id: finds the moment one appears.
+    /// Devices in sight, by address: finds the moment one appears.
     present: Mutex<HashMap<String, bool>>,
+    /// Ways here to devices that are also paired → when we look at them again.
+    looked: Mutex<HashMap<String, Instant>>,
 }
 
 pub fn target_of(device: &Device) -> Option<Target> {
@@ -46,12 +54,19 @@ pub fn target_of(device: &Device) -> Option<Target> {
 }
 
 fn by_fingerprint(discovery: &Discovery, fingerprint: &str) -> Option<Target> {
-    let devices = discovery.devices();
-    devices.iter().find(|d| d.online && d.fingerprint.as_deref().is_some_and(|f| f.eq_ignore_ascii_case(fingerprint))).and_then(target_of)
+    let devices = discovery.ways();
+    let here = devices.iter().filter(|d| d.online && d.fingerprint.as_deref().is_some_and(|f| f.eq_ignore_ascii_case(fingerprint)));
+    here.min_by_key(|d| d.remote()).and_then(target_of)
 }
 
 impl Engine {
     pub fn new(paths: Paths, settings: Settings, events: Events) -> io::Result<Arc<Self>> {
+        let places = Places::from_host(paths.ports.host);
+        Self::with_places(paths, settings, events, places)
+    }
+
+    /// `places`: where paired devices outside this network are met (tests stay on this computer).
+    pub fn with_places(paths: Paths, settings: Settings, events: Events, places: Places) -> io::Result<Arc<Self>> {
         let shared = Shared::new(paths, settings, events)?;
         Ok(Arc::new_cyclic(|me: &Weak<Self>| {
             let (who, me) = (shared.clone(), me.clone());
@@ -63,7 +78,8 @@ impl Engine {
             let discovery = Discovery::new(Arc::new(move || (who.me(), who.listening.load(Ordering::SeqCst))), Arc::new(changed), shared.paths.ports.clone());
             let seen = discovery.clone();
             let syncer = Syncer::new(shared.clone(), Box::new(move |fingerprint| by_fingerprint(&seen, fingerprint)));
-            Self { server: Server::new(shared.clone()), web: WebShare::new(shared.clone()), shared, discovery, syncer, rounds: Mutex::default(), present: Mutex::default() }
+            let remote = Remote::new(shared.clone(), discovery.clone(), places);
+            Self { server: Server::new(shared.clone()), remote, web: WebShare::new(shared.clone()), shared, discovery, syncer, rounds: Mutex::default(), present: Mutex::default(), looked: Mutex::default() }
         }))
     }
 
@@ -71,6 +87,7 @@ impl Engine {
     pub fn start(self: &Arc<Self>, patience: Duration) -> io::Result<u16> {
         self.restore();
         let port = self.server.start(patience);
+        self.remote.start();
         self.discovery.start()?;
         self.syncer.start()?;
         let me = Arc::downgrade(self);
@@ -78,6 +95,7 @@ impl Engine {
             let mut probed = Instant::now();
             while let Some(me) = me.upgrade().filter(|m| !m.shared.is_closing()) {
                 me.continue_waiting(None);
+                me.look_at_ways();
                 if probed.elapsed() > PROBE_EVERY {
                     me.probe_manual();
                     probed = Instant::now();
@@ -93,6 +111,7 @@ impl Engine {
     pub fn stop(&self) {
         self.shared.closing.store(true, Ordering::SeqCst);
         self.web.stop();
+        self.remote.stop();
         self.discovery.stop();
         self.server.stop();
         let until = Instant::now() + Duration::from_secs(3);
@@ -104,10 +123,15 @@ impl Engine {
     /// Takes over changed settings at once; a new port moves the listener.
     pub fn apply(&self, settings: Settings) -> io::Result<()> {
         let old = self.shared.settings();
-        let (port, name) = (settings.port != old.port, settings.device_name != old.device_name);
+        let (port, name, remote) = (settings.port != old.port, settings.device_name != old.device_name, settings.remote != old.remote);
         self.shared.set_settings(settings);
         if port {
-            self.server.start(Duration::ZERO)?;
+            let moved = self.server.start(Duration::ZERO);
+            self.remote.follow_port();
+            moved?;
+        }
+        if remote {
+            self.remote.apply();
         }
         if port || name {
             self.discovery.refresh();
@@ -123,7 +147,7 @@ impl Engine {
         }
         (self.shared.events)(Event::Device(device.clone()));
         let Some(fingerprint) = device.fingerprint.as_deref() else { return };
-        let appeared = lock(&self.present).insert(fingerprint.into(), device.online) != Some(device.online) && device.online;
+        let appeared = lock(&self.present).insert(device.key(), device.online) != Some(device.online) && device.online;
         if appeared {
             self.syncer.device_seen(fingerprint);
             lock(&self.rounds).clear();
@@ -155,6 +179,61 @@ impl Engine {
             let online = connect(SocketAddrV4::new(ip, device.port), Duration::from_millis(1500)).is_ok();
             if online != device.online {
                 self.discovery.put_manual(Device { online, ..device });
+            }
+        }
+    }
+
+    /// Paired devices that call from this network too: does the call come from them, and can we get there?
+    fn look_at_ways(self: &Arc<Self>) {
+        let all = self.discovery.devices();
+        let paired = |d: &Device| d.fingerprint.is_some() && all.iter().any(|r| r.remote() && r.fingerprint == d.fingerprint);
+        let now = Instant::now();
+        let due: Vec<Device> = {
+            let mut looked = lock(&self.looked);
+            looked.retain(|way, _| {
+                let there = all.iter().any(|d| d.online && &d.way() == way);
+                if !there {
+                    self.discovery.set_proven(way, false);
+                }
+                there
+            });
+            all.iter().filter(|d| d.online && !d.remote() && paired(d)).filter(|d| {
+                let again = looked.get(&d.way()).is_none_or(|at| *at <= now);
+                if again {
+                    looked.insert(d.way(), now + WAY_WRONG);
+                }
+                again
+            }).cloned().collect()
+        };
+        for device in due {
+            let me = self.clone();
+            let look = move || {
+                let right = me.leads_there(&device);
+                if right && let Some(at) = lock(&me.looked).get_mut(&device.way()) {
+                    *at = now + WAY_RIGHT;
+                }
+                if me.discovery.set_proven(&device.way(), right) {
+                    log::info!("{}: the way through this network is {}", device.key(), if right { "right" } else { "wrong" });
+                    (me.shared.events)(Event::Device(device));
+                }
+            };
+            let _ = thread::Builder::new().name("way".into()).spawn(look);
+        }
+    }
+
+    /// Shakes hands and leaves: only the paired device itself has the key to its certificate.
+    fn leads_there(&self, device: &Device) -> bool {
+        let (Some(target), Some(fingerprint)) = (target_of(device), device.fingerprint.clone()) else { return false };
+        let closing = self.shared.closing.clone();
+        let policy = Policy::Strict { fingerprints: vec![fingerprint], pin: false };
+        match Session::open(&self.shared, &target, &policy, &(Arc::new(move || closing.load(Ordering::SeqCst)) as _)) {
+            Ok(session) => {
+                session.wire.close();
+                true
+            }
+            Err(e) => {
+                log::debug!("{}: {e:?}", device.key());
+                false
             }
         }
     }

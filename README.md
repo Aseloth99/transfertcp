@@ -2,7 +2,7 @@
 
 # TransferTCP
 
-**Send files, folders and texts between computers on the same network. No account, no cloud, no size limit.**
+**Send files, folders and texts between computers, on the same network or in another city. No account, no cloud, no size limit.**
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue)
 ![Platform: Windows](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D6)
@@ -35,6 +35,8 @@ history of version 1, and it still sends to and receives from computers that run
 - **Nothing starts over.** An interrupted transfer waits for the device and goes on from the byte where it stopped,
   even after both computers were restarted. SHA-256 confirms that what arrived is what was sent.
 - **Speed at a glance.** A live graph of the last minute, both ways, with the time left and what is still to go.
+- **A computer on another network is in the list too.** Pair two computers once with a code (the one at home and the one at
+  school, say); from then on they find each other on whatever network they are, and files go straight from one to the other, encrypted.
 - **Folder Sync.** Keep a folder up to date on another computer: new and changed files go by themselves, one way, and
   nothing is ever deleted on the other side.
 - **Share with Phone.** Scan a code and a page opens on the phone, no app needed: send photos to the computer, take files
@@ -90,6 +92,22 @@ of a home network; use it on networks you trust.
 </picture>
 </div>
 
+### Computers on another network
+
+Open the **Another Network** tab with the **+** above the device list. One computer shows a code of 16 letters and digits, and you
+type it on the other; it works once, for 24 hours at most, while TransferTCP runs on the computer that shows it. After that the
+device stands in the list on both sides (*Remote · direct*), and everything works with it as on the same network:
+files, folders, texts, folder sync.
+
+- For a computer nobody sits at, **Take its files without asking** can be switched on.
+- The two programs find each other through sealed notes on the public server [ntfy.sh](https://ntfy.sh). No file and no name goes
+  there; it sees a topic with a random name, short encrypted notes and, like every website, the address that connects. To learn its
+  own outside address, each program also asks public STUN servers.
+- The connection is opened straight through both routers (UDP). Some company and school networks do not allow that; the window
+  then says so, and what can be done.
+- Settings → Security lists the paired devices; end a pair there, or switch all of them off with one switch. The program of somebody
+  who never pairs a device connects to none of these servers.
+
 ### Folder Sync
 
 Choose a folder and a device: what is new or changed goes there by itself, a few seconds after you save it, and whatever
@@ -137,6 +155,7 @@ Where things are stored:
 | Settings | `%APPDATA%\TransferTCP\config.json` (the same file as version 1) |
 | Identity of this computer | `%LOCALAPPDATA%\TransferTCP\certs\` |
 | Known devices | `%LOCALAPPDATA%\TransferTCP\trusted_devices.json` |
+| Paired devices on other networks | `%LOCALAPPDATA%\TransferTCP\remote_devices.json` (their keys are protected with your Windows account) |
 | History, folder syncs, waiting transfers | `%LOCALAPPDATA%\TransferTCP\transfertcp.db` |
 | Log | `%LOCALAPPDATA%\TransferTCP\logs\` (never file contents or texts) |
 | Previous version after an update | `%LOCALAPPDATA%\TransferTCP\update\` until the new one has run for a minute |
@@ -157,9 +176,10 @@ Where things are stored:
 
 | | |
 |---|---|
-| Ports | TCP 38520 for transfers (Settings → Transfer), UDP 38521 to find devices (38522 or 38523 when it is taken), and a TCP port for the phone's page while sharing is on. |
+| Ports | TCP 38520 for transfers (Settings → Transfer), UDP 38521 to find devices (38522 or 38523 when it is taken), and a TCP port for the phone's page while sharing is on. For devices paired over the internet only outgoing traffic: HTTPS to ntfy.sh (the meeting point), STUN to learn the public address, and UDP straight to the other computer. |
 | Encryption | TLS 1.3 with [rustls](https://github.com/rustls/rustls) and aws-lc-rs. Between two computers with version 2 the key exchange is X25519MLKEM768, which also protects against a later decryption with a quantum computer. |
 | Identity | Every installation makes its own certificate on the first run. Both sides show theirs, and it is remembered with the first accepted or confirmed transfer; from then on nobody else can pass for that device. A changed certificate is asked about, with a code you can compare with **Identity Code of This Computer** on the other side. |
+| Devices on another network | A code of 80 bits introduces the two computers, then a shared secret of 32 bytes stays. Between the programs stands a QUIC tunnel (TLS 1.3) whose two ends prove to each other that they know the secret; inside it goes the usual encrypted transfer with its certificates checked. |
 | Limits | Requests from one address are limited, a declined device cannot ask again right away, and names, sizes and paths that come from outside are checked before use. |
 
 There is no certificate authority on a home network: the first contact rests on your yes. **Encrypt Transfers** can be
@@ -242,8 +262,9 @@ transfertcp/
 │   ├── tt-core/       pure logic, no network: protocol messages, settings, trust records, admission of incoming sends,
 │   │                  file names, transfer states
 │   ├── tt-win/        Windows layer: network interfaces, files and free space, the identity of the device
-│   └── tt-net/        the engine: device discovery, TLS, sending and receiving with resume, folder sync, the phone's page
-│                      (web/), the SQLite store
+│   ├── tt-net/        the engine: device discovery, TLS, sending and receiving with resume, folder sync, the phone's page
+│   │                  (web/), the SQLite store
+│   └── link-kit/      the way to a computer on another network: meeting point, hole punching, QUIC tunnel
 ├── src-tauri/         the app: windows, tray, notifications, updater, Explorer menu, unattended install, start at login,
 │                      --cli
 ├── src/               Svelte 5 interface: main window, dialogs, settings, tray menu; app.css (Neumorphic) and glass.css
@@ -252,7 +273,7 @@ transfertcp/
 └── docs/              README images
 ```
 
-Transfers use one thread per connection and non-blocking sockets, no async runtime. Reading, encrypting and writing overlap, so a
+Transfers use one thread per connection and non-blocking sockets; only the tunnel to other networks runs on tokio, and only once a device is paired. Reading, encrypting and writing overlap, so a
 fast network and not the program is the limit.
 
 ## License

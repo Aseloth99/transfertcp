@@ -1,5 +1,6 @@
 //! The Windows calls of TransferTCP. Windows only, like the app.
 
+pub mod dpapi;
 pub mod files;
 pub mod hwid;
 pub mod netif;

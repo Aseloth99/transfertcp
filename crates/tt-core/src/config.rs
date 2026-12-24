@@ -25,7 +25,7 @@ fn defaults() -> Map<String, Value> {
         "ui": {"theme": "system", "language": "auto", "accent": "cyan", "design": "neumorphic"},
         "advanced": {
             "enable_logging": true, "log_level": "WARNING", "auto_update_check": true, "auto_update_install": true,
-            "encryption_enabled": true, "accept_from_anyone": false, "last_update_check": null,
+            "encryption_enabled": true, "accept_from_anyone": false, "remote_enabled": true, "last_update_check": null,
             "declined_update_version": null, "update_type": "auto", "dismissed_notice": "",
         },
     }) else {

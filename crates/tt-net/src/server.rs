@@ -2,6 +2,7 @@
 
 use crate::identity::announced_cert;
 use crate::receive::{After, receive_file, stamp_of};
+use crate::remote::is_own_address;
 use crate::shared::{Event, Shared};
 use crate::slots::Ticket;
 use crate::tls;
@@ -133,7 +134,8 @@ fn serve(shared: &Arc<Shared>, socket: TcpStream, ip: Ipv4Addr) -> Result<(), Wi
         wire.close();
         return Ok(());
     }
-    let encrypt = shared.settings().encrypt && hello.flag("supports_encryption").unwrap_or(false);
+    // from outside this network never in the clear, whatever the setting says
+    let encrypt = (shared.settings().encrypt || is_own_address(&ip.to_string())) && hello.flag("supports_encryption").unwrap_or(false);
     let features = negotiate(&hello.data);
     wire.send(&handshake_ack(&shared.paths.fingerprint, encrypt))?;
     if encrypt {
@@ -257,7 +259,7 @@ fn take_sync(shared: &Arc<Shared>, wire: &mut Wire, peer: &Peer, request: &Messa
         return Err(WireError::Garbage);
     }
     let (fingerprint, proof) = peer.identity();
-    let journal = shared.store.received_journal(&format!("{fingerprint}|{proof}"), &sync_id);
+    let journal = shared.store.received_journal(&format!("{fingerprint}|{proof}"), &sync_id, files.iter().map(|f| f.path.as_str()));
     let root = shared.settings().folder.clone();
     let need = needed(&files, &journal, |path| {
         let place: PathBuf = target_components(Some(path), path).iter().fold(root.clone(), |p, c| p.join(c));

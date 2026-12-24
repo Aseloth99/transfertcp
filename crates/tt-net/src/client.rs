@@ -1,6 +1,7 @@
 //! A connection to a receiver: handshake, TLS, and whether it is the device it claims to be.
 
 use crate::job::lock;
+use crate::remote::is_own_address;
 use crate::shared::Shared;
 use crate::tls;
 use crate::wire::{StopCheck, Wire, WireError};
@@ -86,7 +87,8 @@ impl Session {
         }
         let settings = shared.settings();
         let ip = target.ip.to_string();
-        let encrypt = settings.encrypt || matches!(policy, Policy::Strict { .. });
+        let remote = is_own_address(&ip);
+        let encrypt = settings.encrypt || remote || matches!(policy, Policy::Strict { .. });
         let socket = connect(SocketAddrV4::new(target.ip, target.port), CONNECT).map_err(SendError::Connect)?;
         let mut wire = Wire::new(socket, HANDSHAKE, stop.clone());
         wire.send(&handshake(&shared.me(), encrypt, encrypt.then_some(shared.identity.pem.as_str()))).map_err(send_error)?;
@@ -98,6 +100,9 @@ impl Session {
             _ => return Err(SendError::BadAnswer("handshake")),
         }
         let secure = encrypt && answer.flag("supports_encryption").unwrap_or(false);
+        if remote && !secure {
+            return Err(SendError::EncryptionRequired);
+        }
         let claimed = answer.text("fingerprint").unwrap_or("").trim().to_lowercase();
         if let Policy::Strict { fingerprints, .. } = policy {
             if !secure {
@@ -158,7 +163,7 @@ impl Session {
         if !claimed.is_empty() {
             *lock(&shared.receiver) = Some(claimed.clone());
         }
-        let near = target.ip.is_private() || target.ip.is_link_local() || target.ip.is_loopback();
+        let near = !remote && (target.ip.is_private() || target.ip.is_link_local() || target.ip.is_loopback());
         let piece = match (secure, near) {
             (true, true) => PIECE_LAN,
             (true, false) => PIECE_WAN,

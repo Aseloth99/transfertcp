@@ -21,6 +21,15 @@
   --warn-text: #8a4509;
   --bad-text: #a8271f;
   --on-accent: #141414;
+  /* The colours of the icons in menus and on the settings' pages (hues.ts says which icon has which). */
+  --hue-blue: #1f5fc4;
+  --hue-teal: #00707b;
+  --hue-green: #1c7a41;
+  --hue-yellow: #8a6200;
+  --hue-orange: #b04a00;
+  --hue-red: #b8302a;
+  --hue-violet: #6b3fc4;
+  --hue-pink: #b02a78;
 
   --raised: 6px 6px 14px var(--lo), -6px -6px 14px var(--hi);
   --raised-sm: 3px 3px 7px var(--lo), -3px -3px 7px var(--hi);
@@ -45,6 +54,14 @@
   --warn-text: var(--warn);
   --bad-text: #ff7b72;
   --on-accent: #141414;
+  --hue-blue: #7ab0ff;
+  --hue-teal: #4fd3dc;
+  --hue-green: #6bdc93;
+  --hue-yellow: #ffd54f;
+  --hue-orange: #ffa45c;
+  --hue-red: #ff8a80;
+  --hue-violet: #bda3ff;
+  --hue-pink: #ff94c9;
   color-scheme: dark;
 }
 * {

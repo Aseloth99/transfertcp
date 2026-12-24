@@ -1,5 +1,6 @@
 <script lang="ts">
   /** The window's own dialogs: which device, a text, a device by address, a device's name, a folder in sync. */
+  import AddDialog from "./AddDialog.svelte";
   import Dialog from "./Dialog.svelte";
   import DevicePick from "./DevicePick.svelte";
   import PhoneDialog from "./PhoneDialog.svelte";
@@ -17,7 +18,6 @@
 
   let to = $state<string[]>([]);
   let text = $state("");
-  let address = $state("");
   let name = $state("");
   let folder = $state("");
   let busy = $state(false);
@@ -41,7 +41,6 @@
       to = p.devices;
       text = p.text ?? "";
     }
-    if (p.kind === "add") address = "";
     if (p.kind === "rename") {
       const d = store.app?.devices.find((x) => x.key === p.device);
       name = d?.custom ? d.name : "";
@@ -100,10 +99,6 @@
     }
     close();
     store.say("success", keys.length > 1 ? trf("text_sent_many", { n: keys.length }) : trf("text_sent", { name: nameOf(keys[0]) }));
-  }
-  async function addDevice() {
-    let added = "";
-    if (address.trim() && (await run(async () => (added = await call<string>("add_device", { address: address.trim() }))))) store.say("success", trf("deviceAdded", { name: added }));
   }
   async function rename() {
     if (panel?.kind !== "rename") return;
@@ -185,15 +180,7 @@
     {/snippet}
   </Dialog>
 {:else if panel?.kind === "add"}
-  <Dialog title={tr("addTitle")} icon="plus" onClose={close}>
-    <p class="hint">{tr("addHint")}</p>
-    <input class="field mono" bind:this={field} bind:value={address} placeholder="192.168.1.20" spellcheck="false" aria-label={tr("addTitle")} onkeydown={enter(addDevice)} />
-    {@render trouble()}
-    {#snippet actions()}
-      <button class="btn" onclick={close}>{tr("cancel")}</button>
-      <button class="btn primary" disabled={!address.trim() || busy} onclick={addDevice}>{#if busy}<span class="spin"></span>{/if}{tr(busy ? "addSearching" : "addButton")}</button>
-    {/snippet}
-  </Dialog>
+  <AddDialog />
 {:else if panel?.kind === "rename"}
   {const d = $derived(devices.find((x) => x.key === panel.device))}
   <Dialog title={tr("renameTitle")} icon="edit" onClose={close}>

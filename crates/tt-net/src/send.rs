@@ -408,19 +408,26 @@ impl Batch {
     fn keep_only(&self, shared: &Arc<Shared>, need: &HashSet<usize>, entries: &[SyncEntry]) {
         let mut waiting = lock(&self.waiting);
         waiting.clear();
+        let mut there: Vec<usize> = Vec::new();
         for (i, job) in self.all.iter().enumerate() {
-            if need.contains(&i) {
-                waiting.push_back(job.clone());
-            } else {
-                // Already there: no card, no history.
-                if let Some(sync_id) = &self.sync {
-                    shared.store.put_sent(sync_id, &entries[i].path, Stamp { size: entries[i].size, mtime_ns: entries[i].mtime_ns });
-                }
-                job.busy.store(false, Ordering::SeqCst);
-                shared.jobs.remove(std::slice::from_ref(&job.id));
-                shared.store.remove_history(std::slice::from_ref(&job.id));
-                (shared.events)(Event::Job(job.id.clone()));
-            }
+            if need.contains(&i) { waiting.push_back(job.clone()) } else { there.push(i) }
+        }
+        if there.is_empty() {
+            return;
+        }
+        // Already there: no card, no history. All in one go, a folder can have a hundred thousand of them.
+        if let Some(sync_id) = &self.sync {
+            shared.store.put_sent(sync_id, there.iter().map(|&i| (entries[i].path.as_str(), Stamp { size: entries[i].size, mtime_ns: entries[i].mtime_ns })));
+        }
+        let ids: Vec<String> = there.iter().map(|&i| self.all[i].id.clone()).collect();
+        shared.store.remove_history(&ids);
+        // Whoever waits for these jobs goes on from here: everything about them is written by now.
+        for &i in &there {
+            self.all[i].busy.store(false, Ordering::SeqCst);
+        }
+        shared.jobs.remove(&ids);
+        for id in ids {
+            (shared.events)(Event::Job(id));
         }
     }
 
@@ -877,7 +884,7 @@ fn send_file(shared: &Arc<Shared>, session: &mut Session, job: &Arc<Job>, offer_
     let confirmed = pump.confirmed;
     job.update(|t| (t.checksum, t.verified) = (Some(checksum), confirmed));
     if let Some(sync_id) = &sync_id {
-        shared.store.put_sent(sync_id, relative.as_deref().unwrap_or(&t.name), Stamp { size, mtime_ns: mtime });
+        shared.store.put_sent(sync_id, [(relative.as_deref().unwrap_or(&t.name), Stamp { size, mtime_ns: mtime })]);
     }
     Ok(())
 }

@@ -9,7 +9,7 @@
  * `&offer=1` is "offer", `&busy=1` = files hold a downloaded update back).
  * The notice window: `/toast?ask=offer` or `/toast?toast=received|update|error`.
  */
-import type { Accent, AppView, Ask, Design, DeviceView, FileRow, HistoryRow, IncomingAsk, LangPref, NoticeView, SettingsView, SpeedView, SyncView, ThemeMode, Toast, Transfer, TrustedView, UpdateStatus, WebView } from "./api";
+import type { Accent, AppView, Ask, Design, DeviceView, FileRow, HistoryRow, IncomingAsk, LangPref, NoticeView, RemoteDevice, RemoteView, SettingsView, SpeedView, SyncView, ThemeMode, Toast, Transfer, TrustedView, UpdateStatus, WebView } from "./api";
 import type { Backend, Command } from "./backend";
 import { menuStateFrom } from "./traymenu";
 import { detectSystemLang, resolveLang } from "./prefs";
@@ -23,10 +23,11 @@ const local = (ms: number): string => {
 };
 
 function devices(tr: boolean, now: number): DeviceView[] {
-  const d = (name: string, ip: string, extra: Partial<DeviceView> = {}): DeviceView => ({ key: `${ip}:38520`, name, announced: name, custom: false, hostname: name, ip, port: 38520, online: true, manual: false, favorite: false, lastSeen: local(now - 4000), syncable: true, ...extra });
+  const d = (name: string, ip: string, extra: Partial<DeviceView> = {}): DeviceView => ({ key: `${ip}:38520`, name, announced: name, custom: false, hostname: name, ip, port: 38520, online: true, manual: false, favorite: false, lastSeen: local(now - 4000), syncable: true, remote: false, ...extra });
   return [
     d(tr ? "Ofis Bilgisayarı" : "Office PC", "192.168.1.24", { favorite: true, custom: true, announced: "OFIS-PC" }),
     d(tr ? "Dizüstü" : "Laptop", "192.168.1.31"),
+    d(tr ? "Okul Dizüstü" : "School Laptop", "127.77.12.40", { remote: true, hostname: "OKUL-PC", key: "127.77.12.40:38619", port: 38619 }),
     d("Atölye-2", "192.168.1.40", { syncable: false }),
     d(tr ? "Salon TV Kutusu" : "Living Room Box", "192.168.1.52", { online: false, lastSeen: local(now - 3 * 3600_000), manual: true }),
     d("NAS-Yedek", "192.168.1.60", { online: false, lastSeen: local(now - 26 * 3600_000) }),
@@ -159,6 +160,16 @@ function phone(tr: boolean, busy: boolean): WebView {
   };
 }
 
+/** `&remote=up|relay|away|failed|off` = how the paired device is reached. */
+function remote(q: URLSearchParams, tr: boolean, now: number): RemoteView {
+  const kind = q.get("remote") ?? "up";
+  const state = ({ relay: "up", away: "waiting" } as Record<string, RemoteDevice["state"]>)[kind] ?? (kind as RemoteDevice["state"]);
+  return {
+    on: kind !== "off", pairing: null,
+    devices: q.get("empty") === "1" ? [] : [{ fingerprint: "d", key: "127.77.12.40:38619", name: tr ? "Okul Dizüstü" : "School Laptop", since: new Date(now - 9 * 86_400_000).toISOString(), state, road: state === "up" ? (kind === "relay" ? "relay" : "direct") : null, delay: state === "up" ? 24 : null, trouble: state === "failed" ? "remote_udp" : null }],
+  };
+}
+
 export function createMock(query: string): Backend {
   const q = new URLSearchParams(query);
   const langPref = (q.get("lang") as LangPref | null) ?? "auto";
@@ -170,7 +181,7 @@ export function createMock(query: string): Backend {
   const settings: SettingsView = {
     firstRun: q.get("first") === "1", deviceName: "", startMinimized: true, notifications: true, sounds: false, downloadFolder: "D:\\İndirilenler", port: 38520, speedLimit: 0, maxConcurrent: 3,
     autoOpen: false, overwrite: false, autoResume: true, theme: (q.get("theme") as ThemeMode | null) ?? "system", language: langPref, accent: (q.get("accent") as Accent | null) ?? "cyan",
-    design: (q.get("design") as Design | null) ?? "neumorphic", logging: true, autoUpdateCheck: true, autoUpdateInstall: false, encrypt: true, acceptAnyone: false, dismissedNotice: "", autostart: true, shellMenu: false,
+    design: (q.get("design") as Design | null) ?? "neumorphic", logging: true, autoUpdateCheck: true, autoUpdateInstall: false, encrypt: true, acceptAnyone: false, remote: true, dismissedNotice: "", autostart: true, shellMenu: false,
   };
   const syncs: SyncView[] = quiet && q.get("tab") !== "sync" ? [] : [
     { id: "s1", folder: "D:\\Projeler\\Çizimler", name: "Çizimler", fingerprint: "a", device: tr ? "Ofis Bilgisayarı" : "Office PC", enabled: true, last_run: new Date(now - 240_000).toISOString(), last_error: null, state: "up_to_date" },
@@ -188,7 +199,7 @@ export function createMock(query: string): Backend {
     devices: empty ? [] : devices(tr, now),
     transfers: quiet ? [] : transfers(tr, now),
     speed: quiet ? { sent: Array(120).fill(0), received: Array(120).fill(0) } : { sent: wave(3, 96 * MB), received: wave(11, 24 * MB).map((v, i) => (i < 84 ? 0 : v)) },
-    asks: asks(q.get("ask"), tr), syncs, trusted: empty ? [] : trusted, web: q.get("phone") ? phone(tr, q.get("phone") === "2") : null,
+    asks: asks(q.get("ask"), tr), syncs, trusted: empty ? [] : trusted, web: q.get("phone") ? phone(tr, q.get("phone") === "2") : null, remote: remote(q, tr, now),
     notice: q.get("notice") === "1" ? { id: "n1", text: tr ? "Cumartesi 02.00 ile 03.00 arasında güncelleme sunucusu bakımda." : "The update server is down for maintenance on Saturday, 2 to 3 am.", url: "https://example.com", level: "info" } : null,
     dataDir: "C:\\Users\\Kullanıcı\\AppData\\Local\\TransferTCP",
   };
@@ -214,6 +225,13 @@ export function createMock(query: string): Backend {
     return null;
   };
   if (q.get("toast")) setTimeout(() => notifyCbs.forEach((cb) => cb(toastOf(q.get("toast")!)!)), 500);
+
+  // `&come=1`: a device that is away comes back after a moment
+  if (q.get("come") === "1") setTimeout(() => {
+    const d = app.devices.find((x) => !x.online);
+    if (d) d.online = true;
+    send();
+  }, 1500);
 
   // things move a little, so that the page is seen alive (never in a test: a running timer would keep Node open)
   if (typeof window !== "undefined" && !quiet && q.get("still") !== "1") {
@@ -249,6 +267,22 @@ export function createMock(query: string): Backend {
     transfer_files: (a) => filesOf(a.id as string, tr),
     copy_checksums: (a) => app.transfers.find((t) => t.id === a.id)?.files ?? 1,
     scan: () => new Promise((r) => setTimeout(() => r(3), 1500)),
+    remote_show: () => {
+      app.remote.pairing = { code: "K7QF-29MX-RT4B-8HWD", secondsLeft: 86_340, state: "waiting", error: null };
+      send();
+      return app.remote.pairing.code;
+    },
+    remote_type: () => {
+      app.remote.pairing = { code: "", secondsLeft: 60, state: "waiting", error: null };
+      send();
+      setTimeout(() => ((app.remote.pairing = { code: "", secondsLeft: 40, state: "failed", error: "remote_nobody" }), send()), 1800);
+    },
+    remote_cancel: () => void ((app.remote.pairing = null), send()),
+    remote_remove: (a) => {
+      app.remote.devices = app.remote.devices.filter((d) => d.fingerprint !== a.fingerprint);
+      send();
+      return true;
+    },
     add_device: () => new Promise((_, no) => setTimeout(() => no("device_not_found"), 900)),
     cancel_transfer: (a) => {
       const t = app.transfers.find((x) => x.id === a.id);

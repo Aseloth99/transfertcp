@@ -31,6 +31,8 @@ pub struct Settings {
     /// Bytes per second for everything sent together; 0 = no limit.
     pub speed_limit: u64,
     pub auto_resume: bool,
+    /// Paired devices outside this network are looked for.
+    pub remote: bool,
 }
 
 impl Settings {
@@ -47,6 +49,7 @@ impl Settings {
             concurrent: config.max_concurrent(),
             speed_limit: config.speed_limit(),
             auto_resume: config.flag("transfer", "auto_resume"),
+            remote: config.flag("advanced", "remote_enabled"),
         }
     }
 }
@@ -93,6 +96,10 @@ pub enum Event {
     Sync,
     /// Sharing with a browser: it began or ended, somebody came or left, its list changed.
     Web,
+    /// A device outside this network or the pairing of one changed.
+    Remote,
+    /// A new device was paired; its name.
+    Paired(String),
 }
 
 /// Returns true when the event reached somebody (a text must be shown before it is confirmed).

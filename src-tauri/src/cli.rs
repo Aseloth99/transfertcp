@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::Read;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
@@ -176,6 +176,8 @@ trusted list.",
 'devices', or its IP address. IP:PORT connects directly without searching the network (for other networks or VPNs). A name \
 you gave in the window belongs to an address (as in the window): it is used only if the trusted device it was given to \
 answers at that address.",
+            "A device paired with a code in the window ('Another Network') is reached the same way while the window's program \
+is running and connected to it: that program holds the connection.",
             "The command line sends only over an encrypted (TLS) connection; if the receiver has encryption turned off, \
 nothing is sent (error.code encryption_required). Before anything is sent, the receiver must present the identity of the \
 trusted device and the TLS certificate pinned for it; otherwise nothing is sent (error.code identity_mismatch). The \
@@ -535,7 +537,11 @@ fn locate(ctx: &Context, here: &Here) -> Result<Plan, CliError> {
         let last: Vec<Ipv4Addr> = record.ip.parse().ok().into_iter().collect();
         let is_it = |d: &Device| d.fingerprint.as_deref() == Some(record.fingerprint.as_str());
         let seen: Vec<Device> = here.scan(ctx, LOCATE_WAIT, &last, true, is_it)?.into_iter().filter(is_it).collect();
-        let best = seen.iter().find(|d| d.ip == record.ip).or(seen.first());
+        // not in this network, or a firewall lets nothing but the call through: perhaps the running window has a tunnel to it
+        let near = seen.iter().find(|d| d.ip == record.ip).or(seen.first());
+        let open = |d: &&Device| d.ip.parse().is_ok_and(|ip| tt_win::sockets::connect(SocketAddrV4::new(ip, d.port), Duration::from_millis(1500)).is_ok());
+        let far = if near.filter(open).is_none() { tt_net::remote::door(&here.paths.data, &record.fingerprint) } else { None };
+        let best = far.as_ref().or(near);
         let Some((ip, port)) = best.and_then(|d| Some((d.ip.parse().ok()?, d.port))) else {
             let known = Some(record.ip.as_str()).filter(|ip| !ip.is_empty());
             return Err(offline(Some(&record), format!("'{}' was not found on the network.", record.name()), known));
@@ -675,8 +681,11 @@ fn devices(ctx: &Context) -> Result<Fields, CliError> {
     let mut found = Vec::new();
     if wait > 0.0 {
         ctx.progress(Fields::new().with("stage", "searching").with("seconds", wait));
-        let known: Vec<Ipv4Addr> = trusted.iter().filter_map(|t| t.ip.parse().ok()).collect();
+        let known: Vec<Ipv4Addr> = trusted.iter().filter(|t| !tt_net::remote::is_own_address(&t.ip)).filter_map(|t| t.ip.parse().ok()).collect();
         found = here.scan(ctx, wait, &known, true, |_| false)?;
+        let away = trusted.iter().filter(|t| !found.iter().any(|d| d.fingerprint.as_ref() == Some(&t.fingerprint)));
+        let far: Vec<Device> = away.filter_map(|t| tt_net::remote::door(&here.paths.data, &t.fingerprint)).collect();
+        found.extend(far);
     }
     Ok(Fields::new().with("devices", device_rows(&trusted, &found, wait > 0.0)).with("searched_seconds", wait))
 }

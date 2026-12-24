@@ -9,6 +9,9 @@ description = "TransferTCP: identity, TLS, discovery, receiving, sending, histor
 [dependencies]
 tt-core = { path = "../tt-core" }
 tt-win = { path = "../tt-win" }
+# devices outside this network: pairing, the way through the routers, the tunnel
+link-kit = { path = "../link-kit" }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
 log.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -22,3 +25,6 @@ notify = "9.0.1"
 httparse = "1.10"
 qrcodegen = "1.8"
 crc32fast = "1.5"
+
+[dev-dependencies]
+link-kit = { path = "../link-kit", features = ["testing"] }

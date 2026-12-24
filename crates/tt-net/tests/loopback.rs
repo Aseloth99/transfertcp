@@ -268,6 +268,40 @@ fn folder_sync_sends_what_is_missing_and_spares_local_edits() {
 }
 
 #[test]
+fn a_long_sync_list_is_asked_in_parts_and_leaves_nothing_behind() {
+    const FILES: usize = tt_core::protocol::SYNC_MAX_FILES + 50;
+    let (a, b) = (device("a11"), device("b11"));
+    let src = a.dir.join("Arşiv");
+    for i in 0..FILES {
+        file(&src, &format!("{:02}/{i:05}.txt", i / 100), 10 + i % 7);
+    }
+    let round = || wait(&send(&a.shared, &b.target(), &gather(std::slice::from_ref(&src)), Some("pair-1"), &Policy::Window));
+    assert!(round().iter().all(|t| t.status == Status::Completed));
+    let rows = a.shared.store.history("", 10_000, 0).len();
+    assert_eq!(rows, FILES);
+    let cards: Vec<String> = a.shared.jobs.all().iter().map(|j| j.id.clone()).collect();
+    a.shared.jobs.remove(&cards);
+
+    // One file of each part is gone over there, one is new: only these three come.
+    let gone = ["00/00007.txt".to_string(), format!("{:02}/{:05}.txt", (FILES - 1) / 100, FILES - 1)];
+    for name in &gone {
+        fs::remove_file(b.inbox().join("Arşiv").join(name)).unwrap();
+    }
+    file(&src, "yeni.txt", 5);
+    round();
+    let mut sent: Vec<_> = a.shared.jobs.all().iter().map(|j| j.snapshot()).map(|t| (t.relative_path.unwrap(), t.status)).collect();
+    sent.sort_by(|x, y| x.0.cmp(&y.0));
+    let expected = [&gone[0], &gone[1], &"yeni.txt".to_string()].map(|n| (format!("Arşiv/{n}"), Status::Completed));
+    assert_eq!(sent, expected);
+    assert!(gone.iter().all(|n| same(&src.join(n), &b.inbox().join("Arşiv").join(n))));
+    // The others leave no card, no history row, and are known as sent.
+    assert_eq!(a.shared.store.history("", 10_000, 0).len(), rows + 3);
+    assert_eq!(a.shared.store.sent_journal("pair-1").len(), FILES + 1);
+    a.end();
+    b.end();
+}
+
+#[test]
 fn stale_and_wrong_requests_are_refused() {
     let (a, b) = (device("a10"), device("b10"));
     let never: tt_net::wire::StopCheck = Arc::new(|| false);

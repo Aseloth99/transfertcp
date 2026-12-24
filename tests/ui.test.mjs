@@ -125,7 +125,11 @@ test("every key the page itself uses exists (a dynamic one too)", () => {
     for (const m of read(file).matchAll(/say\("(?:info|success|warn|error)", "(\w+)"/g)) assert.ok(isKey(m[1]), `${file}: ${m[1]}`);
   }
   // and no sentence is there for nothing
-  const fromRust = app.map(([, s]) => s).join("\n");
+  const remote = read("crates/tt-net/src/remote.rs");
+  const words = [...remote.matchAll(/"(remote_(?!devices|enabled)[a-z]+)"/g)].map((m) => m[1]);
+  assert.ok(words.length > 12);
+  assert.deepEqual(words.filter((k) => !isKey(k)), []);
+  const fromRust = app.map(([, s]) => s).join("\n") + remote;
   const idle = Object.keys(dict.en).filter((k) => !used.has(k) && !k.startsWith("accent_") && !fromRust.includes(`"${k}"`) && !fromRust.includes(`"${k}|`));
   assert.deepEqual(idle, []);
 });

@@ -200,10 +200,18 @@ impl Store {
     }
 
     pub fn remove_history(&self, ids: &[String]) {
-        let db = lock(&self.db);
-        for id in ids {
-            note("history", db.execute("DELETE FROM transfer_history WHERE transfer_id = ?1", [id]));
-        }
+        let mut db = lock(&self.db);
+        let write = |db: &mut Connection| -> rusqlite::Result<()> {
+            let work = db.transaction()?;
+            {
+                let mut delete = work.prepare_cached("DELETE FROM transfer_history WHERE transfer_id = ?1")?;
+                for id in ids {
+                    delete.execute([id])?;
+                }
+            }
+            work.commit()
+        };
+        note("history", write(&mut db));
     }
 
     /// Deletes everything that is over; what still runs keeps its row.
@@ -299,15 +307,22 @@ impl Store {
 
     // ---- folder sync
 
-    pub fn received_journal(&self, sender: &str, sync_id: &str) -> HashMap<String, Written> {
+    /// What is known of these files. Only they are looked up: a long list comes in parts, and each part would read it all.
+    pub fn received_journal<'a>(&self, sender: &str, sync_id: &str, paths: impl IntoIterator<Item = &'a str>) -> HashMap<String, Written> {
         let db = lock(&self.db);
         let read = || -> rusqlite::Result<HashMap<String, Written>> {
-            db.prepare_cached("SELECT path, src_size, src_mtime, size, mtime FROM sync_received WHERE sender=?1 AND sync_id=?2")?
-                .query_map([sender, sync_id], |r| {
-                    let stamp = |size: i64, mtime_ns: i64| Stamp { size: size.max(0).unsigned_abs(), mtime_ns };
-                    Ok((r.get(0)?, Written { source: stamp(r.get(1)?, r.get(2)?), local: stamp(r.get(3)?, r.get(4)?) }))
-                })?
-                .collect()
+            let mut query = db.prepare_cached("SELECT src_size, src_mtime, size, mtime FROM sync_received WHERE sender=?1 AND sync_id=?2 AND path=?3")?;
+            let stamp = |size: i64, mtime_ns: i64| Stamp { size: size.max(0).unsigned_abs(), mtime_ns };
+            let mut found = HashMap::new();
+            for path in paths {
+                let row = query.query_row([sender, sync_id, path], |r| {
+                    Ok(Written { source: stamp(r.get(0)?, r.get(1)?), local: stamp(r.get(2)?, r.get(3)?) })
+                });
+                if let Some(written) = row.optional()? {
+                    found.insert(path.to_string(), written);
+                }
+            }
+            Ok(found)
         };
         note("sync", read()).unwrap_or_default()
     }
@@ -339,11 +354,19 @@ impl Store {
         note("sync", read()).unwrap_or_default()
     }
 
-    pub fn put_sent(&self, sync_id: &str, path: &str, stamp: Stamp) {
-        note("sync", lock(&self.db).execute(
-            "INSERT OR REPLACE INTO sync_sent VALUES (?1,?2,?3,?4)",
-            params![sync_id, path, signed(stamp.size), stamp.mtime_ns],
-        ));
+    pub fn put_sent<'a>(&self, sync_id: &str, files: impl IntoIterator<Item = (&'a str, Stamp)>) {
+        let mut db = lock(&self.db);
+        let write = |db: &mut Connection| -> rusqlite::Result<()> {
+            let work = db.transaction()?;
+            {
+                let mut insert = work.prepare_cached("INSERT OR REPLACE INTO sync_sent VALUES (?1,?2,?3,?4)")?;
+                for (path, stamp) in files {
+                    insert.execute(params![sync_id, path, signed(stamp.size), stamp.mtime_ns])?;
+                }
+            }
+            work.commit()
+        };
+        note("sync", write(&mut db));
     }
 
     pub fn put_pair(&self, id: &str, pair: &impl serde::Serialize) {
@@ -414,8 +437,12 @@ mod tests {
         let w = Written { source: Stamp { size: 1, mtime_ns: 2 }, local: Stamp { size: 1, mtime_ns: 3 } };
         store.put_written("s", "p", "k/a", &w);
         assert_eq!(store.written("s", "p", "k/a"), Some(w));
-        assert_eq!(store.received_journal("s", "p").len(), 1);
-        assert_eq!(store.received_journal("other", "p").len(), 0);
+        assert_eq!(store.received_journal("s", "p", ["k/a", "k/b"]), HashMap::from([("k/a".to_string(), w)]));
+        assert_eq!(store.received_journal("other", "p", ["k/a"]).len(), 0);
+        let (old, new) = (Stamp { size: 1, mtime_ns: 1 }, Stamp { size: 2, mtime_ns: 2 });
+        store.put_sent("p", [("k/a", old), ("k/b", old)]);
+        store.put_sent("p", [("k/a", new)]);
+        assert_eq!(store.sent_journal("p"), HashMap::from([("k/a".to_string(), new), ("k/b".to_string(), old)]));
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }

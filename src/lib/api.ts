@@ -32,6 +32,8 @@ export interface SettingsView {
   autoUpdateInstall: boolean;
   encrypt: boolean;
   acceptAnyone: boolean;
+  /** Paired devices are looked for over the internet. */
+  remote: boolean;
   dismissedNotice: string;
   autostart: boolean;
   shellMenu: boolean;
@@ -54,6 +56,30 @@ export interface DeviceView {
   lastSeen: string | null;
   /** Its certificate is known: a folder can be kept in sync with it. */
   syncable: boolean;
+  /** Paired with a code and outside this network; `ip` is then an address on this computer that means nothing to the user. */
+  remote: boolean;
+}
+
+/** A device paired with a code (`RemoteView.devices`); `key` is its card in the device list. */
+export interface RemoteDevice {
+  fingerprint: string;
+  key: string;
+  name: string;
+  since: string;
+  state: "off" | "waiting" | "connecting" | "up" | "failed";
+  /** While it is up: in the same network, straight through the routers, or over the server. */
+  road: "near" | "direct" | "relay" | null;
+  /** Milliseconds there and back when the tunnel came up. */
+  delay: number | null;
+  /** Why it failed: a key of the dictionary. */
+  trouble: string | null;
+}
+
+export interface RemoteView {
+  on: boolean;
+  devices: RemoteDevice[];
+  /** A code is out (`code`), or the other computer's was typed (`code` is empty). `error`: it ended with this. */
+  pairing: { code: string; secondsLeft: number; state: "waiting" | "connecting" | "failed"; error: string | null } | null;
 }
 
 export type TransferStatus = "pending" | "connecting" | "transferring" | "paused" | "waiting" | "completed" | "failed" | "cancelled";
@@ -219,6 +245,7 @@ export interface AppView {
   trusted: TrustedView[];
   /** null = off. */
   web: WebView | null;
+  remote: RemoteView;
   notice: Notice | null;
   dataDir: string;
 }
