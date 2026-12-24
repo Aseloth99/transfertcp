@@ -14,7 +14,7 @@ function parts(v: string): number[] | null {
   return t.split(".").map(Number);
 }
 
-/** `a` is a higher version than `b` ("1.0.10" > "1.0.9"; "1.0" == "1.0.0"); garbage is never newer. Like updater.rs. */
+/** `a` is a higher version than `b` ("1.0.10" > "1.0.9"; "1.0" == "1.0.0"); garbage is never newer. Like app-kit's updater.rs. */
 export function isNewer(a: string, b: string): boolean {
   const x = parts(a);
   const y = parts(b);
@@ -119,7 +119,7 @@ export function percent(done: number, total: number): number | null {
   return total > 0 ? Math.min(100, Math.floor((done / total) * 100)) : null;
 }
 
-/** "45% · 4.70 MB / 10.4 MB · 2.10 MB/s" (Turkish "%45 · 4,70 MB / ..."); without a known size just what came so far. */
+/** "45% · 4.7 MB / 10.4 MB · 2.1 MB/s" (Turkish "%45 · ..."; the numbers as the app writes them); without a known size just what came so far. */
 export function progressText(done: number, total: number, speed: number, lang: Lang): string {
   const out: string[] = [];
   const pct = percent(done, total);

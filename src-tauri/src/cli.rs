@@ -1211,7 +1211,7 @@ mod tests {
         let src = include_str!("lib.rs");
         let body = &src[src.find("\npub fn run() {").unwrap()..];
         let at = body.find("cli::from_env()").unwrap();
-        for later in ["tektik::handle()", "STARTED.get_or_init", "tauri::Builder"] {
+        for later in ["tektik::handle()", "start::begin()", "tauri::Builder"] {
             if let Some(there) = body.find(later) {
                 assert!(at < there, "{later}");
             }

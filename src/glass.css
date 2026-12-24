@@ -221,7 +221,7 @@
     0 1px 3px rgba(0, 0, 0, 0.35),
     0 0 8px color-mix(in srgb, var(--accent) 50%, transparent);
 }
-/* the device the files go to: tinted with the accent */
+/* a picked card: tinted with the accent */
 :root[data-style="glass"] .card.picked {
   box-shadow:
     var(--g-edge),

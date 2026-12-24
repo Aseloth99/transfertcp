@@ -1,6 +1,6 @@
-//! "Açılışta Başlat": the value `TransferTCP` under HKCU\Software\Microsoft\Windows\CurrentVersion\Run (the same as
-//! 1.x: quoted exe path, `--minimized` when "Simge Durumunda Başlat" is on). A copy started with `TRANSFERTCP_NO_REGISTRY`
-//! set never writes it (live checks of a build on a developer PC).
+//! "Açılışta Başlat": a value with the app's name under HKCU\Software\Microsoft\Windows\CurrentVersion\Run (the same
+//! as 1.x: quoted exe path, `--minimized` when "Simge Durumunda Başlat" is on). A copy started with
+//! `<APP>_NO_REGISTRY` set never writes it (live checks of a build on a developer PC).
 use crate::lang::t;
 use crate::tf;
 use windows::core::PCWSTR;
@@ -11,18 +11,8 @@ use windows::Win32::System::Registry::{
 };
 
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-const RELEASE_ID: &str = "com.transfertcp.app";
 
-/// "TransferTCP" for the released app; a build with another identifier gets its own value.
-pub fn value_name(identifier: &str) -> String {
-    if identifier == RELEASE_ID {
-        "TransferTCP".into()
-    } else {
-        format!("TransferTCP ({identifier})")
-    }
-}
-
-/// `"C:\path with spaces\TransferTCP.exe" --minimized` (without the flag when the window should open at sign-in)
+/// `"C:\path with spaces\App.exe" --minimized` (without the flag when the window should open at sign-in)
 pub fn run_value(exe: &std::path::Path, minimized: bool) -> String {
     if minimized { format!("\"{}\" --minimized", exe.display()) } else { format!("\"{}\"", exe.display()) }
 }
@@ -87,48 +77,42 @@ fn delete(name: &str) -> Result<(), String> {
     }
 }
 
-pub struct RegistryAutostart {
-    pub identifier: String,
-}
-
+/// This copy may write to the registry (a test copy may not).
 pub fn writes_allowed() -> bool {
-    std::env::var_os("TRANSFERTCP_NO_REGISTRY").is_none()
+    crate::app().env("NO_REGISTRY").is_none()
 }
 
-impl RegistryAutostart {
-    pub fn is_enabled(&self) -> bool {
-        read(&value_name(&self.identifier)).is_some()
-    }
+pub fn is_enabled() -> bool {
+    current().is_some()
+}
 
-    /// The value as it is now (None: off).
-    pub fn current(&self) -> Option<String> {
-        read(&value_name(&self.identifier))
-    }
+/// The value as it is now (None: off).
+pub fn current() -> Option<String> {
+    read(crate::app().name)
+}
 
-    pub fn set_enabled(&self, on: bool, minimized: bool) -> Result<bool, String> {
-        if !writes_allowed() {
-            return Ok(self.is_enabled());
-        }
-        let name = value_name(&self.identifier);
-        if on {
-            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            write(&name, &run_value(&exe, minimized))?;
-        } else {
-            delete(&name)?;
-        }
-        Ok(self.is_enabled())
+/// Returns what is true afterwards.
+pub fn set_enabled(on: bool, minimized: bool) -> Result<bool, String> {
+    if !writes_allowed() {
+        return Ok(is_enabled());
     }
+    if on {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        write(crate::app().name, &run_value(&exe, minimized))?;
+    } else {
+        delete(crate::app().name)?;
+    }
+    Ok(is_enabled())
+}
 
-    /// At start: a value that points at another exe (the exe was moved, or the unattended installer put a copy in
-    /// Programs) is pointed at this one, keeping its `--minimized` (1.x did the same). Nothing happens while it is off.
-    pub fn repair(&self) {
-        let Some(value) = self.current() else { return };
-        let Ok(exe) = std::env::current_exe() else { return };
-        let minimized = value.contains("--minimized");
-        let wanted = run_value(&exe, minimized);
-        if value.trim() != wanted && writes_allowed() {
-            let _ = write(&value_name(&self.identifier), &wanted);
-        }
+/// At start: a value that points at another exe (the exe was moved, or the unattended installer put a copy in
+/// Programs) is pointed at this one, keeping its `--minimized` (1.x did the same). Nothing happens while it is off.
+pub fn repair() {
+    let Some(value) = current() else { return };
+    let Ok(exe) = std::env::current_exe() else { return };
+    let wanted = run_value(&exe, value.contains("--minimized"));
+    if value.trim() != wanted && writes_allowed() {
+        let _ = write(crate::app().name, &wanted);
     }
 }
 
@@ -138,12 +122,10 @@ mod tests {
 
     // only the pure parts: tests never touch the registry
     #[test]
-    fn names_and_value() {
-        assert_eq!(value_name("com.transfertcp.app"), "TransferTCP");
-        assert_eq!(value_name("com.transfertcp.test"), "TransferTCP (com.transfertcp.test)");
-        let v = run_value(std::path::Path::new(r"C:\Program Files\TransferTCP\TransferTCP.exe"), true);
-        assert_eq!(v, r#""C:\Program Files\TransferTCP\TransferTCP.exe" --minimized"#);
-        let v = run_value(std::path::Path::new(r"C:\Apps\TransferTCP.exe"), false);
-        assert_eq!(v, r#""C:\Apps\TransferTCP.exe""#);
+    fn the_value_quotes_the_exe() {
+        let v = run_value(std::path::Path::new(r"C:\Program Files\SampleApp\SampleApp.exe"), true);
+        assert_eq!(v, r#""C:\Program Files\SampleApp\SampleApp.exe" --minimized"#);
+        let v = run_value(std::path::Path::new(r"C:\Apps\SampleApp.exe"), false);
+        assert_eq!(v, r#""C:\Apps\SampleApp.exe""#);
     }
 }

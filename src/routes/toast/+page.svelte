@@ -1,6 +1,6 @@
 <script lang="ts">
   /**
-   * The desktop notice (src-tauri/src/toast.rs): a card at the bottom right while the window is not on screen. It
+   * The desktop notice (app-shell's toast.rs): a card at the bottom right while the window is not on screen. It
    * shows what other devices ask first (with Kabul Et / Reddet right there), then what came in or went out. It never
    * takes the focus. A message goes by itself after its time, but not while the pointer is on it; a question stays
    * until it is answered or withdrawn. The window follows the card's height (`notice_size`).

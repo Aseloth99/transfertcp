@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { lib, read } from "./load.mjs";
+import { lib, read, shared } from "./load.mjs";
 
 const u = await lib("updates");
 const { dict, isKey } = await lib("i18n");
@@ -60,7 +60,7 @@ test("HTML notes are turned into text, never kept as markup", () => {
 // ---------------------------------------------------------------- errors
 
 test("every error code the backend reports has its own sentence in both languages", () => {
-  const rust = read("src-tauri/src/updater.rs");
+  const rust = shared("app-kit/src/updater.rs");
   const body = rust.slice(rust.indexOf("pub fn ui(&self)"), rust.indexOf("impl std::fmt::Display for UpdErr"));
   const codes = [...body.matchAll(/=> (?:"(\w+)"\.into\(\)|format!\("(\w+):)/g)].map((m) => m[1] ?? m[2]);
   assert.ok(codes.length >= 10, `found ${codes}`);
@@ -110,9 +110,9 @@ test("the indicator: nothing without an offer, 'Update · vX', and 'Update Waiti
   assert.equal(dict.tr.menuUpdate, "Güncelle · v{v}");
 });
 
-test("the tray row says exactly what the indicator says (Rust builds it: tray.rs)", () => {
-  const m = read("src-tauri/src/tray.rs").match(/tf!\("([^"]+)", "([^"]+)", version\)/);
-  assert.ok(m, "update_label in tray.rs");
+test("the tray row says exactly what the indicator says (Rust builds it: app-shell's tray.rs)", () => {
+  const m = shared("app-shell/src/tray.rs").match(/tf!\("([^"]+)", "([^"]+)", v\)/);
+  assert.ok(m, "first_rows in tray.rs");
   assert.equal(m[1].replace("{}", "{v}"), dict.tr.menuUpdate);
   assert.equal(m[2].replace("{}", "{v}"), dict.en.menuUpdate);
 });
@@ -157,8 +157,8 @@ test("the mock answers the update commands like the backend", async () => {
   assert.equal(s.waitingFor, "session");
   assert.equal(await ready.call("install_update_now"), true);
   assert.equal((await ready.call("get_update")).phase.state, "installing");
-  // the backend's answers (lib.rs check_update_now) are the ones the page reads
-  const rust = read("src-tauri/src/lib.rs");
+  // the backend's answers (app-shell's update.rs, check_update_now) are the ones the page reads
+  const rust = shared("app-shell/src/update.rs");
   assert.match(rust, /Some\(v\) => format!\("offer:\{v\}"\)/);
   assert.match(rust, /None => "up_to_date"\.into\(\)/);
 });

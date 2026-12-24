@@ -46,17 +46,17 @@ fn jobs_of(engine: &Engine, group: &str) -> Vec<Arc<Job>> {
 
 #[tauri::command(async)]
 pub fn get_state(state: S) -> Value {
-    state.view(crate::autostart_on(), &state.cards())
+    state.view(autostart::is_enabled(), &state.cards())
 }
 
 #[tauri::command(async)]
 pub fn set_setting(app: AppHandle, state: S, key: String, value: Value) -> Result<(), String> {
     state.set(&key, &value)?;
-    if key == "startMinimized" && value.is_boolean() && crate::autostart_on() {
+    if key == "startMinimized" && value.is_boolean() && autostart::is_enabled() {
         // the Run value carries the flag
         let _ = set_autostart(state, true);
     }
-    crate::tray::update(&app);
+    app_shell::tray::update(&app);
     Ok(())
 }
 
@@ -65,17 +65,17 @@ pub fn set_setting(app: AppHandle, state: S, key: String, value: Value) -> Resul
 #[tauri::command(async)]
 pub fn reset_settings(app: AppHandle, state: S) -> Result<(), String> {
     state.reset()?;
-    if crate::autostart_on() {
+    if autostart::is_enabled() {
         let _ = set_autostart(state, true); // the Run value carries "start in the tray"
     }
-    crate::tray::update(&app);
+    app_shell::tray::update(&app);
     Ok(())
 }
 
 #[tauri::command(async)]
 pub fn set_autostart(state: S, enabled: bool) -> Result<bool, String> {
     let minimized = state.flag("general", "start_minimized");
-    let on = autostart::RegistryAutostart { identifier: crate::IDENTIFIER.into() }.set_enabled(enabled, minimized)?;
+    let on = autostart::set_enabled(enabled, minimized)?;
     state.set_raw("general", "auto_start", on.into());
     state.bump();
     Ok(on)
@@ -227,7 +227,7 @@ pub fn send_text(state: S, key: String, text: String) -> Result<(), String> {
 pub fn pick_paths(window: WebviewWindow, folder: bool) -> Vec<String> {
     let owner = window.hwnd().map(|h| h.0 as isize).unwrap_or(0);
     let title = if folder { crate::lang::t("Gönderilecek Klasörleri Seçin", "Choose Folders to Send") } else { crate::lang::t("Gönderilecek Dosyaları Seçin", "Choose Files to Send") };
-    dialogs::open_many(title, owner, folder).into_iter().map(|p| p.display().to_string()).collect()
+    dialogs::open_many(title, &[], owner, folder).into_iter().map(|p| p.display().to_string()).collect()
 }
 
 #[tauri::command(async)]
@@ -545,7 +545,7 @@ pub fn sync_now(state: S, id: String) -> Result<(), String> {
     Ok(())
 }
 
-// ------------------------------------------------------------------ the desktop notice (toast.rs)
+// ------------------------------------------------------------------ the desktop notice (app_shell::toast)
 
 /// What the notice window shows: the message, and the questions while the main window is not on screen.
 #[tauri::command]
@@ -555,14 +555,14 @@ pub fn notice_state(app: AppHandle, state: S) -> Value {
 
 #[tauri::command]
 pub fn notice_size(app: AppHandle, window: WebviewWindow, height: u32) {
-    if window.label() == crate::toast::TOAST_LABEL {
-        crate::toast::set_height(&app, height);
+    if window.label() == app_shell::toast::TOAST_LABEL {
+        app_shell::toast::set_height(&app, height);
     }
 }
 
 #[tauri::command]
 pub fn notice_hide(app: AppHandle, state: S, window: WebviewWindow) {
-    if window.label() == crate::toast::TOAST_LABEL {
+    if window.label() == app_shell::toast::TOAST_LABEL {
         state.toasts.clear();
         crate::notice_follows(&app, &state);
     }
@@ -571,7 +571,7 @@ pub fn notice_hide(app: AppHandle, state: S, window: WebviewWindow) {
 /// The notice's button: "update" opens the update, "folder" what arrived, "show" the window.
 #[tauri::command]
 pub fn notice_action(app: AppHandle, state: S, window: WebviewWindow, action: String) {
-    if window.label() != crate::toast::TOAST_LABEL {
+    if window.label() != app_shell::toast::TOAST_LABEL {
         return;
     }
     let path = state.toasts.current().map(|t| t.path).unwrap_or_default();

@@ -1,8 +1,7 @@
-//! TransferTCP's desktop notice: a card at the bottom right, above the taskbar, for what happens while the window is not
-//! on screen: "rapor.pdf alındı", a device that wants to send (with "Kabul Et" / "Reddet"), a text that arrived. A web
-//! view window of its own (`toast`, `src/routes/toast/+page.svelte`, the app's own look), made only when there is
-//! something to say and destroyed when it goes, so it costs nothing in between. It never takes the focus. While the
-//! main window is open, that one shows the same things instead (lib.rs `notice_follows`).
+//! The desktop notice: a card at the bottom right, above the taskbar, for what happens while the main window is not on
+//! screen. A web view window of its own (`toast`, src/routes/toast/+page.svelte, the app's own look), made only when
+//! there is something to say and destroyed when it goes, so it costs nothing in between. It never takes the focus.
+//! While the main window is open, that one shows the same things instead (the app's `notify`).
 //!
 //! The same message within a few seconds is not shown twice (1.x's rule).
 use std::sync::Mutex;
@@ -10,12 +9,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Runtime};
 
 /// The window (tauri.conf.json, `"create": false`).
 pub const TOAST_LABEL: &str = "toast";
-/// What the notice shows changed while it is open (payload: `notice_view`).
-pub const TOAST_EVENT: &str = "tt://toast";
 /// Logical size, the transparent frame for the shadow included. Same numbers as the page's.
 const TOAST_W: f64 = 384.0;
 const TOAST_H: f64 = 120.0;
@@ -96,10 +93,10 @@ impl Toasts {
     }
 }
 
-/// Makes the notice window, or tells the open one what to show now.
-pub fn show(app: &AppHandle, view: &serde_json::Value) {
+/// Makes the notice window, or tells the open one what to show now (it hears `toast`; a new one asks when it loads).
+pub fn show<R: Runtime>(app: &AppHandle<R>, view: &serde_json::Value) {
     if let Some(w) = app.get_webview_window(TOAST_LABEL) {
-        let _ = app.emit_to(TOAST_LABEL, TOAST_EVENT, view);
+        let _ = app.emit_to(TOAST_LABEL, &app_kit::app().event("toast"), view);
         show_quietly(&w);
         return;
     }
@@ -121,7 +118,7 @@ pub fn show(app: &AppHandle, view: &serde_json::Value) {
 }
 
 /// Bottom right of the main screen's work area, `height` logical px high (never higher than the screen).
-fn place(w: &tauri::WebviewWindow, height: f64) {
+fn place<R: Runtime>(w: &tauri::WebviewWindow<R>, height: f64) {
     let Some(mon) = w.app_handle().primary_monitor().ok().flatten() else { return };
     let scale = mon.scale_factor();
     let wa = mon.work_area();
@@ -133,14 +130,14 @@ fn place(w: &tauri::WebviewWindow, height: f64) {
 }
 
 /// The page measured its cards (logical px, the shadow frame included): the window grows upwards.
-pub fn set_height(app: &AppHandle, height: u32) {
+pub fn set_height<R: Runtime>(app: &AppHandle<R>, height: u32) {
     if let Some(w) = app.get_webview_window(TOAST_LABEL) {
         place(&w, f64::from(height.clamp(60, 1200)));
     }
 }
 
 /// Shown without taking the focus from what the user is doing (SW_SHOWNOACTIVATE; `show()` would activate it).
-fn show_quietly(w: &tauri::WebviewWindow) {
+fn show_quietly<R: Runtime>(w: &tauri::WebviewWindow<R>) {
     use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
     match w.hwnd() {
         // SAFETY: the window's own handle.
@@ -154,7 +151,7 @@ fn show_quietly(w: &tauri::WebviewWindow) {
 }
 
 /// Nothing left to say: the window and its web view are destroyed.
-pub fn hide(app: &AppHandle) {
+pub fn hide<R: Runtime>(app: &AppHandle<R>) {
     if let Some(w) = app.get_webview_window(TOAST_LABEL) {
         let _ = w.destroy();
     }
@@ -168,7 +165,9 @@ mod tests {
     #[test]
     fn the_window_is_never_made_inside_an_event_of_the_loop() {
         let src = include_str!("toast.rs");
-        let show = &src[src.find("pub fn show(").expect("show")..];
+        // (only the function itself: this test's own words must not answer for it)
+        let show = &src[src.find("\npub fn show<R: Runtime>(").expect("show")..];
+        let show = &show[..show.find("\n}\n").expect("its end")];
         assert!(show.find("thread::spawn").expect("a thread asks") < show.find("run_on_main_thread").expect("the loop makes it"));
     }
 

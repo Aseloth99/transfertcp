@@ -296,7 +296,7 @@
       </section>
     {:else if store.section === "update"}
       {#if update.offer}
-        <UpdateCard />
+        <UpdateCard leave={() => (store.view = "main")} />
       {/if}
       <section class="card">
         <h3 class="card-title"><Icon name="update" size={15} />{tr("groupUpdates")}</h3>

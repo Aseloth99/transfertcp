@@ -136,7 +136,7 @@
 {/snippet}
 
 {#if panel?.kind === "pick"}
-  <Dialog title={tr("pickTitle")} icon="send" wide onClose={close}>
+  <Dialog title={tr("pickTitle")} icon="send" size="wide" onClose={close}>
     <div class="files well">
       {#each items.slice(0, 5) as i (i.path)}
         <div class="f">
@@ -159,7 +159,7 @@
     {/snippet}
   </Dialog>
 {:else if panel?.kind === "text"}
-  <Dialog title={tr("textTitle")} icon="text" wide backdropCloses={!text} onClose={close}>
+  <Dialog title={tr("textTitle")} icon="text" size="wide" backdropCloses={!text} onClose={close}>
     {#if panel.devices.length}
       <p class="muted">{trf("textTo", { name: to.map(nameOf).join(", ") })}</p>
     {:else}
@@ -206,7 +206,7 @@
     {/snippet}
   </Dialog>
 {:else if panel?.kind === "sync"}
-  <Dialog title={tr("syncAddTitle")} icon="sync" wide onClose={close}>
+  <Dialog title={tr("syncAddTitle")} icon="sync" size="wide" onClose={close}>
     <p class="hint">{tr("syncIntro")}</p>
     <b class="lab">{tr("syncFolder")}</b>
     <div class="folder">

@@ -11,10 +11,10 @@
 
   /**
    * The tray icon's right-click menu. Windows' own menu can't follow the app's look, so Rust shows this small
-   * transparent window at the pointer instead (`show_menu` in src-tauri/src/tray.rs). The window is made once and kept
-   * hidden; every showing brings the state of that moment (offer, theme, design, colour, language).
+   * transparent window at the pointer instead (`show_menu` in app-shell's tray.rs). The window is made once and kept
+   * hidden; every showing brings the state of that moment (offer, theme, design, colour, language and the app's own).
    */
-  const PAD = 12; // transparent frame around the card (room for its shadow); same number as MENU_PAD in tray.rs
+  const PAD = 12; // transparent frame around the card (room for its shadow); same number as MENU_PAD in app-shell's tray.rs
 
   type Item = Extract<MenuRow, { kind: "item" }>;
 
@@ -172,10 +172,12 @@
           aria-checked={r.sub ? r.check === true : undefined}
           aria-haspopup={r.expandable ? "menu" : undefined}
           aria-expanded={r.expandable ? r.expanded === true : undefined}
+          aria-keyshortcuts={r.keys}
           onclick={() => choose(r)}
         >
           <Icon name={r.icon} size={r.sub ? 14 : 16} />
           <span class="label">{labelOf(r)}</span>
+          {#if r.keys}<span class="keys">{r.keys}</span>{/if}
           {#if r.check}<span class="check"><Icon name="check" size={14} /></span>{/if}
           {#if r.expandable}<span class="chev"><Icon name="next" size={14} /></span>{/if}
         </button>
@@ -227,6 +229,12 @@
     white-space: nowrap;
   }
   /* the shortcut, at the right like in a native menu */
+  .keys {
+    margin-left: 14px;
+    font-size: 11.5px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
   .item.strong {
     font-weight: 700;
     color: var(--accent-text);

@@ -15,9 +15,9 @@ function rules(css) {
 }
 const glass = () => rules(read("src/glass.css"));
 
-/** Every stylesheet of the app: app.css, glass.css and the <style> blocks of the components. */
+/** Every stylesheet of the app: base.css, app.css, glass.css and the <style> blocks of the components. */
 function allStyles() {
-  const out = [["src/app.css", read("src/app.css")], ["src/glass.css", read("src/glass.css")]];
+  const out = [["src/base.css", read("src/base.css")], ["src/app.css", read("src/app.css")], ["src/glass.css", read("src/glass.css")]];
   const walk = (dir) => {
     for (const name of readdirSync(dir)) {
       const p = join(dir, name);
@@ -219,7 +219,7 @@ test("the design setting: Neumorfik is the default, anything unknown is Neumorfi
 // ---------------------------------------------------------------- the colours on the Neumorphic surfaces
 
 test("neumorphic: every colour keeps 4.5:1 as text on the page and in wells, and its button text on its fill", () => {
-  const css = read("src/app.css").replace(/\/\*[\s\S]*?\*\//g, "");
+  const css = (read("src/base.css") + read("src/app.css")).replace(/\/\*[\s\S]*?\*\//g, "");
   const tokens = (sel) => {
     const i = css.indexOf(sel + " {");
     const body = css.slice(i, css.indexOf("}", i));

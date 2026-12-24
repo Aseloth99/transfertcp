@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use tt_core::admission::{Asker, Gate, Question};
 use tt_core::config::{Config, download_folder};
 use tt_core::protocol::Introduction;
-use tt_core::transfer::{Direction, Transfer};
+use tt_core::transfer::Transfer;
 
 /// The settings the network code needs, taken from the config whenever it changes.
 #[derive(Debug, Clone)]
@@ -341,10 +341,6 @@ impl Drop for Turn<'_> {
         *lock(&self.0.running) -= 1;
         self.0.changed.notify_all();
     }
-}
-
-pub fn active_receives(shared: &Shared) -> usize {
-    shared.jobs.active(Some(Direction::Receive))
 }
 
 /// Files nobody finished for a while (`.part` leftovers older than 30 days) are not kept forever.

@@ -22,6 +22,8 @@ tauri-build = { version = "2", features = [] }
 log.workspace = true
 
 [dependencies]
+app-kit = { path = "../crates/app-kit" }
+app-shell = { path = "../crates/app-shell" }
 tt-core = { path = "../crates/tt-core" }
 tt-win = { path = "../crates/tt-win" }
 tt-net = { path = "../crates/tt-net" }
@@ -30,12 +32,6 @@ serde_json.workspace = true
 chrono.workspace = true
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-single-instance = "2"
-# Self-update (updater.rs): the same HTTP client as the other apps' updaters. 3.6 switched its default TLS crypto to
-# aws-lc-rs (needs cmake, a bigger exe): stay on 3.5.
-ureq = "~3.5"
-url = "2"
-# SHA-256 of the downloaded exe and of the anonymous client id.
-ring = "0.17.14"
 # The hidden popup and tray menu web views give their memory back (ICoreWebView2_19).
 webview2-com = "0.39"
 

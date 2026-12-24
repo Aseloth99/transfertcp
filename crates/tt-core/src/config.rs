@@ -6,7 +6,6 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_PORT: u16 = 38520;
-pub const DEFAULT_DISCOVERY_PORT: u16 = 38521;
 /// Defaults of old versions, moved to the new one.
 const OLD_PORTS: [i64; 3] = [5000, 52980, 59144];
 pub const DEFAULT_CHUNK: usize = 1024 * 1024;
@@ -231,10 +230,6 @@ impl Config {
 
     pub fn is_read_only(&self) -> bool {
         self.read_only
-    }
-
-    pub fn sections(&self) -> &Map<String, Value> {
-        &self.values
     }
 }
 

@@ -25,7 +25,7 @@
   }
 </script>
 
-<Dialog title={tr("welcomeTitle")} icon="swap" wide backdropCloses={false}>
+<Dialog title={tr("welcomeTitle")} icon="swap" size="wide" backdropCloses={false}>
   <p>{tr("welcomeText")}</p>
   <label class="f">
     <b>{tr("welcomeName")}</b>

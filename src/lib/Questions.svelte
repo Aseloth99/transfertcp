@@ -45,7 +45,7 @@
 
 {#if ask}
   {#key ask.id}
-    <Dialog title={askTitle(ask, store.lang)} icon={ASK_ICON[ask.kind]} wide backdropCloses={false} onClose={ask.kind === "message" ? () => answer(true) : undefined}>
+    <Dialog title={askTitle(ask, store.lang)} icon={ASK_ICON[ask.kind]} size="wide" backdropCloses={false} onClose={ask.kind === "message" ? () => answer(true) : undefined}>
       {#if ask.kind === "certificate"}
         {#if ask.before !== null}
           <p>{trf("movedText", { ip: ask.ip, name: ask.name || ask.ip, before: ask.before || tr("movedSomebody") })}</p>

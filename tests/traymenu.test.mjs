@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { lib, read } from "./load.mjs";
+import { lib, read, rustRows, sentEvents, shared } from "./load.mjs";
 
 const { menuRows, menuStateFrom } = await lib("traymenu");
 const { dict, t, fill } = await lib("i18n");
@@ -64,22 +64,20 @@ test("Çıkış is the red entry at the bottom; every icon exists", () => {
 });
 
 test("the page and the native fallback (tray.rs) say the same words in both languages and list the same entries", () => {
-  const rust = read("src-tauri/src/tray.rs");
+  // (Göster, Gizle, Ayarlar, Tema, Çıkış and "Güncelle · vX" are the shared package's)
+  const rust = read("src-tauri/src/tray.rs") + shared("app-shell/src/tray.rs");
   for (const k of ["menuShow", "menuHide", "menuSettings", "menuFolder", "menuQuit", "theme", "themeSystem", "themeDark", "themeLight"]) {
     assert.ok(rust.includes(`t("${dict.tr[k]}", "${dict.en[k]}")`), `tray.rs has t("${dict.tr[k]}", "${dict.en[k]}")`);
   }
   assert.ok(rust.includes('tf!("Güncelle · v{}", "Update · v{}"'), "the update entry");
   assert.equal(dict.tr.menuUpdate, "Güncelle · v{v}");
-  // tray.rs `rows`: the same order of ids
-  const body = rust.slice(rust.indexOf("pub fn rows("), rust.indexOf("\n}\n", rust.indexOf("pub fn rows(")));
-  const order = [...body.matchAll(/Row::(Sep|Theme)|id: (?:if ms\.window_visible \{ "hide" \} else \{ "show" \}|"(\w+)")/g)].map((m) =>
-    m[1] === "Sep" ? "--" : m[1] === "Theme" ? "theme" : m[2] ?? "hide",
-  );
+  // the same order of ids
   const page = ids(menuRows(state({ offer: "2.0.1" }), false));
-  assert.deepEqual(order, page);
-  // every id the page sends is one tray.rs runs
-  for (const id of ["show", "hide", "settings", "update", "folder", "quit"]) assert.ok(rust.includes(`"${id}" =>`) || rust.includes(`"${id}" |`), id);
-  assert.match(rust, /pub const THEMES: \[\(&str, &str\); 3\] = \[\("theme:system", "system"\), \("theme:dark", "dark"\), \("theme:light", "light"\)\];/);
+  assert.deepEqual(rustRows(), page);
+  // every id the page sends is one the app runs
+  const runs = read("src-tauri/src/shell.rs");
+  for (const id of ["show", "hide", "settings", "update", "folder", "quit"]) assert.ok(runs.includes(`"${id}" =>`), id);
+  assert.match(rust, /const THEMES: \[\(&str, &str\); 3\] = \[\("theme:system", "system"\), \("theme:dark", "dark"\), \("theme:light", "light"\)\];/);
 });
 
 test("the menu's state is built like the backend builds it (tray.rs menu_state)", () => {
@@ -122,12 +120,10 @@ test("the menu state has the same fields in Rust, api.ts, traymenu.ts and the mo
   assert.equal(s.offer, "2.0.2", "the mock's offer reaches the menu");
 });
 
-test("the menu's events are the ones tray.rs sends", () => {
-  const rust = read("src-tauri/src/tray.rs");
-  assert.ok(rust.includes(`pub const MENU_STATE_EVENT: &str = "${backend.MENU_STATE_EVENT}";`));
-  assert.ok(rust.includes(`pub const MENU_SHOWN_EVENT: &str = "${backend.MENU_SHOWN_EVENT}";`));
-  for (const e of [backend.MENU_STATE_EVENT, backend.MENU_SHOWN_EVENT]) assert.ok(read("src/lib/api.ts").includes(`"${e}"`), `api.ts documents ${e}`);
-  assert.ok(rust.includes('pub const MENU_LABEL: &str = "traymenu";'));
+test("the menu's events are the ones app-shell's tray.rs sends", () => {
+  const sent = sentEvents("tt");
+  for (const e of [backend.MENU_STATE_EVENT, backend.MENU_SHOWN_EVENT]) assert.ok(sent.has(e) && read("src/lib/api.ts").includes(`"${e}"`), `api.ts documents ${e}`);
+  assert.ok(shared("app-shell/src/tray.rs").includes('pub const MENU_LABEL: &str = "traymenu";'));
 });
 
 test("the menu window: transparent, frameless, off the taskbar, on top, hidden until a right click", () => {
@@ -148,13 +144,13 @@ test("the card's transparent frame is the same size in the page, its CSS and tra
   const page = read("src/routes/menu/+page.svelte");
   assert.match(page, /const PAD = 12;/);
   assert.match(page, /margin: 12px; \/\* PAD \*\//);
-  assert.match(read("src-tauri/src/tray.rs"), /pub const MENU_PAD: f64 = 12\.0;/);
+  assert.match(shared("app-shell/src/tray.rs"), /const MENU_PAD: f64 = 12\.0;/);
 });
 
 test("a hidden menu costs nothing: its web view stops drawing whenever it is hidden, and starts before it is shown", () => {
-  const rust = read("src-tauri/src/tray.rs");
+  const rust = shared("app-shell/src/tray.rs");
   const body = (name) => {
-    const i = rust.indexOf(`fn ${name}(`);
+    const i = rust.search(new RegExp(`fn ${name}[<(]`));
     assert.ok(i >= 0, name);
     return rust.slice(i, rust.indexOf("\n}\n", i));
   };
@@ -164,7 +160,7 @@ test("a hidden menu costs nothing: its web view stops drawing whenever it is hid
   assert.ok(show.indexOf("set_webview_visible(&w, true)") < show.indexOf("w.show()"), "drawing starts before the window appears");
   // waking it up on the pointer's arrival only gives the memory back, it never starts the drawing of a hidden window
   assert.doesNotMatch(body("warm_up"), /set_webview_visible/);
-  assert.doesNotMatch(body("menu_tick"), /set_webview_visible\([^)]*true/);
+  assert.doesNotMatch(body("tick"), /set_webview_visible\([^)]*true/);
 });
 
 test("the menu page stands alone: it never loads the main window's store, and dresses in theme, design and colour", () => {

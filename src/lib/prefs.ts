@@ -4,18 +4,19 @@
  */
 import type { Lang } from "./i18n";
 import type { Accent, Design, LangPref, ThemeMode } from "./api";
+import { DEFAULT_DESIGN } from "./app";
 
 /** The theme choices, in the order every app of the family lists them: System, Dark, Light. */
 export const THEME_MODES: readonly ThemeMode[] = ["system", "dark", "light"];
 
-/** The design choices: Neumorfik (default), Cam. */
-export const DESIGNS: readonly Design[] = ["neumorphic", "glass"];
+/** The design choices, the app's own look first (app.ts): Neumorfik, Cam (Lumina: the other way round). */
+export const DESIGNS: readonly Design[] = DEFAULT_DESIGN === "glass" ? ["glass", "neumorphic"] : ["neumorphic", "glass"];
 
 /** "auto" follows the system language, "tr" / "en" are fixed. */
 export const LANG_PREFS: readonly LangPref[] = ["auto", "tr", "en"];
 
 /**
- * The ten colours of TransferTCP 1.x, in its order. `accent` is the colour of marks and fills, `fill` a button's face
+ * The ten colours of the 1.x apps, in their order. `accent` is the colour of marks and fills, `fill` a button's face
  * and `onFill` the text on it, `text` the colour as text on the page. The text and fill shades are the 1.x colours
  * moved just far enough in lightness to reach 4.6:1 on every surface of the theme in both designs (WCAG AA;
  * tests/glass.test.mjs measures them), so the colour stays recognisable.
@@ -106,9 +107,9 @@ export function toggledTheme(shown: "dark" | "light"): ThemeMode {
   return shown === "dark" ? "light" : "dark";
 }
 
-/** The design shown: anything but "glass" (missing, unknown, from an older or newer version) is Neumorfik. */
+/** The design shown: anything unknown (missing, from an older or newer version) is the app's own look. */
 export function resolveDesign(design: unknown): Design {
-  return design === "glass" ? "glass" : "neumorphic";
+  return design === "glass" || design === "neumorphic" ? design : DEFAULT_DESIGN;
 }
 
 /** The colour shown: an unknown name (from a newer version) is the default, cyan. */

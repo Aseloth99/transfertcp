@@ -16,8 +16,8 @@ use tt_net::engine::Engine;
 use tt_net::shared::{CertQuestion, Events, Paths, Settings};
 
 use crate::groups::{Group, Speed, groups};
-use crate::updatestate::UpdateState;
-use crate::{toast, tray};
+use app_shell::update::Updates;
+use crate::{tray};
 
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -116,15 +116,10 @@ pub struct AppState {
     /// Bumped by window shows, so the state goes out right away.
     pub kick: AtomicU64,
     pub quitting: AtomicBool,
-    pub tray_hint_shown: AtomicBool,
-    pub update: UpdateState,
-    pub declined_file: PathBuf,
-    /// Started by an update (`--updated <old version>`): the version it came from, "" otherwise.
-    pub updated_from: String,
+    pub update: Updates,
     /// `%LOCALAPPDATA%\TransferTCP`: the database, the identity, the logs, the update check's time stamp.
     pub dir: PathBuf,
-    pub menu: tray::MenuShared,
-    pub toasts: toast::Toasts,
+    pub toasts: app_shell::toast::Toasts,
 }
 
 /// The window's name of a setting → its place in config.json.
@@ -179,7 +174,7 @@ pub fn checked(key: &str, value: &Value) -> Result<Value, &'static str> {
 }
 
 impl AppState {
-    pub fn load(update: UpdateState, declined_file: PathBuf, updated_from: String) -> AppState {
+    pub fn load(update: Updates) -> AppState {
         let file = config_file();
         let first_run = !file.exists();
         let config = Config::load(&file);
@@ -196,13 +191,9 @@ impl AppState {
             rev: AtomicU64::new(1),
             kick: AtomicU64::new(0),
             quitting: AtomicBool::new(false),
-            tray_hint_shown: AtomicBool::new(false),
             update,
-            declined_file,
-            updated_from,
             dir: data_dir(),
-            menu: tray::MenuShared::new(),
-            toasts: toast::Toasts::new(),
+            toasts: app_shell::toast::Toasts::new(),
         }
     }
 

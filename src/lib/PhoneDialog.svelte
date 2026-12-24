@@ -64,7 +64,7 @@
   const code = $derived(web?.code ? `${web.code.slice(0, 3)} ${web.code.slice(3)}` : "");
 </script>
 
-<Dialog title={tr("phoneTitle")} icon="phone" wide {onClose}>
+<Dialog title={tr("phoneTitle")} icon="phone" size="wide" {onClose}>
   {#if error}
     <p class="tone-bad" role="alert">{tx(error)}</p>
     <button class="btn" onclick={start}>{tr("phoneRetry")}</button>

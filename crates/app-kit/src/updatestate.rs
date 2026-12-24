@@ -1,11 +1,11 @@
 //! Where an update stands: which version is on offer, what is happening to it (nothing / downloading / downloaded /
 //! installing / failed), whether anybody wants it installed right now, and what an install waits for.
 //!
-//! TransferTCP's rules (as in 1.x):
-//! * `session`: files are on their way, somebody is being asked, or the page for a phone is open. A downloaded update
-//!   waits until that is over, or goes in at once with "Install Now".
-//! * `window`: the main window is on screen. Only the automatic mode waits for it to close; an update the user asked
-//!   for does not.
+//! Each app says what its moments are:
+//! * `session`: something an install would cut off (a transfer, a job, an open form). A downloaded update waits until
+//!   it is over, or goes in at once with "Install Now".
+//! * `window`: the main window is on screen, or the user is active. Only the automatic mode waits for a quiet moment;
+//!   an update the user asked for does not.
 //!
 //! The periodic check, the background download of the automatic mode, Settings > Updates and the tray menu all look
 //! at (and press buttons on) this one machine, so there is exactly one download at a time. No windows, no network and
@@ -34,9 +34,9 @@ pub enum Phase {
 /// What the app is doing right now, as far as an install is concerned.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Moment {
-    /// Files are on their way, a question is open or a phone is connected: an install would cut that off.
+    /// Something is going on that an install would cut off.
     pub session: bool,
-    /// The main window is on screen (the automatic mode waits).
+    /// The main window is on screen, or the user is active (the automatic mode waits).
     pub window: bool,
 }
 
@@ -84,7 +84,7 @@ pub enum Waiting {
     Nothing,
     /// Something is going on: the install comes when it is over (or with "Install Now").
     Session,
-    /// The automatic mode waits for the window to close.
+    /// The automatic mode waits for a quiet moment.
     Window,
 }
 
@@ -99,7 +99,7 @@ impl Waiting {
 }
 
 /// Everything the UI shows about updates (Settings > Updates, the title-bar indicator); the JSON of the
-/// "tt://update" event and of `get_update` (`UpdateStatus` in src/lib/api.ts).
+/// "..://update" event and of `get_update` (`UpdateStatus` in src/lib/api.ts).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateStatus {
@@ -477,7 +477,7 @@ mod tests {
 
     /// A downloaded exe whose file really exists (so that "dropped" can be seen).
     fn pkg(version: &str, name: &str) -> Downloaded {
-        let path: PathBuf = std::env::temp_dir().join(format!("fk_state_{}_{name}.pkg", std::process::id()));
+        let path: PathBuf = std::env::temp_dir().join(format!("kit_state_{}_{name}.pkg", std::process::id()));
         std::fs::write(&path, b"MZ").unwrap();
         Downloaded { version: version.into(), path, sha256: "b".repeat(64) }
     }
@@ -513,7 +513,7 @@ mod tests {
         assert!(!s.force_install());
     }
 
-    // ---------------------------------------------------------------- the TransferTCP rule: never during a session
+    // ---------------------------------------------------------------- never during a session
 
     #[test]
     fn the_users_update_waits_while_a_session_runs_and_goes_in_when_it_ends() {

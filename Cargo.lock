@@ -48,6 +48,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
+name = "app-kit"
+version = "1.0.0"
+dependencies = [
+ "ring",
+ "serde",
+ "serde_json",
+ "ureq",
+ "url",
+ "webview2-com",
+ "windows",
+]
+
+[[package]]
+name = "app-shell"
+version = "1.0.0"
+dependencies = [
+ "app-kit",
+ "serde",
+ "serde_json",
+ "tauri",
+ "webview2-com",
+ "windows",
+]
+
+[[package]]
 name = "asn1-rs"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3995,11 +4020,12 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "transfertcp"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
+ "app-kit",
+ "app-shell",
  "chrono",
  "log",
- "ring",
  "serde",
  "serde_json",
  "tauri",
@@ -4008,8 +4034,6 @@ dependencies = [
  "tt-core",
  "tt-net",
  "tt-win",
- "ureq",
- "url",
  "webview2-com",
  "windows",
 ]
@@ -4043,7 +4067,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "tt-core"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "chrono",
  "serde",
@@ -4053,7 +4077,7 @@ dependencies = [
 
 [[package]]
 name = "tt-net"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "aws-lc-rs",
  "chrono",
@@ -4073,7 +4097,7 @@ dependencies = [
 
 [[package]]
 name = "tt-win"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "aws-lc-rs",
  "windows",

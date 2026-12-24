@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readdirSync } from "node:fs";
-import { lib, read } from "./load.mjs";
+import { lib, read, sentEvents, shared } from "./load.mjs";
 
 const { dict, isKey, fill, t } = await lib("i18n");
 const { errorIn } = await lib("errors");
@@ -33,7 +33,7 @@ test("the page offers exactly the commands lib.rs registers", () => {
 
 test("the arguments the page passes are the ones the commands take", () => {
   // cli.rs has commands of its own with the same names
-  const rust = app.filter(([f]) => !f.endsWith("/cli.rs")).map(([, s]) => s).join("\n");
+  const rust = [...app.filter(([f]) => !f.endsWith("/cli.rs")).map(([, s]) => s), shared("app-shell/src/tray.rs"), shared("app-shell/src/window.rs"), shared("app-shell/src/update.rs")].join("\n");
   const calls = [];
   const dir = (d) => readdirSync(new URL(`../${d}`, import.meta.url)).filter((f) => /\.(svelte|ts)$/.test(f) && f !== "mock.ts").map((f) => `${d}/${f}`);
   for (const file of [...dir("src/lib"), "src/routes/+page.svelte", "src/routes/toast/+page.svelte", "src/routes/menu/+page.svelte"]) {
@@ -41,7 +41,7 @@ test("the arguments the page passes are the ones the commands take", () => {
   }
   assert.ok(calls.length > 25, `found ${calls.length}`);
   for (const [file, cmd, args] of calls) {
-    const sig = rust.match(new RegExp(`fn ${cmd}\\(([^)]*)\\)`));
+    const sig = rust.match(new RegExp(`fn ${cmd}(?:<[^(]*>)?\\(([^)]*)\\)`));
     assert.ok(sig, `${cmd} exists`);
     const takes = [...sig[1].matchAll(/(\w+): /g)].map((m) => m[1]).filter((n) => !["app", "state", "window"].includes(n));
     assert.deepEqual([...args].sort(), takes.sort(), `${file}: ${cmd}`);
@@ -49,9 +49,9 @@ test("the arguments the page passes are the ones the commands take", () => {
 });
 
 test("the events the page listens to are the ones Rust sends", () => {
-  const all = app.map(([, s]) => s).join("\n");
+  const sent = sentEvents("tt");
   for (const name of ["STATE_EVENT", "PULSE_EVENT", "OUTBOX_EVENT", "UPDATE_EVENT", "OPEN_UPDATE_EVENT", "OPEN_SETTINGS_EVENT", "NOTIFY_EVENT", "TOAST_EVENT", "MENU_STATE_EVENT", "MENU_SHOWN_EVENT"]) {
-    assert.ok(all.includes(`"${backend[name]}"`), `${name} = ${backend[name]} is sent by Rust`);
+    assert.ok(sent.has(backend[name]), `${name} = ${backend[name]} is sent by Rust`);
   }
 });
 
