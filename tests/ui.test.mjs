@@ -297,6 +297,29 @@ test("who asks: a stranger under a known name is a warning, every state Rust sen
   assert.equal(cards.peerLine({ state: "unknown", known: null, name: "X", warns: true }, "tr").tone, "warn");
 });
 
+test("encryption on here, off there: both questions say so, and the careful answer is the main button", async () => {
+  const { answersOf, askTitle, receiverText } = await lib("cards");
+  const base = { id: "1", name: "Ofis", ip: "10.0.0.2" };
+  const out = { ...base, kind: "plain" };
+  const inc = { ...base, kind: "offer", state: "unverified", warns: true, plain: true, sync: false };
+  assert.deepEqual(answersOf(out), { yes: "plainAccept", no: "certDecline", careful: true });
+  assert.deepEqual(answersOf(inc), { yes: "askPlainAccept", no: "askDecline", careful: true });
+  assert.deepEqual(answersOf({ ...inc, plain: false }), { yes: "askAccept", no: "askDecline", careful: false });
+  assert.equal(cards.peerLine({ ...inc, state: "unverified", known: "Ev", offersAlways: true }, "tr").tone, "warn");
+  assert.match(cards.peerLine({ ...inc, state: "legacy", known: "Ev", offersAlways: true }, "tr").text, /Ev.*şifresiz/);
+  assert.equal(cards.peerLine({ ...inc, state: "unverified", known: "Ev", offersAlways: false }, "tr").tone, "bad"); // from another address
+  assert.equal(answersOf({ ...base, kind: "certificate", code: "AA", before: null }).careful, false);
+  for (const lang of ["tr", "en"]) {
+    assert.match(askTitle(out, lang), /^Ofis /);
+    assert.match(askTitle({ ...out, name: "" }, lang), /^10\.0\.0\.2 /);
+    assert.match(askTitle(inc, lang), /şifresiz|unencrypted/i);
+    assert.match(askTitle({ ...inc, sync: true }, lang), /şifresiz|unencrypted/i);
+    assert.match(receiverText(out, lang), lang === "tr" ? /Aktarımları Şifrele kapalı/ : /Encrypt Transfers is off/);
+    const moved = receiverText({ ...base, kind: "certificate", code: null, before: "Eski" }, lang);
+    assert.ok(["Eski", "Ofis", "10.0.0.2"].every((x) => moved.includes(x)), moved);
+  }
+});
+
 test("the link of a message: the first web address, without the dot that ends the sentence", () => {
   assert.equal(cards.firstLink("Bakın: https://example.com/a?b=1. Sonra"), "https://example.com/a?b=1");
   assert.equal(cards.firstLink("(http://example.com)"), "http://example.com");

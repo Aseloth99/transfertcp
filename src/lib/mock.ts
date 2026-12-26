@@ -3,7 +3,7 @@
  * dynamically behind `import.meta.env.DEV`, so it never ships. Every device, file and address here is made up.
  *
  * The URL picks the scene: `?lang=tr|en&theme=dark|light&design=glass|neumorphic&accent=blue`, `&empty=1` (no device,
- * nothing sent), `&quiet=1` (devices, nothing on its way), `&ask=offer|text|sync|bad|certificate|moved|message|old`,
+ * nothing sent), `&quiet=1` (devices, nothing on its way), `&ask=offer|text|sync|bad|plain|plainsend|certificate|moved|message|old`,
  * `&first=1` (the welcome dialog), `&trouble=1`, `&readonly=1`, `&notice=1`, `&toast=1`, `&still=1` (nothing moves:
  * for screenshots that must be equal), `&phone=1|2`, `&update=...` (UPDATE_SCENES;
  * `&offer=1` is "offer", `&busy=1` = files hold a downloaded update back).
@@ -81,7 +81,7 @@ function asks(kind: string | null, tr: boolean): Ask[] {
       { name: tr ? "teklif.docx" : "offer.docx", size: 1.2 * MB, files: 1, folder: false },
       { name: "kapak.png", size: 3.4 * MB, files: 1, folder: false },
     ],
-    more: 0, files: 44, bytes: 316.6 * MB, sync: false, offersAlways: true, note: null, secondsLeft: 52,
+    more: 0, files: 44, bytes: 316.6 * MB, sync: false, offersAlways: true, plain: false, note: null, secondsLeft: 52,
   };
   switch (kind) {
     case "offer":
@@ -94,6 +94,10 @@ function asks(kind: string | null, tr: boolean): Ask[] {
       return [{ ...base, state: "mismatch", warns: true, known: tr ? "Ofis Bilgisayarı" : "Office PC", name: tr ? "Ofis Bilgisayarı" : "Office PC", ip: "192.168.1.77", offersAlways: false }];
     case "old":
       return [{ ...base, kind: "file", state: "unknown", warns: true, known: null, name: "ESKI-PC", items: [base.items[1]], files: 1, bytes: 1.2 * MB, offersAlways: false, note: { kind: "window", files: 19, seconds: 60 } }];
+    case "plain":
+      return [{ ...base, state: "unverified", warns: true, plain: true }];
+    case "plainsend":
+      return [{ id: "c1", kind: "plain", name: tr ? "Ofis Bilgisayarı" : "Office PC", ip: "192.168.1.24" }];
     case "certificate":
       return [{ id: "c1", kind: "certificate", name: tr ? "Ofis Bilgisayarı" : "Office PC", ip: "192.168.1.24", code: "7F3A 91C2 08DE B45E", before: null }];
     case "moved":
@@ -189,9 +193,9 @@ export function createMock(query: string): Backend {
     { id: "s3", folder: "E:\\Notlar", name: "Notlar", fingerprint: "c", device: tr ? "Dizüstü" : "Laptop", enabled: false, last_run: null, last_error: null, state: "off" },
   ];
   const trusted: TrustedView[] = [
-    { fingerprint: "a", name: tr ? "Ofis Bilgisayarı" : "Office PC", ip: "192.168.1.24", pinned: true, autoAccept: true, lastSeen: now - 60_000 },
-    { fingerprint: "b", name: tr ? "Dizüstü" : "Laptop", ip: "192.168.1.31", pinned: true, autoAccept: false, lastSeen: now - 640_000 },
-    { fingerprint: "c", name: "ESKI-PC", ip: "192.168.1.90", pinned: false, autoAccept: false, lastSeen: now - 9 * 86_400_000 },
+    { fingerprint: "a", name: tr ? "Ofis Bilgisayarı" : "Office PC", ip: "192.168.1.24", pinned: true, autoAccept: true, plain: false, lastSeen: now - 60_000 },
+    { fingerprint: "b", name: tr ? "Dizüstü" : "Laptop", ip: "192.168.1.31", pinned: true, autoAccept: false, plain: true, lastSeen: now - 640_000 },
+    { fingerprint: "c", name: "ESKI-PC", ip: "192.168.1.90", pinned: false, autoAccept: false, plain: false, lastSeen: now - 9 * 86_400_000 },
   ];
   const app: AppView = {
     rev: 1, version: "2.0.0", lang, settings, readOnly: q.get("readonly") === "1",

@@ -259,7 +259,7 @@ impl Syncer {
             source.folder = Some(tag.clone());
         }
         (self.shared.events)(Event::Sync);
-        let jobs = send(&self.shared, &target, &sources, Some(&pair.id), &Policy::Window);
+        let jobs = send(&self.shared, &target, &sources, Some(&pair.id), &Policy::Sync);
         while jobs.iter().any(|j| j.busy.load(Ordering::SeqCst)) {
             if self.shared.is_closing() {
                 return Err(Trouble::Away);

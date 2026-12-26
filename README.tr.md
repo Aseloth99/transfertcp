@@ -180,7 +180,8 @@ Neyin nerede durduğu:
 | Sınırlar | Tek adresten gelen istekler sınırlıdır, reddedilen cihaz hemen yeniden soramaz; dışarıdan gelen adlar, boyutlar ve yollar kullanılmadan önce denetlenir. |
 
 Ev ağında sertifika makamı yoktur: ilk tanışma sizin evet'inize dayanır. Eski cihazlar için **Aktarımları Şifrele** kapatılabilir; o
-zaman ağdaki herkes gönderileni okuyabilir ve klasör eşitleme kullanılamaz.
+zaman ağdaki herkes gönderileni okuyabilir ve klasör eşitleme kullanılamaz. Burada açık, öbür bilgisayarda kapalıysa şifresiz bir şey
+gönderilmeden ya da alınmadan önce size sorulur; evet yanıtı, cihazın o anki adresi için kalıcı yapılabilir.
 
 ## Güncelleme ve duyurular
 

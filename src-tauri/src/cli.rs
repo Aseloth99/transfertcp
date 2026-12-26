@@ -1298,6 +1298,7 @@ mod tests {
             SendError::IdentityChanged,
             SendError::EncryptionRequired,
             SendError::PinnedNotEncrypted,
+            SendError::PlainDeclined,
             SendError::CertificateDeclined,
             SendError::TrustUnavailable,
             SendError::TextNotSupported,

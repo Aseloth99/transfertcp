@@ -5,13 +5,14 @@
  */
 const HUES: Record<string, string> = {
   // what it is about
-  file: "blue", text: "blue", clock: "blue", history: "blue", calendar: "blue", system: "blue", cpu: "blue", wifi: "blue", network: "blue", info: "blue", globe: "blue", language: "blue", search: "blue", list: "blue", sort: "blue", details: "blue",
+  file: "blue", text: "blue", clock: "blue", history: "blue", calendar: "blue", cpu: "blue", info: "blue", globe: "blue", language: "blue", search: "blue", list: "blue", sort: "blue", details: "blue",
   folder: "orange", folderPlus: "orange", archive: "orange", key: "orange", bell: "orange",
   image: "green", camera: "green", crop: "green", resize: "green",
   video: "violet", slides: "violet", cut: "violet", window: "violet", squares: "violet", app: "violet", panel: "violet", print: "violet", grid: "violet", layers: "violet", tray: "violet",
   music: "pink", sound: "pink", volume: "pink", mute: "pink", subtitles: "pink", palette: "pink", chat: "pink",
   star: "yellow", starFull: "yellow", starFilled: "yellow", sun: "yellow", bolt: "yellow", gauge: "yellow", sparkle: "yellow",
-  memory: "violet", gpu: "green", npu: "green", battery: "green", disk: "orange", sensors: "red", ping: "teal", heart: "red", alert: "orange", diagnose: "teal",
+  // the parts of the computer, like PulseTray's cards
+  memory: "violet", gpu: "pink", network: "teal", wifi: "blue", system: "teal", processes: "blue", npu: "yellow", battery: "green", disk: "orange", sensors: "red", ping: "teal", heart: "red", alert: "orange", diagnose: "teal",
   // what it does
   play: "green", save: "green", download: "green", update: "green", shield: "green", lock: "green", rocket: "green",
   pause: "orange", eraser: "orange",

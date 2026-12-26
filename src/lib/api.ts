@@ -155,6 +155,8 @@ export interface IncomingAsk {
   bytes: number;
   sync: boolean;
   offersAlways: boolean;
+  /** We ask for encryption, the sender has it turned off. */
+  plain: boolean;
   /** What a yes also covers with an old version (it asks file by file). */
   note: { kind: "folder"; files: number } | { kind: "window"; files: number; seconds: number } | null;
   secondsLeft: number;
@@ -168,6 +170,13 @@ export interface CertificateAsk {
   /** Set: another device had this address until now (its name), and nothing is wrong with the certificate. */
   before: string | null;
 }
+/** We send with encryption on, the receiver has it turned off: send unencrypted? */
+export interface PlainAsk {
+  id: string;
+  kind: "plain";
+  name: string;
+  ip: string;
+}
 export interface MessageAsk {
   id: string;
   kind: "message";
@@ -175,7 +184,7 @@ export interface MessageAsk {
   ip: string;
   text: string;
 }
-export type Ask = IncomingAsk | CertificateAsk | MessageAsk;
+export type Ask = IncomingAsk | CertificateAsk | PlainAsk | MessageAsk;
 
 export interface SyncView {
   id: string;
@@ -196,6 +205,8 @@ export interface TrustedView {
   /** Verified over an encrypted connection. */
   pinned: boolean;
   autoAccept: boolean;
+  /** Unencrypted transfers are allowed without a question (at its known address). */
+  plain: boolean;
   lastSeen: number | null;
 }
 

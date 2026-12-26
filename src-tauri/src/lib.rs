@@ -350,6 +350,7 @@ pub fn run() {
             commands::copy_text,
             commands::trust_auto,
             commands::trust_remove,
+            commands::trust_plain_end,
             commands::history,
             commands::remove_history,
             commands::sync_add,

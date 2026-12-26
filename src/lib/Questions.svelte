@@ -8,7 +8,7 @@
   import Icon from "./Icon.svelte";
   import { store } from "./store.svelte";
   import { tr, trf } from "./tr";
-  import { askTitle, firstLink } from "./cards";
+  import { answersOf, askTitle, firstLink, receiverText } from "./cards";
   import { ASK_ICON } from "./asks";
 
   const asks = $derived(store.app?.asks ?? []);
@@ -46,11 +46,11 @@
 {#if ask}
   {#key ask.id}
     <Dialog title={askTitle(ask, store.lang)} icon={ASK_ICON[ask.kind]} size="wide" backdropCloses={false} onClose={ask.kind === "message" ? () => answer(true) : undefined}>
-      {#if ask.kind === "certificate"}
-        {#if ask.before !== null}
-          <p>{trf("movedText", { ip: ask.ip, name: ask.name || ask.ip, before: ask.before || tr("movedSomebody") })}</p>
-        {:else}
-          <p>{tr("certText")}</p>
+      {#if ask.kind === "certificate" || ask.kind === "plain"}
+        <p>{receiverText(ask, store.lang)}</p>
+        {#if ask.kind === "plain"}
+          <label class="keep"><input type="checkbox" bind:checked={always} /><span>{tr("plainAlways")}<small>{tr("plainAlwaysHint")}</small></span></label>
+        {:else if ask.before === null}
           <div class="code well"><small>{tr("certCode")}</small><b class="mono">{ask.code}</b></div>
         {/if}
       {:else if ask.kind === "message"}
@@ -65,9 +65,10 @@
           {#if link}<button class="btn" onclick={() => store.run("open_link", { url: link })}><Icon name="external" size={15} />{tr("textOpenLink")}</button>{/if}
           <button class="btn primary" onclick={() => copy(ask.id)}><Icon name="copy" size={15} />{tr("textCopy")}</button>
         {:else}
-          {#if ask.kind !== "certificate"}<span class="left">{trf("askSeconds", { s: left })}</span>{/if}
-          <button class="btn" disabled={busy} onclick={() => answer(false)}>{tr(ask.kind === "certificate" ? "certDecline" : "askDecline")}</button>
-          <button class="btn primary" disabled={busy} onclick={() => answer(true)}><Icon name="check" size={15} />{tr(ask.kind !== "certificate" ? "askAccept" : ask.before === null ? "certAccept" : "movedAccept")}</button>
+          {const says = $derived(answersOf(ask))}
+          {#if "secondsLeft" in ask}<span class="left">{trf("askSeconds", { s: left })}</span>{/if}
+          <button class={["btn", { primary: says.careful }]} disabled={busy} onclick={() => answer(false)}>{tr(says.no)}</button>
+          <button class={["btn", { primary: !says.careful }]} disabled={busy} onclick={() => answer(true)}>{#if !says.careful}<Icon name="check" size={15} />{/if}{tr(says.yes)}</button>
         {/if}
       {/snippet}
     </Dialog>
@@ -81,6 +82,25 @@
     font-size: 12px;
     color: var(--muted);
     font-variant-numeric: tabular-nums;
+  }
+  .keep {
+    display: flex;
+    gap: 9px;
+    align-items: flex-start;
+    font-size: 12.5px;
+    cursor: pointer;
+  }
+  .keep small {
+    display: block;
+    margin-top: 2px;
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+  .keep input {
+    width: 16px;
+    height: 16px;
+    margin: 0;
+    accent-color: var(--accent);
   }
   .code {
     display: flex;

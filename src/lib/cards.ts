@@ -1,5 +1,5 @@
 /** What a transfer's card says about its state (pure; tested with node --test). */
-import type { Ask, IncomingAsk, SyncView, Transfer } from "./api";
+import type { Ask, CertificateAsk, IncomingAsk, MessageAsk, PlainAsk, SyncView, Transfer } from "./api";
 import { ago, duration, pctText, percent, size } from "./format";
 import { fill, t as text, type Key, type Lang } from "./i18n";
 
@@ -40,13 +40,28 @@ export function peerLine(a: IncomingAsk, lang: Lang): { text: string; tone: "ok"
     cert_changed: ["peerCertChanged", "bad"],
     unverified: ["peerUnverified", "bad"],
   };
-  const [key, tone] = keys[a.state] ?? ["peerUnknown", ""];
+  // without encryption nobody can prove a thing: no fault of the device at its known address
+  const expected = a.plain && (a.state === "legacy" || (a.state === "unverified" && a.offersAlways));
+  const [key, tone] = expected ? (["peerPlain", "warn"] as const) : (keys[a.state] ?? ["peerUnknown", ""]);
   return { text: fill(text(lang, key), { known: a.known || a.name }), tone: a.warns && tone === "" ? "warn" : tone };
 }
 
 export function askTitle(a: Ask, lang: Lang): string {
-  const key: Key = a.kind === "certificate" ? (a.before === null ? "certTitle" : "movedTitle") : a.kind === "message" ? "textFrom" : a.kind === "text" ? "askTextTitle" : a.sync ? "askSyncTitle" : "askTitle";
-  return fill(text(lang, key), { name: a.name });
+  const key: Key = a.kind === "plain" ? "plainTitle" : "plain" in a && a.plain ? "askPlainTitle" : a.kind === "certificate" ? (a.before === null ? "certTitle" : "movedTitle") : a.kind === "message" ? "textFrom" : a.kind === "text" ? "askTextTitle" : a.sync ? "askSyncTitle" : "askTitle";
+  return fill(text(lang, key), { name: a.name || a.ip });
+}
+
+/** What a question about the receiver of our own files says. */
+export function receiverText(a: CertificateAsk | PlainAsk, lang: Lang): string {
+  if (a.kind === "plain") return text(lang, "plainText");
+  return a.before === null ? text(lang, "certText") : fill(text(lang, "movedText"), { ip: a.ip, name: a.name || a.ip, before: a.before || text(lang, "movedSomebody") });
+}
+
+/** The two answers; `careful`: the safe one is the main button. */
+export function answersOf(a: Exclude<Ask, MessageAsk>): { yes: Key; no: Key; careful: boolean } {
+  if (a.kind === "plain") return { yes: "plainAccept", no: "certDecline", careful: true };
+  if (a.kind === "certificate") return { yes: a.before === null ? "certAccept" : "movedAccept", no: "certDecline", careful: false };
+  return { yes: a.plain ? "askPlainAccept" : "askAccept", no: "askDecline", careful: a.plain };
 }
 
 export function askTotal(a: IncomingAsk, lang: Lang): string {

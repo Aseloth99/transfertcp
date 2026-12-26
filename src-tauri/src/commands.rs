@@ -524,7 +524,21 @@ pub fn copy_text(state: S, id: String, text: Option<String>) -> Result<(), Strin
 
 #[tauri::command(async)]
 pub fn trust_auto(state: S, fingerprint: String, on: bool) -> Result<bool, String> {
-    let done = engine(&state)?.shared.trust.edit(|l| { let c = l.set_auto_accept(&fingerprint, on); (c, c) });
+    let shared = &engine(&state)?.shared;
+    let done = shared.trust.edit(|l| { let c = l.set_auto_accept(&fingerprint, on); (c, c) });
+    if !on {
+        shared.forget(&fingerprint);
+    }
+    state.bump();
+    done.map_err(|_| "trust_unreadable".into())
+}
+
+/// Unencrypted transfers with this device are asked about again; what comes encrypted stays as it was.
+#[tauri::command(async)]
+pub fn trust_plain_end(state: S, fingerprint: String) -> Result<bool, String> {
+    let shared = &engine(&state)?.shared;
+    let done = shared.trust.edit(|l| { let c = l.end_plain(&fingerprint); (c, c) });
+    shared.forget(&fingerprint);
     state.bump();
     done.map_err(|_| "trust_unreadable".into())
 }
@@ -534,7 +548,7 @@ pub fn trust_auto(state: S, fingerprint: String, on: bool) -> Result<bool, Strin
 pub fn trust_remove(state: S, fingerprint: String) -> Result<bool, String> {
     let shared = &engine(&state)?.shared;
     let done = shared.trust.edit(|l| { let c = l.remove(&fingerprint); (c, c) });
-    shared.gate.forget(&fingerprint);
+    shared.forget(&fingerprint);
     state.bump();
     done.map_err(|_| "trust_unreadable".into())
 }

@@ -240,6 +240,7 @@ fn is_final_for_all(error: &SendError) -> bool {
             | SendError::Identity(..)
             | SendError::EncryptionRequired
             | SendError::PinnedNotEncrypted
+            | SendError::PlainDeclined
             | SendError::CertificateDeclined
     ) && !matches!(error, SendError::Declined(reason) if *reason == tt_core::admission::OUTSIDE_OFFER)
 }
@@ -505,7 +506,7 @@ impl Batch {
 
     fn one_try(&self, shared: &Arc<Shared>, slot: &mut Option<Session>, job: &Arc<Job>) -> Result<(), SendError> {
         let stop = job.stop_check(&shared.closing);
-        let kept = slot.take().filter(|s| s.used.elapsed() < SESSION_IDLE);
+        let kept = slot.take().filter(|s| s.used.elapsed() < SESSION_IDLE && s.still_fine(shared));
         let mut session = match kept {
             Some(session) => session,
             None => Session::open(shared, &self.target, &self.policy, &stop)?,

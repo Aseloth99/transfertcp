@@ -37,8 +37,12 @@ pub struct Target {
 /// How strictly the receiver's identity is checked.
 #[derive(Debug, Clone)]
 pub enum Policy {
-    /// The window: unknown receivers are recorded, a changed certificate is put to the user.
+    /// The window: unknown receivers are recorded; a changed certificate, or a receiver with encryption turned off while
+    /// ours is on, is put to the user.
     Window,
+    /// Folder sync: like the window, but it works on its own: unencrypted only with a device that never proved itself, and
+    /// only when encryption is off here.
+    Sync,
     /// The command line: only these trusted devices, always encrypted, never a question.
     Strict { fingerprints: Vec<String>, pin: bool },
 }
@@ -46,7 +50,7 @@ pub enum Policy {
 impl Policy {
     /// Unfinished sends of the window go on by themselves later; a command ends with its result.
     pub fn goes_on(&self) -> bool {
-        matches!(self, Policy::Window)
+        matches!(self, Policy::Window | Policy::Sync)
     }
 }
 
@@ -56,6 +60,8 @@ pub struct Session {
     /// Bytes per chunk.
     pub piece: usize,
     pub fingerprint: String,
+    ip: String,
+    secure: bool,
     pub used: Instant,
 }
 
@@ -111,7 +117,7 @@ impl Session {
             if claimed.is_empty() || !fingerprints.iter().any(|f| f.eq_ignore_ascii_case(&claimed)) {
                 return Err(SendError::Identity(IdentityProblem::Claim, Some(claimed)));
             }
-        } else if let Some(before) = check_claim(shared, target, &ip, &claimed, secure)? {
+        } else if let Some(before) = check_claim(shared, target, &ip, &claimed)? {
             // The network gave a known device's address to another one: the user says whether it is the one they mean.
             wire.close();
             if !shared.ask_moved(&claimed, &target.name, &ip, &before, || stop()) {
@@ -123,6 +129,24 @@ impl Session {
             }).map_err(|_| SendError::TrustUnavailable)?;
             return Ok(None);
         }
+        if !secure && matches!(policy, Policy::Sync) {
+            let list = shared.trust.try_read().map_err(|_| SendError::TrustUnavailable)?;
+            if list.find(&claimed).is_some_and(|r| r.pin().is_some()) {
+                return Err(SendError::PinnedNotEncrypted);
+            }
+            if settings.encrypt {
+                return Err(SendError::PlainDeclined);
+            }
+        }
+        if !secure && settings.encrypt && !shared.plain_allowed(&claimed, &ip) {
+            // Our side wants encryption, the receiver has it turned off. Nothing private went out yet.
+            wire.close();
+            let name = plain_name(shared, target, &ip, &claimed);
+            if !shared.ask_plain(&claimed, &name, &ip, || stop()) {
+                return Err(if stop() { SendError::Cancelled } else { SendError::PlainDeclined });
+            }
+            return Ok(None);
+        }
         let mut cert = None;
         if secure {
             let tls = tls::client(&shared.identity).map_err(|e| SendError::Tls(e.to_string()))?;
@@ -131,7 +155,7 @@ impl Session {
         }
         match policy {
             Policy::Strict { pin, .. } => confirm(shared, &claimed, cert.as_deref().unwrap_or(""), &ip, *pin)?,
-            Policy::Window if !claimed.is_empty() => {
+            Policy::Window | Policy::Sync if !claimed.is_empty() => {
                 let list = shared.trust.try_read().map_err(|_| SendError::TrustUnavailable)?;
                 let pinned = list.find(&claimed).and_then(|r| r.pin());
                 if let (Some(pinned), Some(cert)) = (&pinned, &cert)
@@ -158,7 +182,7 @@ impl Session {
                     (shared.events)(crate::shared::Event::Trust);
                 }
             }
-            Policy::Window => {}
+            Policy::Window | Policy::Sync => {}
         }
         if !claimed.is_empty() {
             *lock(&shared.receiver) = Some(claimed.clone());
@@ -170,7 +194,12 @@ impl Session {
             (false, _) => settings.chunk,
         };
         wire.timeout = TRANSFER;
-        Ok(Some(Self { wire, features: negotiate(&answer.data), piece, fingerprint: claimed, used: Instant::now() }))
+        Ok(Some(Self { wire, features: negotiate(&answer.data), piece, fingerprint: claimed, ip, secure, used: Instant::now() }))
+    }
+
+    /// May the next file go over this kept connection? Not over an unencrypted one once encryption was turned on here.
+    pub fn still_fine(&self, shared: &Shared) -> bool {
+        self.secure || !shared.settings().encrypt || shared.plain_allowed(&self.fingerprint, &self.ip)
     }
 
     pub fn has(&self, feature: Feature) -> bool {
@@ -178,9 +207,18 @@ impl Session {
     }
 }
 
+/// A device that was added by its address may be called by the name on the trusted list (receivers do not say theirs).
+fn plain_name(shared: &Shared, target: &Target, ip: &str, claimed: &str) -> String {
+    if !target.name.is_empty() && target.name != ip {
+        return target.name.clone();
+    }
+    let known = shared.trust.try_read().ok().and_then(|l| l.find(claimed).map(|r| r.name().to_string()));
+    known.filter(|k| !k.is_empty() && k != "Unknown").unwrap_or_else(|| ip.to_string())
+}
+
 /// Before anything private goes out: is another device answering at this address? `Some`: the name of the known device
 /// that had this address until now.
-fn check_claim(shared: &Shared, target: &Target, ip: &str, claimed: &str, secure: bool) -> Result<Option<String>, SendError> {
+fn check_claim(shared: &Shared, target: &Target, ip: &str, claimed: &str) -> Result<Option<String>, SendError> {
     let list = shared.trust.try_read().map_err(|_| SendError::TrustUnavailable)?;
     if claimed.is_empty() {
         // Devices that name themselves were at this address: silence is not an answer.
@@ -191,9 +229,6 @@ fn check_claim(shared: &Shared, target: &Target, ip: &str, claimed: &str, secure
     }
     if list.evaluate(claimed, ip) == PeerCheck::Mismatch {
         return Ok(Some(list.find_by_ip(ip).map_or("", |r| r.name()).to_string()));
-    }
-    if !secure && list.find(claimed).is_some_and(|r| r.pin().is_some()) {
-        return Err(SendError::PinnedNotEncrypted);
     }
     Ok(None)
 }

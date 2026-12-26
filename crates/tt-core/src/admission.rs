@@ -44,6 +44,9 @@ pub struct Peer {
     pub ip: String,
     pub fingerprint: String,
     pub cert: Option<String>,
+    /// We ask for encryption, this device has it turned off: what it sends can be read on the way, and nothing proves
+    /// who it is.
+    pub plain: bool,
 }
 
 /// Permissions belong to the proven certificate, or without one to fingerprint + address.
@@ -58,11 +61,33 @@ impl Peer {
             ip: ip.into(),
             fingerprint: fingerprint.filter(|f| !f.is_empty()).map_or_else(|| format!("legacy:{ip}"), str::to_lowercase),
             cert: cert.filter(|c| !c.is_empty()).map(str::to_lowercase),
+            plain: false,
         }
     }
 
+    pub fn unencrypted(mut self, plain: bool) -> Self {
+        self.plain = plain && self.cert.is_none();
+        self
+    }
+
+    /// A yes to an encrypted transfer is not one to an unencrypted one.
     pub fn identity(&self) -> Identity {
+        let proof = self.cert.clone().unwrap_or_else(|| format!("{}:{}", if self.plain { "plain" } else { "ip" }, self.ip));
+        (self.fingerprint.clone(), proof)
+    }
+
+    /// The key for what is kept about its files (half-received ones, a folder sync's journal): it does not depend on
+    /// our own setting.
+    pub fn origin(&self) -> Identity {
         (self.fingerprint.clone(), self.cert.clone().unwrap_or_else(|| format!("ip:{}", self.ip)))
+    }
+
+    /// Was this permission given to this device? When either side turns encryption on or off in the middle, what was
+    /// accepted from an unproven device at this address still counts: nobody there could be told apart anyway. One given
+    /// to a proven device counts only for the same proof.
+    pub fn holds(&self, permission: &Identity) -> bool {
+        let unproven = |kind: &str| permission.1 == format!("{kind}:{}", self.ip);
+        *permission == self.identity() || (permission.0 == self.fingerprint && (unproven("ip") || unproven("plain")))
     }
 }
 
@@ -250,19 +275,28 @@ enum Answer {
 pub struct Question {
     pub peer: Peer,
     pub state: PeerState,
-    pub known: bool,
+    /// The name on the trusted list, when this device is (or says it is) one of them.
+    pub known: Option<String>,
     pub kind: RequestKind,
     pub items: Vec<Item>,
     pub total_files: u64,
     pub total_bytes: Option<u64>,
     pub sync: bool,
     pub grant_note: Option<GrantNote>,
+    /// "Always accept from this device" can be ticked.
+    always: bool,
     answer: Mutex<Answer>,
     changed: Condvar,
 }
 
 impl Question {
-    fn new(peer: &Peer, state: PeerState, known: bool, request: &Request) -> Self {
+    fn new(peer: &Peer, state: PeerState, record: Option<&Record>, request: &Request) -> Self {
+        // It makes sense for a proven certificate; without encryption only for the address the device is known at.
+        let always = if peer.plain {
+            state != PeerState::Mismatch && record.is_none_or(|r| r.ip() == peer.ip)
+        } else {
+            peer.cert.is_some() && state != PeerState::Unverified
+        };
         let grant_note = (request.kind == RequestKind::File && request.offer_id.is_none()).then(|| {
             let more = request.grant_files.saturating_sub(1);
             if request.batch.starts_with("folder:") { GrantNote::Folder(more) } else { GrantNote::Window(more, FILE_WINDOW.as_secs()) }
@@ -270,21 +304,31 @@ impl Question {
         Self {
             peer: peer.clone(),
             state,
-            known,
+            known: record.map(|r| r.name().to_string()),
             kind: request.kind,
             items: request.items.clone(),
             total_files: request.total_files,
             total_bytes: request.total_bytes,
             sync: request.sync,
             grant_note,
+            always,
             answer: Mutex::new(Answer::Open),
             changed: Condvar::new(),
         }
     }
 
-    /// "Always accept from this device" makes sense only for a proven certificate.
+    /// The name for the title: the one on the list, unless there is a doubt that it is this device.
+    pub fn name(&self) -> &str {
+        self.known.as_deref().filter(|k| !k.is_empty() && !self.state.warns()).unwrap_or(&self.peer.name)
+    }
+
+    /// The name it gives itself, when the title shows another one.
+    pub fn announced(&self) -> Option<&str> {
+        Some(self.peer.announced.as_str()).filter(|a| !a.is_empty() && *a != self.name())
+    }
+
     pub fn offers_always(&self) -> bool {
-        self.peer.cert.is_some() && self.state != PeerState::Unverified
+        self.always
     }
 
     fn settle(&self, answer: Answer) {
@@ -553,7 +597,8 @@ impl Gate {
             }
             return Some(decision);
         }
-        if state == PeerState::Verified && record.is_some_and(Record::auto_accept) {
+        let plain = peer.plain && record.is_some_and(|r| r.plain_from() == peer.ip);
+        if (state == PeerState::Verified || plain) && record.is_some_and(Record::auto_accept) {
             self.touch(peer, state);
             if request.kind == RequestKind::Offer {
                 self.grant(peer, request); // the files stay within the offer
@@ -586,7 +631,7 @@ impl Gate {
             }
             *open += 1;
         }
-        let decision = self.ask_open(peer, request, state, record.is_some(), alive);
+        let decision = self.ask_open(peer, request, state, record.as_ref(), alive);
         let mut s = lock(&self.state);
         if known {
             s.open_known -= 1;
@@ -596,8 +641,8 @@ impl Gate {
         decision
     }
 
-    fn ask_open(&self, peer: &Peer, request: &Request, state: PeerState, known: bool, alive: &mut dyn FnMut() -> bool) -> Decision {
-        let question = Arc::new(Question::new(peer, state, known, request));
+    fn ask_open(&self, peer: &Peer, request: &Request, state: PeerState, record: Option<&Record>, alive: &mut dyn FnMut() -> bool) -> Decision {
+        let question = Arc::new(Question::new(peer, state, record, request));
         if !self.asker.ask(&question) {
             return Decision::Reject(DECLINED);
         }
@@ -690,7 +735,7 @@ impl Gate {
         let mut s = lock(&self.state);
         Self::prune(&mut s, now);
         if let Some(grant) = request.offer_id.as_ref().and_then(|id| s.offers.get_mut(id)) {
-            if grant.identity != peer.identity() || !grant.take(request) {
+            if !peer.holds(&grant.identity) || !grant.take(request) {
                 return Some(Decision::Reject(OUTSIDE_OFFER));
             }
             grant.last_used = now;
@@ -701,24 +746,24 @@ impl Gate {
     }
 
     /// A transfer finished: its id cannot be used again with the same permission.
-    pub fn finish(&self, identity: &Identity, offer_id: Option<&str>, transfer_id: &str) {
+    pub fn finish(&self, peer: &Peer, offer_id: Option<&str>, transfer_id: &str) {
         let mut s = lock(&self.state);
         if let Some(grant) = offer_id.and_then(|id| s.offers.get_mut(id)) {
-            if grant.identity == *identity {
+            if peer.holds(&grant.identity) {
                 grant.finished.insert(transfer_id.into());
             }
             return;
         }
         for ((owner, _), window) in &mut s.windows {
-            if owner == identity && window.seen.contains_key(transfer_id) {
+            if peer.holds(owner) && window.seen.contains_key(transfer_id) {
                 window.finished.insert(transfer_id.into());
             }
         }
     }
 
     /// True when this peer's accepted offer is still open (folder sync questions are answered only then).
-    pub fn holds_offer(&self, identity: &Identity, offer_id: &str) -> bool {
-        lock(&self.state).offers.get(offer_id).is_some_and(|g| g.identity == *identity)
+    pub fn holds_offer(&self, peer: &Peer, offer_id: &str) -> bool {
+        lock(&self.state).offers.get(offer_id).is_some_and(|g| peer.holds(&g.identity))
     }
 
     /// The device was removed or must be asked again: its permissions end now.
@@ -769,6 +814,16 @@ impl Gate {
 
     fn apply_approval(&self, peer: &Peer, state: PeerState, always: bool) {
         let proven = peer.cert.is_some();
+        if peer.plain && always {
+            self.trust.change(&mut |list| {
+                if list.find(&peer.fingerprint).is_none() {
+                    let new = Update { fingerprint: &peer.fingerprint, name: &peer.announced, ip: &peer.ip, ..Default::default() };
+                    list.trust(&new, Utc::now());
+                }
+                list.take_plain_from(&peer.fingerprint, &peer.ip)
+            });
+            return;
+        }
         match state {
             PeerState::Unknown | PeerState::Mismatch => self.trust_peer(peer, &peer.announced, proven, Some(always && proven), 0),
             _ if !proven => {}
@@ -926,14 +981,14 @@ mod tests {
         yes(offered(in_folder("t6", "Klasör/2", 40, 2)));
         no(offered(in_folder("t7", "Klasör/3", 0, 2)));
         no(offered(in_folder("t8", "klasör/3", 0, 2)));
-        b.gate.finish(&p.identity(), Some("o1"), "t1");
+        b.gate.finish(&p, Some("o1"), "t1");
         no(offered(file("t1", "a.txt", 5)));
         // Somebody else cannot use the offer id.
         assert_eq!(b.decide(&Peer::new("X", "10.0.0.9", Some("cc"), Some("c9")), &offered(file("z", "a.txt", 5))), Decision::Reject(OUTSIDE_OFFER));
         assert_eq!(b.asked(), 1);
-        assert!(b.gate.holds_offer(&p.identity(), "o1"));
+        assert!(b.gate.holds_offer(&p, "o1"));
         b.gate.forget("AB");
-        assert!(!b.gate.holds_offer(&p.identity(), "o1"));
+        assert!(!b.gate.holds_offer(&p, "o1"));
     }
 
     #[test]
@@ -1032,6 +1087,82 @@ mod tests {
         b.trust("ab", "10.0.0.77", None, true);
         b.decide(&peer(Some("c2")), &Request::text("m", 1));
         assert_eq!((b.record("ab").unwrap().ip(), b.record("ab").unwrap().pin()), ("10.0.0.77", None));
+    }
+
+    #[test]
+    fn unencrypted_senders_are_asked_about_even_when_trusted() {
+        let mut list = TrustList::default();
+        list.trust(&Update { fingerprint: "ab", name: "Ev", ip: "10.0.0.2", cert: Some("c1"), auto_accept: Some(true), touch_seconds: 0 }, Utc::now());
+        let plain = |ip: &str, cert: Option<&str>| Peer::new("Ev", ip, Some("ab"), cert).unencrypted(true);
+        let request = Request::text("1", 5);
+        let ask = |peer: &Peer, list: &TrustList| {
+            let (state, record) = identify(list, peer);
+            (state, Question::new(peer, state, record.as_ref(), &request))
+        };
+        let named = |cert: Option<&str>| ask(&Peer::new("Başka Ad", "10.0.0.2", Some("ab"), cert), &list).1;
+        let (sure, doubt) = (named(Some("c1")), named(None));
+        assert_eq!((sure.name(), sure.announced(), sure.known.as_deref()), ("Ev", Some("Başka Ad"), Some("Ev")));
+        assert_eq!((doubt.name(), doubt.announced(), doubt.known.as_deref()), ("Başka Ad", None, Some("Ev")));
+        let (state, q) = ask(&plain("10.0.0.2", None), &list);
+        assert!(state == PeerState::Unverified && q.peer.plain && q.offers_always());
+        assert!(!ask(&plain("10.0.0.9", None), &list).1.offers_always()); // it says it is ours, from another address
+        assert!(!Peer::new("Ev", "10.0.0.2", Some("ab"), Some("c1")).unencrypted(true).plain); // a certificate came: encrypted
+        let other = Peer::new("X", "10.0.0.2", Some("cd"), None).unencrypted(true);
+        assert!(!ask(&other, &list).1.offers_always()); // at the address of a known one
+        // without the warning nothing changes for unproven devices
+        assert!(!ask(&Peer::new("Ev", "10.0.0.2", Some("ab"), None), &list).1.offers_always());
+        assert_ne!(plain("10.0.0.2", None).identity(), Peer::new("Ev", "10.0.0.2", Some("ab"), None).identity());
+        // the permission to send: this address only, and it lets nothing in
+        assert!(list.send_plain_to("AB", "10.0.0.2") && list.plain_allowed("ab", "10.0.0.2"));
+        assert!(!list.plain_allowed("ab", "10.0.0.3") && !list.plain_allowed("ab", "") && !list.send_plain_to("zz", "10.0.0.2"));
+        assert!(!list.send_plain_to("ab", "10.0.0.7") && !list.take_plain_from("ab", "10.0.0.7")); // not its address
+        let gate = |list: &TrustList| {
+            struct Fixed(TrustList);
+            impl TrustBook for Fixed {
+                fn read(&self) -> TrustList {
+                    self.0.clone()
+                }
+                fn change(&self, _: &mut dyn FnMut(&mut TrustList) -> bool) -> bool {
+                    true
+                }
+            }
+            struct Nobody;
+            impl Asker for Nobody {
+                fn ask(&self, _: &Arc<Question>) -> bool {
+                    false // asked: nobody is there, so it is a no
+                }
+            }
+            Gate::new(Arc::new(Fixed(list.clone())), Arc::new(Nobody))
+        };
+        let gets_in = |list: &TrustList, peer: &Peer| matches!(gate(list).decide(peer, &request, false, Waiting { alive: &mut || true, begin: &mut || true }), Decision::Accept);
+        assert!(gets_in(&list, &Peer::new("Ev", "10.0.0.2", Some("ab"), Some("c1")))); // verified, automatic
+        assert!(!gets_in(&list, &plain("10.0.0.2", None)));
+        // the permission to receive: only what comes from there
+        list.end_plain("ab");
+        assert!(list.take_plain_from("ab", "10.0.0.2") && gets_in(&list, &plain("10.0.0.2", None)));
+        assert!(!list.plain_allowed("ab", "10.0.0.2") && !gets_in(&list, &plain("10.0.0.9", None)));
+        // both end with "ask me again" and when the device gets another address
+        for end in 0..3 {
+            let mut l = list.clone();
+            l.send_plain_to("ab", "10.0.0.2");
+            match end {
+                0 => _ = l.set_auto_accept("ab", false),
+                1 => _ = l.release_ip("10.0.0.2", "ff"),
+                _ => _ = l.trust(&Update { fingerprint: "ab", ip: "10.0.0.5", ..Default::default() }, Utc::now()),
+            }
+            let record = l.find("ab").unwrap();
+            assert_eq!((record.plain_from(), record.plain_to()), ("", ""), "{end}");
+        }
+        // turned on while it sends: the permission stays its own; never the other way round, never another device's
+        let proven = Peer::new("Ev", "10.0.0.2", Some("ab"), Some("c1"));
+        assert!(proven.holds(&plain("10.0.0.2", None).identity()) && !plain("10.0.0.2", None).holds(&proven.identity()));
+        assert!(!Peer::new("Ev", "10.0.0.3", Some("ab"), Some("c1")).holds(&plain("10.0.0.2", None).identity()));
+        // our own encryption is switched in the middle of what was accepted: that goes on, both ways
+        let open = Peer::new("Ev", "10.0.0.2", Some("ab"), None);
+        assert!(plain("10.0.0.2", None).holds(&open.identity()) && open.holds(&plain("10.0.0.2", None).identity()));
+        assert!(!plain("10.0.0.3", None).holds(&open.identity()) && !open.holds(&proven.identity()));
+        assert!(!Peer::new("X", "10.0.0.2", Some("cd"), Some("c2")).holds(&plain("10.0.0.2", None).identity()));
+        assert_eq!(plain("10.0.0.2", None).origin(), Peer::new("Ev", "10.0.0.2", Some("ab"), None).identity());
     }
 
     #[test]

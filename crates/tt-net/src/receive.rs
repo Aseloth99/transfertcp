@@ -88,7 +88,7 @@ impl Drop for Claim<'_> {
 
 /// The card's id: a sender chooses its transfer ids itself, so they are kept apart by who sent them.
 pub fn receive_id(peer: &Peer, transfer_id: &str) -> String {
-    let (a, b) = peer.identity();
+    let (a, b) = peer.origin();
     format!("r{}-{transfer_id}", &crate::identity::cert_sha256(format!("{a}|{b}").as_bytes())[..10])
 }
 
@@ -143,7 +143,7 @@ pub fn receive_file(shared: &Arc<Shared>, wire: &mut Wire, peer: &Peer, features
         return refuse(wire, id, TARGET_ESCAPE);
     };
     let part = part_path(&target);
-    let (fingerprint, proof) = peer.identity();
+    let (fingerprint, proof) = peer.origin();
     let sender = format!("{fingerprint}|{proof}");
     let Ok(breaker) = wire.breaker() else { return After::Close };
     let Some(_claim) = shared.parts.claim(&part, &sender, id, breaker) else {

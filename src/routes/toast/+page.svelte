@@ -11,7 +11,7 @@
   import Icon from "#lib/Icon.svelte";
   import AskBody from "#lib/AskBody.svelte";
   import { ASK_ICON } from "#lib/asks.ts";
-  import { askTitle } from "#lib/cards.ts";
+  import { answersOf, askTitle, receiverText } from "#lib/cards.ts";
   import { call, onNotice } from "#lib/backend.ts";
   import type { NoticeView } from "#lib/api.ts";
   import { fill, t, type Key } from "#lib/i18n.ts";
@@ -100,7 +100,7 @@
 
 {#if ask || toast}
   <div
-    class="shell toast tone-{ask ? ('warns' in ask && ask.warns && ask.state !== 'unknown') || ask.kind === 'certificate' ? 'warn' : 'info' : toast?.kind}"
+    class="shell toast tone-{ask ? ('warns' in ask && ask.warns && (ask.state !== 'unknown' || ask.plain)) || ask.kind === 'certificate' || ask.kind === 'plain' ? 'warn' : 'info' : toast?.kind}"
     role={ask ? "alertdialog" : "status"}
     aria-label={ask ? askTitle(ask, lang) : "TransferTCP"}
     bind:offsetHeight={height}
@@ -112,9 +112,9 @@
     <div class="txt">
       {#if ask}
         <b>{askTitle(ask, lang)}</b>
-        {#if ask.kind === "certificate"}
-          <p class="msg">{say("certText")}</p>
-          <p class="code"><small>{say("certCode")}</small> <b class="mono">{ask.code}</b></p>
+        {#if ask.kind === "certificate" || ask.kind === "plain"}
+          <p class="msg whole">{receiverText(ask, lang)}</p>
+          {#if ask.kind === "certificate" && ask.before === null}<p class="code"><small>{say("certCode")}</small> <b class="mono">{ask.code}</b></p>{/if}
         {:else if ask.kind === "message"}
           <p class="msg text">{ask.text}</p>
         {:else}
@@ -125,9 +125,10 @@
             <button class="btn sm primary" onclick={copy}><Icon name="copy" size={14} />{say("textCopy")}</button>
             <button class="btn sm" onclick={() => answer(true)}>{say("close")}</button>
           {:else}
-            <button class="btn sm primary" disabled={busy} onclick={() => answer(true)}><Icon name="check" size={14} />{say(ask.kind === "certificate" ? "certAccept" : "askAccept")}</button>
-            <button class="btn sm" disabled={busy} onclick={() => answer(false)}>{say(ask.kind === "certificate" ? "certDecline" : "askDecline")}</button>
-            {#if ask.kind !== "certificate"}<span class="left">{say("askSeconds", { s: left })}</span>{/if}
+            {const says = $derived(answersOf(ask))}
+            <button class={["btn sm", { primary: !says.careful }]} disabled={busy} onclick={() => answer(true)}>{#if !says.careful}<Icon name="check" size={14} />{/if}{say(says.yes)}</button>
+            <button class={["btn sm", { primary: says.careful }]} disabled={busy} onclick={() => answer(false)}>{say(says.no)}</button>
+            {#if "secondsLeft" in ask}<span class="left">{say("askSeconds", { s: left })}</span>{/if}
           {/if}
         </div>
         {#if (view?.asks.length ?? 0) > 1}<small class="muted">{say("askMany", { n: (view?.asks.length ?? 1) - 1 })}</small>{/if}
@@ -159,6 +160,8 @@
     gap: 12px;
     align-items: flex-start;
     padding: 12px 12px 13px 16px;
+    /* the tone is for the strip and the icon: `.tone-warn` alone would colour every word */
+    color: var(--text);
     background: var(--bg);
     border-radius: 16px;
     box-shadow:
@@ -224,6 +227,9 @@
     -webkit-box-orient: vertical;
     overflow: hidden;
     overflow-wrap: anywhere;
+  }
+  .msg.whole {
+    display: block;
   }
   .msg.text {
     white-space: pre-wrap;

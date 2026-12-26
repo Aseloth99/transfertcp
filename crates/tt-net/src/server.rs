@@ -135,14 +135,16 @@ fn serve(shared: &Arc<Shared>, socket: TcpStream, ip: Ipv4Addr) -> Result<(), Wi
         return Ok(());
     }
     // from outside this network never in the clear, whatever the setting says
-    let encrypt = (shared.settings().encrypt || is_own_address(&ip.to_string())) && hello.flag("supports_encryption").unwrap_or(false);
+    let wanted = shared.settings().encrypt || is_own_address(&ip.to_string());
+    let encrypt = wanted && hello.flag("supports_encryption").unwrap_or(false);
     let features = negotiate(&hello.data);
     wire.send(&handshake_ack(&shared.paths.fingerprint, encrypt))?;
     if encrypt {
         let announced = hello.text("cert").and_then(announced_cert);
         wire.secure(tls::server(&shared.identity, announced).map_err(WireError::Tls)?.into(), limit)?;
     }
-    let peer = Peer::new(hello.text("device_name").unwrap_or(""), &ip.to_string(), hello.text("fingerprint"), wire.peer_cert().as_deref());
+    let peer = Peer::new(hello.text("device_name").unwrap_or(""), &ip.to_string(), hello.text("fingerprint"), wire.peer_cert().as_deref())
+        .unencrypted(wanted && !encrypt);
     if identify(&shared.trust.read(), &peer).0 == PeerState::Verified {
         ticket.trusted();
     }
@@ -242,11 +244,11 @@ fn take_file(shared: &Arc<Shared>, wire: &mut Wire, peer: &Peer, features: &Feat
     }
     let sync = info.sync_id.is_some()
         && features.contains(&Feature::Sync)
-        && info.offer_id.as_deref().is_some_and(|offer| shared.gate.holds_offer(&peer.identity(), offer));
+        && info.offer_id.as_deref().is_some_and(|offer| shared.gate.holds_offer(peer, offer));
     let after = receive_file(shared, wire, peer, features, &info, sync);
     let done = shared.jobs.get(&crate::receive::receive_id(peer, &info.transfer_id));
     if done.is_some_and(|j| j.read(|t| t.status == tt_core::transfer::Status::Completed)) {
-        shared.gate.finish(&peer.identity(), info.offer_id.as_deref(), &info.transfer_id);
+        shared.gate.finish(peer, info.offer_id.as_deref(), &info.transfer_id);
     }
     Ok(after)
 }
@@ -255,10 +257,10 @@ fn take_file(shared: &Arc<Shared>, wire: &mut Wire, peer: &Peer, features: &Feat
 fn take_sync(shared: &Arc<Shared>, wire: &mut Wire, peer: &Peer, request: &Message) -> Result<After, WireError> {
     let Some((sync_id, files)) = parse_sync_query(&request.data) else { return Err(WireError::Garbage) };
     let offer = request.text("offer_id").unwrap_or("");
-    if !shared.gate.holds_offer(&peer.identity(), offer) {
+    if !shared.gate.holds_offer(peer, offer) {
         return Err(WireError::Garbage);
     }
-    let (fingerprint, proof) = peer.identity();
+    let (fingerprint, proof) = peer.origin();
     let journal = shared.store.received_journal(&format!("{fingerprint}|{proof}"), &sync_id, files.iter().map(|f| f.path.as_str()));
     let root = shared.settings().folder.clone();
     let need = needed(&files, &journal, |path| {

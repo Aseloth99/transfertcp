@@ -326,7 +326,12 @@ impl AppState {
     pub fn prune_asks(&self) -> bool {
         let mut asks = lock(&self.asks);
         let before = asks.len();
-        asks.retain(|(_, a)| !matches!(a, Ask::Incoming { question, .. } if !question.is_open()));
+        let shared = self.engine.get().map(|e| &e.shared);
+        asks.retain(|(_, a)| match a {
+            Ask::Incoming { question, .. } => question.is_open(),
+            Ask::Certificate(q) => shared.is_none_or(|s| s.certificate_open(&q.id)),
+            Ask::Text { .. } => true,
+        });
         let changed = asks.len() != before;
         drop(asks);
         if changed {
@@ -346,7 +351,7 @@ impl AppState {
             Ask::Incoming { question, .. } => question.answer(accept, always && question.offers_always()),
             Ask::Certificate(q) => {
                 if let Some(engine) = self.engine.get() {
-                    engine.shared.answer_certificate(&q.id, accept);
+                    engine.shared.answer_certificate(&q.id, accept, always);
                 }
             }
             Ask::Text { .. } => {}
@@ -530,6 +535,7 @@ fn trusted(shared: &tt_net::shared::Shared) -> Value {
         "ip": r.ip(),
         "pinned": r.pin().is_some(),
         "autoAccept": r.auto_accept(),
+        "plain": !r.plain_from().is_empty() || !r.plain_to().is_empty(),
         "lastSeen": r.last_seen().map(|t| t.timestamp_millis()),
     })).collect::<Vec<_>>())
 }
@@ -539,11 +545,12 @@ pub fn ask_view(id: &str, ask: &Ask) -> Value {
         Ask::Incoming { question: q, until } => json!({
             "id": id,
             "kind": match q.kind { RequestKind::Text => "text", RequestKind::Offer => "offer", RequestKind::File => "file" },
-            "name": q.peer.name,
-            "announced": q.peer.announced,
+            "name": q.name(),
+            "announced": q.announced(),
             "ip": q.peer.ip,
             "state": q.state.name(),
-            "warns": q.state.warns(),
+            "warns": q.state.warns() || q.peer.plain,
+            "plain": q.peer.plain,
             "known": q.known,
             "items": q.items.iter().take(ITEMS_SHOWN).map(|i| json!({"name": i.name, "size": i.size, "files": i.files, "folder": i.folder})).collect::<Vec<_>>(),
             "more": q.items.len().saturating_sub(ITEMS_SHOWN),
@@ -557,6 +564,7 @@ pub fn ask_view(id: &str, ask: &Ask) -> Value {
             }),
             "secondsLeft": until.saturating_duration_since(Instant::now()).as_secs(),
         }),
+        Ask::Certificate(q) if q.plain => json!({"id": id, "kind": "plain", "name": q.name, "ip": q.ip}),
         Ask::Certificate(q) => json!({"id": id, "kind": "certificate", "name": q.name, "ip": q.ip, "code": q.before.is_none().then(|| short_code(&q.cert)), "before": q.before}),
         Ask::Text { from, ip, text } => json!({"id": id, "kind": "message", "name": from, "ip": ip, "text": text}),
     }

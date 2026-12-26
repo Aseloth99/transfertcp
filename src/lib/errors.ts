@@ -28,6 +28,7 @@ const EXACT: Record<string, string> = {
   "Transfer alıcı tarafından iptal edildi": "The transfer was cancelled by the receiver",
   "Alıcı şifreli bağlantıyı kabul etmedi; komut satırı yalnızca şifreli gönderir.": "The receiver does not accept an encrypted connection; the command line sends only encrypted.",
   "Güvenilen cihaz listesi okunamadı.": "The list of trusted devices could not be read.",
+  "Karşı cihazda şifreleme kapalı; şifresiz gönderim onaylanmadığı için gönderilmedi.": "Encryption is off on the other device; nothing was sent because you did not allow an unencrypted send.",
   "Bu cihaz şifreli bağlantıyla doğrulanmıştı; şifreleme kapalı olduğu için gönderilmedi.": "This device was verified over an encrypted connection; nothing was sent because encryption is off.",
   "Kimliği onaylanmayan cihaza gönderilmedi.": "Nothing was sent to the device whose identity you did not accept.",
   "El sıkışma yanıtı alınamadı": "No handshake response received",

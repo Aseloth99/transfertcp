@@ -43,6 +43,7 @@ export const COMMANDS = [
   "copy_text",
   "trust_auto",
   "trust_remove",
+  "trust_plain_end",
   "history",
   "remove_history",
   "sync_add",

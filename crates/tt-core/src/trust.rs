@@ -43,6 +43,30 @@ impl Record {
         self.0.get("auto_accept").and_then(Value::as_bool).unwrap_or(true)
     }
 
+    /// The user takes unencrypted files from this device without a question, at this address only: nothing proves who is
+    /// there.
+    pub fn plain_from(&self) -> &str {
+        self.text("plain_from")
+    }
+
+    /// The user sends to this device unencrypted without a question, at this address only.
+    pub fn plain_to(&self) -> &str {
+        self.text("plain_to")
+    }
+
+    fn end_plain(&mut self) {
+        self.0.remove("plain_from");
+        self.0.remove("plain_to");
+    }
+
+    /// Whoever has the old address from now on is not this device.
+    fn set_ip(&mut self, ip: &str) {
+        if self.ip() != ip {
+            self.end_plain();
+            self.set("ip", ip);
+        }
+    }
+
     fn set(&mut self, key: &str, value: impl Into<Value>) {
         self.0.insert(key.into(), value.into());
     }
@@ -129,7 +153,7 @@ impl TrustList {
         let now_at = now_at.to_lowercase();
         let mut changed = false;
         for record in self.devices.iter_mut().filter(|d| !ip.is_empty() && d.ip() == ip && d.fingerprint() != now_at) {
-            record.set("ip", "");
+            record.set_ip("");
             changed = true;
         }
         changed
@@ -155,7 +179,7 @@ impl TrustList {
                 record.set("device_name", "Unknown");
             }
             if !update.ip.is_empty() {
-                record.set("ip", update.ip);
+                record.set_ip(update.ip);
             }
             if let Some(cert) = cert.filter(|_| record.pin().is_none()) {
                 record.set("cert_sha256", cert);
@@ -185,7 +209,38 @@ impl TrustList {
     pub fn set_auto_accept(&mut self, fingerprint: &str, enabled: bool) -> bool {
         let Some(record) = self.find_mut(fingerprint) else { return false };
         record.set("auto_accept", enabled);
+        if !enabled {
+            record.end_plain(); // "ask me again" means every kind of transfer
+        }
         true
+    }
+
+    /// "Always accept from this device, also unencrypted", for a device on the list at its recorded address. It says
+    /// nothing about sending.
+    pub fn take_plain_from(&mut self, fingerprint: &str, ip: &str) -> bool {
+        let Some(record) = self.find_mut(fingerprint).filter(|r| !ip.is_empty() && r.ip() == ip) else { return false };
+        record.set("plain_from", ip);
+        record.set("auto_accept", true);
+        true
+    }
+
+    /// "Always send to this device, also unencrypted". It says nothing about what comes from there.
+    pub fn send_plain_to(&mut self, fingerprint: &str, ip: &str) -> bool {
+        let Some(record) = self.find_mut(fingerprint).filter(|r| !ip.is_empty() && r.ip() == ip) else { return false };
+        record.set("plain_to", ip);
+        true
+    }
+
+    /// The user takes both permissions back; everything else about the device stays.
+    pub fn end_plain(&mut self, fingerprint: &str) -> bool {
+        let Some(record) = self.find_mut(fingerprint) else { return false };
+        record.end_plain();
+        true
+    }
+
+    /// Sending to this device at this address unencrypted needs no question.
+    pub fn plain_allowed(&self, fingerprint: &str, ip: &str) -> bool {
+        !ip.is_empty() && self.find(fingerprint).is_some_and(|r| r.plain_to() == ip)
     }
 
     /// The user accepted a changed certificate: only the pin changes (and auto-accept when given).
@@ -229,7 +284,7 @@ impl TrustList {
             changed = true;
         }
         if !ip.is_empty() && record.ip() != ip {
-            record.set("ip", ip);
+            record.set_ip(ip);
             changed = true;
         }
         if changed {
@@ -254,7 +309,8 @@ impl TrustList {
         let known = self.find(fingerprint).map(|r| (r.pin().is_some(), r.ip() == ip));
         match known {
             None => self.trust(&Update { cert, auto_accept: Some(false), ..base }, now),
-            Some((true, _)) => self.trust(&base, now),
+            // Without a certificate it only claims to be this device: a proven record is not changed by that.
+            Some((true, _)) => cert.is_some() && self.trust(&base, now),
             // First proof from the recorded address: pinned, but incoming files are asked about once.
             Some((false, true)) => self.trust(&Update { cert, auto_accept: cert.map(|_| false), ..base }, now),
             // Same claim from another address without a pin: could be anyone, nothing changes.
@@ -325,6 +381,10 @@ mod tests {
         assert!(l.record_receiver("aa", "Ev PC", "10.0.0.2", Some("ee"), now()));
         let record = l.find("aa").unwrap();
         assert_eq!((record.pin().unwrap().as_str(), record.auto_accept(), record.name()), ("ee", false, "Ev PC"));
+        // proven by now: an unencrypted device that only says so moves nothing and ends no permission
+        assert!(l.take_plain_from("aa", "10.0.0.2") && !l.record_receiver("aa", "Sahte", "10.0.0.66", None, now()));
+        let record = l.find("aa").unwrap();
+        assert_eq!((record.ip(), record.name(), record.plain_from()), ("10.0.0.2", "Ev PC", "10.0.0.2"));
         assert!(l.record_receiver("cc", "Yeni", "10.0.0.4", Some("dd"), now()));
         assert!(!l.find("cc").unwrap().auto_accept());
     }

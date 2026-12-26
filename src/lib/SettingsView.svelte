@@ -275,6 +275,9 @@
                 <div class="who">
                   <b>{d.name}</b>
                   <small class={{ pinned: d.pinned }}><Icon name={d.pinned ? "shield" : "info"} size={12} />{tr(d.pinned ? "trustedPinned" : "trustedPlain")}{#if d.lastSeen}&nbsp;· {ago(d.lastSeen, store.now, store.lang)}{/if}</small>
+                  {#if d.plain}
+                    <button type="button" class="plain" {@attach tip(() => tr("trustedPlainEnd"))} onclick={() => store.run("trust_plain_end", { fingerprint: d.fingerprint })}>{tr("trustedPlainOn")}<Icon name="x" size={11} /></button>
+                  {/if}
                 </div>
                 <label class="auto">{tr("trustedAuto")}
                   <button type="button" class={["switch", { on: d.autoAccept }]} role="switch" aria-checked={d.autoAccept} aria-label={tr("trustedAuto")} onclick={() => store.run("trust_auto", { fingerprint: d.fingerprint, on: !d.autoAccept })}><i></i></button>
@@ -721,6 +724,21 @@
     padding: 8px 10px;
     border-radius: 13px;
     box-shadow: var(--inset-sm);
+  }
+  .trusted .plain {
+    align-self: flex-start;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    margin-top: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    color: var(--warn-text);
+    background: color-mix(in srgb, var(--warn) 16%, transparent);
+  }
+  .trusted .plain:hover {
+    background: color-mix(in srgb, var(--warn) 28%, transparent);
   }
   .trusted .who {
     flex: 1;

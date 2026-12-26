@@ -7,6 +7,7 @@ use crate::receive::LiveParts;
 use crate::slots::Slots;
 use crate::store::Store;
 use crate::trust_store::TrustStore;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,6 +17,7 @@ use tt_core::admission::{Asker, Gate, Question};
 use tt_core::config::{Config, download_folder};
 use tt_core::protocol::Introduction;
 use tt_core::transfer::Transfer;
+use tt_core::trust::Update;
 
 /// The settings the network code needs, taken from the config whenever it changes.
 #[derive(Debug, Clone)]
@@ -65,7 +67,8 @@ pub struct Paths {
     pub fingerprint: String,
 }
 
-/// A trusted receiver answered with a new certificate, or another device has a known one's address.
+/// A trusted receiver answered with a new certificate, another device has a known one's address, or the receiver does not
+/// encrypt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CertQuestion {
     pub id: String,
@@ -75,6 +78,18 @@ pub struct CertQuestion {
     pub cert: String,
     /// The known device that had this address until now (nothing is wrong with the certificate then).
     pub before: Option<String>,
+    /// Encryption is on here and turned off there: send unencrypted?
+    pub plain: bool,
+}
+
+/// How long a yes to "send unencrypted" holds for a device at an address (the question says so).
+const PLAIN_HOLDS: Duration = Duration::from_secs(12 * 3600);
+
+/// "Send unencrypted", not for good.
+struct PlainYes {
+    since: Instant,
+    /// Where the trusted list had the device then ("" = nowhere).
+    known_at: String,
 }
 
 #[derive(Clone)]
@@ -113,11 +128,23 @@ impl Asker for EventAsker {
     }
 }
 
-/// Answers and rests: `(fingerprint, cert)` → open question or a recent "no".
+/// What a question is about: `(fingerprint, certificate)`, or the address with `ip ` / `PLAIN` in front.
+type Matter = (String, String);
+const PLAIN: &str = "plain ";
+
+struct OpenQuestion {
+    question: CertQuestion,
+    matter: Matter,
+    /// Sends that wait for the answer.
+    waiting: usize,
+    answer: Option<bool>,
+}
+
+/// Open questions with their answers, and the recent "no"s with their end.
 #[derive(Default)]
 struct CertDesk {
-    open: HashMap<String, (CertQuestion, Option<bool>)>,
-    refused: HashMap<(String, String), Instant>,
+    open: HashMap<String, OpenQuestion>,
+    refused: HashMap<Matter, Instant>,
 }
 
 pub struct Shared {
@@ -141,6 +168,8 @@ pub struct Shared {
     /// Device id of the last receiver whose identity was checked and found good (the command line reports it).
     pub receiver: Mutex<Option<String>>,
     certs: (Mutex<CertDesk>, Condvar),
+    /// `(fingerprint, ip)` the user lets us send to unencrypted for now, and since when.
+    plain: Mutex<HashMap<(String, String), PlainYes>>,
 }
 
 impl Shared {
@@ -163,6 +192,7 @@ impl Shared {
             queue: SendQueue::default(),
             receiver: Mutex::default(),
             certs: Default::default(),
+            plain: Mutex::default(),
             settings: RwLock::new(Arc::new(settings)),
             paths,
         }))
@@ -225,61 +255,128 @@ impl Shared {
         self.ask_sender(fingerprint, name, ip, cert, None, stop)
     }
 
+    /// Asks whether to send although the receiver has encryption turned off (here it is on).
+    pub fn ask_plain(&self, fingerprint: &str, name: &str, ip: &str, stop: impl Fn() -> bool) -> bool {
+        let yes = self.ask_sender(fingerprint, name, ip, &format!("{PLAIN}{ip}"), None, stop);
+        if yes {
+            let known_at = self.known_at(fingerprint);
+            lock(&self.plain).insert((fingerprint.into(), ip.into()), PlainYes { since: Instant::now(), known_at });
+        }
+        yes
+    }
+
+    fn known_at(&self, fingerprint: &str) -> String {
+        self.trust.try_read().ok().and_then(|l| l.find(fingerprint).map(|r| r.ip().to_string())).unwrap_or_default()
+    }
+
+    /// The device was removed or must be asked about again: every permission it holds ends now, both ways.
+    pub fn forget(&self, fingerprint: &str) {
+        self.gate.forget(fingerprint);
+        lock(&self.plain).retain(|(fp, _), _| !fp.eq_ignore_ascii_case(fingerprint));
+    }
+
+    /// The user said yes a while ago, or for good.
+    pub fn plain_allowed(&self, fingerprint: &str, ip: &str) -> bool {
+        // The device showed up elsewhere since then: whoever answers at the old address is somebody else.
+        let now_at = self.known_at(fingerprint);
+        let mut plain = lock(&self.plain);
+        plain.retain(|(fp, at), yes| {
+            yes.since.elapsed() < PLAIN_HOLDS && (!fp.eq_ignore_ascii_case(fingerprint) || now_at == *at || now_at == yes.known_at)
+        });
+        if plain.contains_key(&(fingerprint.to_string(), ip.to_string())) {
+            return true;
+        }
+        drop(plain);
+        self.trust.try_read().is_ok_and(|l| l.plain_allowed(fingerprint, ip))
+    }
+
     /// Asks whether the device that answers at a known one's address is the one the user means.
     pub fn ask_moved(&self, fingerprint: &str, name: &str, ip: &str, before: &str, stop: impl Fn() -> bool) -> bool {
         self.ask_sender(fingerprint, name, ip, &format!("ip {ip}"), Some(before.into()), stop)
     }
 
     fn ask_sender(&self, fingerprint: &str, name: &str, ip: &str, cert: &str, before: Option<String>, stop: impl Fn() -> bool) -> bool {
-        let key = (fingerprint.to_string(), cert.to_string());
+        let matter: Matter = (fingerprint.to_string(), cert.to_string());
+        let plain = cert.starts_with(PLAIN);
+        // a no covers the files next in line; about the encryption the user may think again sooner (or turn it on there)
+        let rest = Duration::from_secs(if plain { 5 } else { 60 });
         let mut desk = lock(&self.certs.0);
-        if desk.refused.get(&key).is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
+        desk.refused.retain(|_, until| *until > Instant::now());
+        if desk.refused.contains_key(&matter) {
             return false;
         }
-        let same = desk.open.values().find(|(q, _)| q.fingerprint == fingerprint && q.cert == cert).map(|(q, _)| q.id.clone());
+        // Several sends may wait for the same answer. Each takes it for itself; the last one to leave closes the question.
+        let same = desk.open.iter_mut().find(|(_, e)| e.matter == matter).map(|(id, e)| {
+            e.waiting += 1;
+            id.clone()
+        });
         let id = match same {
             Some(id) => id,
             None => {
                 let id = crate::new_id();
-                let question = CertQuestion { id: id.clone(), fingerprint: fingerprint.into(), name: name.into(), ip: ip.into(), cert: cert.into(), before };
-                desk.open.insert(id.clone(), (question.clone(), None));
+                let cert = if plain { String::new() } else { cert.into() };
+                let question = CertQuestion { id: id.clone(), fingerprint: fingerprint.into(), name: name.into(), ip: ip.into(), cert, before, plain };
+                desk.open.insert(id.clone(), OpenQuestion { question: question.clone(), matter: matter.clone(), waiting: 1, answer: None });
                 drop(desk);
                 let shown = (self.events)(Event::Certificate(question));
                 desk = lock(&self.certs.0);
                 if !shown && let Some(entry) = desk.open.get_mut(&id) {
-                    entry.1 = Some(false);
+                    entry.answer.get_or_insert(false);
+                    self.certs.1.notify_all();
                 }
                 id
             }
         };
+        // While the user thinks, other sends may use this one's place.
+        let _aside = self.queue.step_aside();
         let until = Instant::now() + Duration::from_secs(30 * 60);
         loop {
-            match desk.open.get(&id) {
-                None => return !desk.refused.contains_key(&key), // another waiting thread took the answer away
-                Some((_, Some(answer))) => {
-                    let answer = *answer;
+            let Some(entry) = desk.open.get_mut(&id) else { return false };
+            let answer = entry.answer;
+            if answer.is_some() || self.is_closing() || stop() || Instant::now() >= until {
+                entry.waiting -= 1;
+                let last = entry.waiting == 0;
+                if last {
                     desk.open.remove(&id);
-                    if !answer {
-                        desk.refused.insert(key, Instant::now());
-                    }
-                    self.certs.1.notify_all();
-                    return answer;
                 }
-                Some(_) if self.is_closing() || stop() || Instant::now() >= until => {
-                    desk.open.remove(&id);
-                    desk.refused.insert(key, Instant::now() - Duration::from_secs(55));
-                    self.certs.1.notify_all();
-                    return false;
+                match answer {
+                    Some(true) => return true,
+                    Some(false) => _ = desk.refused.insert(matter, Instant::now() + rest),
+                    // this send was given up; the others still wait for the user
+                    None if last && !plain => _ = desk.refused.insert(matter, Instant::now() + Duration::from_secs(5)),
+                    None => {}
                 }
-                Some(_) => {}
+                return false;
             }
             desk = self.certs.1.wait_timeout(desk, Duration::from_millis(250)).unwrap_or_else(PoisonError::into_inner).0;
         }
     }
 
-    pub fn answer_certificate(&self, id: &str, accept: bool) {
+    /// False when nobody waits for the answer any more: the card can go.
+    pub fn certificate_open(&self, id: &str) -> bool {
+        lock(&self.certs.0).open.get(id).is_some_and(|e| e.answer.is_none())
+    }
+
+    /// `always`: for "send unencrypted", keep the yes on the trusted list (for this address).
+    pub fn answer_certificate(&self, id: &str, accept: bool, always: bool) {
+        let keep = lock(&self.certs.0).open.get(id).filter(|e| e.answer.is_none() && e.question.plain && accept && always).map(|e| e.question.clone());
+        if let Some(q) = keep {
+            let kept = self.trust.edit(|l| {
+                if l.find(&q.fingerprint).is_none() {
+                    l.record_receiver(&q.fingerprint, &q.name, &q.ip, None, chrono::Utc::now());
+                } else if l.find(&q.fingerprint).is_some_and(|r| r.ip() != q.ip) {
+                    // the user says this is the device: it is at this address now
+                    l.trust(&Update { fingerprint: &q.fingerprint, ip: &q.ip, ..Default::default() }, chrono::Utc::now());
+                }
+                let changed = l.send_plain_to(&q.fingerprint, &q.ip);
+                (changed, changed)
+            });
+            if kept.unwrap_or(false) {
+                (self.events)(Event::Trust);
+            }
+        }
         if let Some(entry) = lock(&self.certs.0).open.get_mut(id) {
-            entry.1 = Some(accept);
+            entry.answer.get_or_insert(accept);
         }
         self.certs.1.notify_all();
     }
@@ -317,7 +414,26 @@ pub struct SendQueue {
 
 pub struct Turn<'a>(&'a SendQueue);
 
+/// See `SendQueue::step_aside`.
+pub struct Aside<'a>(Option<&'a SendQueue>);
+
+thread_local! {
+    /// This thread works on a file and holds a place in the queue.
+    static HAS_TURN: Cell<bool> = const { Cell::new(false) };
+}
+
 impl SendQueue {
+    /// Gives this thread's place (if it holds one) to others until the result is dropped. Coming back does not wait: for
+    /// the rest of that file there may be one more at work than the setting says.
+    pub fn step_aside(&self) -> Aside<'_> {
+        if !HAS_TURN.get() {
+            return Aside(None);
+        }
+        *lock(&self.running) -= 1;
+        self.changed.notify_all();
+        Aside(Some(self))
+    }
+
     /// Waits for a free place; `None` when `stop` holds first.
     pub fn wait(&self, max: impl Fn() -> usize, stop: impl Fn() -> bool, waiting: impl FnOnce()) -> Option<Turn<'_>> {
         let mut running = lock(&self.running);
@@ -335,6 +451,7 @@ impl SendQueue {
             running = self.changed.wait_timeout(running, Duration::from_millis(250)).unwrap_or_else(PoisonError::into_inner).0;
         }
         *running += 1;
+        HAS_TURN.set(true);
         Some(Turn(self))
     }
 
@@ -343,8 +460,17 @@ impl SendQueue {
     }
 }
 
+impl Drop for Aside<'_> {
+    fn drop(&mut self) {
+        if let Some(queue) = self.0 {
+            *lock(&queue.running) += 1;
+        }
+    }
+}
+
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
+        HAS_TURN.set(false);
         *lock(&self.0.running) -= 1;
         self.0.changed.notify_all();
     }

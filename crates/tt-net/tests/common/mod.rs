@@ -41,6 +41,9 @@ pub struct Device {
     pub cert_answer: Arc<AtomicBool>,
     pub questions: Arc<Mutex<Vec<String>>>,
     pub texts: Arc<Mutex<Vec<String>>>,
+    /// Keep the questions about receivers open for the test to answer.
+    pub hold: Arc<AtomicBool>,
+    pub held: Arc<Mutex<Vec<tt_net::shared::CertQuestion>>>,
 }
 
 pub fn device(name: &str) -> Device {
@@ -65,18 +68,22 @@ pub fn device_in(name: &str, dir: PathBuf) -> Device {
     let (answer, cert_answer) = (Arc::new(Mutex::new((true, true))), Arc::new(AtomicBool::new(true)));
     let (questions, texts) = (Arc::<Mutex<Vec<String>>>::default(), Arc::<Mutex<Vec<String>>>::default());
     let slot: Arc<Mutex<Option<Arc<Shared>>>> = Arc::default();
+    let (hold, held) = (Arc::<AtomicBool>::default(), Arc::<Mutex<Vec<tt_net::shared::CertQuestion>>>::default());
+    let (hold2, held2) = (hold.clone(), held.clone());
     let (a, c, q, t, s) = (answer.clone(), cert_answer.clone(), questions.clone(), texts.clone(), slot.clone());
     let events = Arc::new(move |event: Event| {
         match event {
             Event::Question(question) => {
-                q.lock().unwrap().push(format!("{} {:?} {}", question.peer.name, question.kind, question.items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join(",")));
+                q.lock().unwrap().push(format!("{}{} {:?} {}", if question.peer.plain { "plain " } else { "" }, question.peer.name, question.kind, question.items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>().join(",")));
                 let (accept, always) = *a.lock().unwrap();
                 question.answer(accept, always);
             }
+            Event::Certificate(question) if hold2.load(Ordering::SeqCst) => held2.lock().unwrap().push(question),
             Event::Certificate(question) => {
-                q.lock().unwrap().push("cert".into());
+                q.lock().unwrap().push(if question.plain { "plain" } else { "cert" }.into());
                 if let Some(shared) = s.lock().unwrap().clone() {
-                    shared.answer_certificate(&question.id, c.load(Ordering::SeqCst));
+                    let always = a.lock().unwrap().1;
+                    shared.answer_certificate(&question.id, c.load(Ordering::SeqCst), always);
                 }
             }
             Event::Text { text, .. } => t.lock().unwrap().push(text),
@@ -88,7 +95,7 @@ pub fn device_in(name: &str, dir: PathBuf) -> Device {
     *slot.lock().unwrap() = Some(shared.clone());
     let server = Server::new(shared.clone());
     let port = server.start(Duration::ZERO).unwrap();
-    Device { shared, server, dir, port, answer, cert_answer, questions, texts }
+    Device { shared, server, dir, port, answer, cert_answer, questions, texts, hold, held }
 }
 
 impl Device {

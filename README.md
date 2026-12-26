@@ -183,7 +183,8 @@ Where things are stored:
 | Limits | Requests from one address are limited, a declined device cannot ask again right away, and names, sizes and paths that come from outside are checked before use. |
 
 There is no certificate authority on a home network: the first contact rests on your yes. **Encrypt Transfers** can be
-turned off for old devices; then anyone on the network can read what is sent, and folder sync is not available.
+turned off for old devices; then anyone on the network can read what is sent, and folder sync is not available. When it is on here and off on the other computer, you are
+asked before anything is sent or taken unencrypted; a yes can be kept for a device at its current address.
 
 ## Updates and announcements
 

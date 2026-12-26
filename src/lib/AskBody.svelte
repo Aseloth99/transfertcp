@@ -22,6 +22,8 @@
   <span>{peer.text}{#if ask.ip.startsWith("127.77.")}<small>{say("remotePlain")}</small>{:else}<small class="mono">{ask.ip}</small>{/if}{#if ask.announced}<small>{say("announcedAs", { name: ask.announced })}</small>{/if}</span>
 </div>
 
+{#if ask.plain}<div class="peer p-warn"><Icon name="warning" size={15} /><span>{say("askPlain")}</span></div>{/if}
+
 {#if ask.kind !== "text" && shown.length}
   <ul class="items well">
     {#each shown as i, n (n)}
@@ -43,7 +45,7 @@
 {#if ask.offersAlways}
   <label class="always">
     <input type="checkbox" bind:checked={always} />
-    <span>{say("askAlways")}{#if !compact}<small>{say("askAlwaysHint")}</small>{/if}</span>
+    <span>{say(ask.plain ? "askAlwaysPlain" : "askAlways")}{#if !compact}<small>{say("askAlwaysHint")}</small>{/if}</span>
   </label>
 {/if}
 

@@ -85,6 +85,8 @@ pub enum SendError {
     Identity(IdentityProblem, Option<String>),
     EncryptionRequired,
     PinnedNotEncrypted,
+    /// The receiver has encryption turned off and the user did not want to send like that.
+    PlainDeclined,
     CertificateDeclined,
     TrustUnavailable,
     TextNotSupported,
@@ -182,6 +184,7 @@ impl SendError {
             }
             SendError::EncryptionRequired => "Alıcı şifreli bağlantıyı kabul etmedi; komut satırı yalnızca şifreli gönderir.",
             SendError::PinnedNotEncrypted => "Bu cihaz şifreli bağlantıyla doğrulanmıştı; şifreleme kapalı olduğu için gönderilmedi.",
+            SendError::PlainDeclined => "Karşı cihazda şifreleme kapalı; şifresiz gönderim onaylanmadığı için gönderilmedi.",
             SendError::CertificateDeclined => "Kimliği onaylanmayan cihaza gönderilmedi.",
             SendError::TrustUnavailable => "Güvenilen cihaz listesi okunamadı.",
             SendError::TextNotSupported => "Karşı cihazdaki TransferTCP metin almayı bilmiyor; önce onu güncelleyin.",
