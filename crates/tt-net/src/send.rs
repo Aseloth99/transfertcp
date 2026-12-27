@@ -491,7 +491,7 @@ impl Batch {
                 spare = false; // the kept-open connection had died meanwhile: that is not a failed try
                 continue;
             }
-            let limit = if is_network(&error) { RETRY.len() } else { RETRY_READ };
+            let limit = if is_network(&error) || error.is_busy() { RETRY.len() } else { RETRY_READ };
             if !error.retryable() || tries >= limit {
                 return Err(error);
             }

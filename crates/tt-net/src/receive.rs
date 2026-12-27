@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tt_core::admission::{Peer, TARGET_ESCAPE};
-use tt_core::errors::ReceiveError;
+use tt_core::errors::{BUSY, ReceiveError};
 use tt_core::names::target_components;
 use tt_core::protocol::{
     Feature, Features, FileInfo, MAX_CHUNK, MessageType, chunk_ack, control, file_info_ack, file_info_reject, transfer_complete_ack, transfer_error,
@@ -26,8 +26,6 @@ const PROGRESS: Duration = Duration::from_millis(200);
 const STEP: Duration = Duration::from_millis(250);
 /// Messages without a meaning here (ping, late pause) that are skipped before it counts as nonsense.
 const MAX_STRAY: u32 = 50;
-
-pub const BUSY: &str = "Bu dosya şu anda başka bir transferde alınıyor; biraz sonra tekrar deneyin.";
 
 /// May the connection carry another request?
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

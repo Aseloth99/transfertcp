@@ -66,6 +66,10 @@ pub struct Failure {
     pub peer: Option<String>,
 }
 
+/// The receiver is still writing this very file: for somebody else, or for a connection that broke a moment ago and that it has
+/// not let go of yet.
+pub const BUSY: &str = "Bu dosya şu anda başka bir transferde alınıyor; biraz sonra tekrar deneyin.";
+
 /// Everything a send can end with.
 #[derive(Debug)]
 pub enum SendError {
@@ -118,9 +122,14 @@ impl SendError {
         SendError::Declined(DECLINE_REASONS.into_iter().find(|r| *r == reason).unwrap_or(DECLINED))
     }
 
-    /// Worth another try by itself: only what the network (or a locked file) may cure.
+    /// "Try again in a moment", says the receiver: done by itself.
+    pub fn is_busy(&self) -> bool {
+        matches!(self, SendError::Receiver(text) if text == BUSY)
+    }
+
+    /// Worth another try by itself: only what the network (or a locked file, or a little time) may cure.
     pub fn retryable(&self) -> bool {
-        matches!(
+        self.is_busy() || matches!(
             self,
             SendError::Connect(_)
                 | SendError::Network(_)
@@ -276,6 +285,7 @@ mod tests {
         assert_eq!(SendError::from_receiver(Some("Diskte yer yok")).user_text(), "Alıcı cihaz hatası: Diskte yer yok");
         assert_eq!(SendError::offer_refused(Some("<b>x</b>")).user_text(), DECLINED);
         assert!(!SendError::from_receiver(None).retryable());
+        assert!(SendError::from_receiver(Some(BUSY)).retryable() && !SendError::from_receiver(Some("Diskte yer yok")).retryable());
         assert!(SendError::Network(io::ErrorKind::ConnectionReset.into()).retryable());
         assert!(!SendError::NotConfirmed.retryable());
     }

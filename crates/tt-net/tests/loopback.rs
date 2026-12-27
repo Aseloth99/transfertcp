@@ -127,6 +127,28 @@ fn pause_resume_and_cancel_from_both_sides() {
 }
 
 #[test]
+fn a_file_the_receiver_is_still_writing_is_tried_again() {
+    let (a, b, c) = (device("a7"), device("b7"), device("c7"));
+    a.change(|s| s.speed_limit = 6_000_000);
+    let first = file(&a.dir, "src/aynı.bin", 9_000_000);
+    let second = file(&c.dir, "src/aynı.bin", 400_000);
+    let slow = send(&a.shared, &b.target(), &gather(&[first]), None, &Policy::Window);
+    assert!(until(10, || slow[0].read(|t| t.done > 0)));
+    slow[0].set_paused(true);
+    // refused now, but not given up
+    let other = send(&c.shared, &b.target(), &gather(std::slice::from_ref(&second)), None, &Policy::Window);
+    assert!(until(10, || other[0].read(|t| t.retry > 0)), "{:?}", other[0].snapshot());
+    assert!(other[0].read(|t| t.error.as_deref().is_some_and(|e| e.contains(tt_core::errors::BUSY))), "{:?}", other[0].snapshot());
+    slow[0].set_paused(false);
+    assert_eq!(wait(&slow)[0].status, Status::Completed);
+    let done = wait(&other);
+    assert_eq!((done[0].status, done[0].error.as_deref()), (Status::Completed, None), "{:?}", done[0]);
+    for d in [a, b, c] {
+        d.end();
+    }
+}
+
+#[test]
 fn a_broken_transfer_goes_on_where_it_stopped() {
     let (a, b) = (device("a6"), device("b6"));
     a.change(|s| s.speed_limit = 8_000_000);
