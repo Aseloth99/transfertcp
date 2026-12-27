@@ -3,7 +3,7 @@
 
 use crate::keys::{Keys, Secret, Side, random};
 use crate::punch::{CandKind, Candidate, PunchState, PunchStats, Puncher, order, short_nonce};
-use crate::relay;
+use crate::relay::{self, Refused, Server};
 use crate::rendezvous::{Heard, Rendezvous};
 use crate::stun;
 use crate::tunnel::{ANEW, BYE, Papers, Tunnel, Way, first};
@@ -24,8 +24,8 @@ pub struct Env {
     pub board: Arc<dyn Rendezvous>,
     /// "host:port", the first one's answer counts.
     pub stun: Vec<String>,
-    /// `wss://host/path` or empty: no relay.
-    pub relay: String,
+    /// The way over a server; without its word there is none.
+    pub relay: Arc<Server>,
     pub udp: fn(Ipv4Addr, u16) -> io::Result<std::net::UdpSocket>,
     /// Our addresses with their prefix length.
     pub locals: fn() -> Vec<(Ipv4Addr, u8)>,
@@ -65,6 +65,20 @@ pub enum Trouble {
     Blocked,
     /// The way was there, but the tunnel did not come up.
     Tunnel,
+    /// No direct way. Over the server there would be one, but only the other side has its word.
+    WordHere,
+    /// The same, and only we have it.
+    WordThere,
+    /// The server does not know our word.
+    WordWrong,
+    /// The server passes nothing on at the moment: switched off,
+    RelayOff,
+    /// or it has no room.
+    RelayFull,
+    /// It was asked too often; it hears us again in a few minutes.
+    RelayBusy,
+    /// We were at the server, the other side did not come: its word is wrong, or its network does not let it.
+    RelayAlone,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -381,11 +395,25 @@ impl Meeting<'_> {
             }
             trouble = Trouble::Tunnel;
         }
-        if !self.env.relay.is_empty() && their.relay {
-            match self.relay().await {
+        // (as the notes say it: what one side has got meanwhile, the other does not know yet)
+        match (own.relay && self.env.relay.ready(), their.relay) {
+            (true, true) => match self.relay().await {
                 Ok(t) => return Ok((t, Road::Relay)),
-                Err(e) => log::info!("link: the relay: {e}"),
-            }
+                Err(e) => {
+                    log::info!("link: the relay: {e}");
+                    trouble = match Refused::of(&e) {
+                        Some(401) => Trouble::WordWrong,
+                        Some(404) => Trouble::RelayOff,
+                        Some(429) => Trouble::RelayBusy,
+                        Some(503) => Trouble::RelayFull,
+                        _ if e.kind() == io::ErrorKind::NotConnected => Trouble::RelayAlone,
+                        _ => trouble,
+                    };
+                }
+            },
+            (false, true) => trouble = Trouble::WordHere,
+            (true, false) => trouble = Trouble::WordThere,
+            (false, false) => {}
         }
         Err(trouble)
     }
@@ -393,14 +421,14 @@ impl Meeting<'_> {
     async fn relay(&self) -> io::Result<Tunnel> {
         let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
         let mut r = relay::enter(&self.env.relay, &self.keys.room, self.side, socket.local_addr()?, self.env.papers.crypto.clone()).await?;
-        timeout(RELAY_WAIT, r.other.wait_for(|o| *o)).await?.map_err(io::Error::other)?;
+        timeout(RELAY_WAIT, r.other.wait_for(|o| *o)).await.map_err(|_| io::ErrorKind::NotConnected)?.map_err(io::Error::other)?;
         let mut t = Tunnel::open(Way { socket, to: r.address }, self.keys, self.side, &self.env.papers, SHAKE).await?;
         t.keep(r);
         Ok(t)
     }
 
     fn note(&self, ears: &Ears, id: &str, to: &str) -> Note {
-        Note { v: VERSION, side: self.side, id: id.into(), to: to.into(), at: ears.at.clone(), stun: ears.stun, varies: ears.varies, relay: !self.env.relay.is_empty() }
+        Note { v: VERSION, side: self.side, id: id.into(), to: to.into(), at: ears.at.clone(), stun: ears.stun, varies: ears.varies, relay: self.env.relay.ready() }
     }
 
     /// Answers a side that is there now.
@@ -853,6 +881,8 @@ pub async fn type_in(env: &Env, code: &str, words: &serde_json::Value, step: &(d
             },
             // not reachable at all is not worth a second round of waiting
             Err(Trouble::Board) => return Err(Trouble::Board),
+            // it was there the first time, and may still be busy with that: what went wrong then is the reason
+            Err(Trouble::Nobody) if last != Trouble::Nobody => {}
             Err(t) => last = t,
         }
     }

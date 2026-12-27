@@ -80,6 +80,8 @@ export interface RemoteView {
   devices: RemoteDevice[];
   /** A code is out (`code`), or the other computer's was typed (`code` is empty). `error`: it ended with this. */
   pairing: { code: string; secondsLeft: number; state: "waiting" | "connecting" | "failed"; error: string | null } | null;
+  /** The key of the way over the server is there (it is never shown again). */
+  relayKey: boolean;
 }
 
 export type TransferStatus = "pending" | "connecting" | "transferring" | "paused" | "waiting" | "completed" | "failed" | "cancelled";

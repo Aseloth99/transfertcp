@@ -27,6 +27,74 @@ fn bad(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what.to_string())
 }
 
+/// The server in between, and the word that opens it: it serves its owner's devices only. The word may change while we run.
+#[derive(Default)]
+pub struct Server {
+    /// `wss://host/path`
+    url: String,
+    /// What we call ourselves there.
+    agent: &'static str,
+    word: std::sync::Mutex<String>,
+    /// When the server said that it does not know the word.
+    wrong: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+/// A word the server does not know is not shown to it again for this long: it shuts out whoever tries many.
+const WRONG_FOR: Duration = Duration::from_secs(1800);
+
+/// Can it stand in a header line, and is it long enough to be a secret?
+pub fn is_word(word: &str) -> bool {
+    (12..=200).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.~+/=".contains(&b))
+}
+
+impl Server {
+    pub fn new(url: &str, agent: &'static str) -> Self {
+        Self { url: url.into(), agent, word: Default::default(), wrong: Default::default() }
+    }
+
+    /// Anything that is no word closes the way over the server.
+    pub fn set_word(&self, word: &str) {
+        *self.word.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = if is_word(word) { word.into() } else { String::new() };
+        self.set_wrong(None);
+    }
+
+    fn set_wrong(&self, at: Option<std::time::Instant>) {
+        *self.wrong.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = at;
+    }
+
+    fn known_wrong(&self) -> bool {
+        self.wrong.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some_and(|at| at.elapsed() < WRONG_FOR)
+    }
+
+    fn word(&self) -> String {
+        self.word.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    /// There is a server, and we have its word.
+    pub fn ready(&self) -> bool {
+        !self.url.is_empty() && !self.word().is_empty()
+    }
+}
+
+/// The server said no; its HTTP answer.
+#[derive(Debug)]
+pub struct Refused(pub u16);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the server answered {}", self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+impl Refused {
+    /// Is this error one of them?
+    pub fn of(e: &io::Error) -> Option<u16> {
+        e.get_ref()?.downcast_ref::<Refused>().map(|r| r.0)
+    }
+}
+
 // ------------------------------------------------------------------------------------------------------- TLS
 
 /// A TCP connection, with TLS or (tests, this computer only) without.
@@ -87,8 +155,15 @@ impl AsyncRead for Line {
                 r => _ = r?,
             }
             tls.process_new_packets().map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            // an answer TLS itself wants to give goes out when there is room; waiting here would take the writer's place
-            _ = tls.write_tls(&mut Now(&me.tcp));
+            // What TLS itself wants to say, and what waited for the handshake, goes out now, all of it: one call may take only
+            // the first of several records, and the other side would wait for the rest. If there is no room, the next writer
+            // takes it along (waiting for room here would take the writer's place).
+            while tls.wants_write() {
+                match tls.write_tls(&mut Now(&me.tcp)) {
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    r => _ = r?,
+                }
+            }
         }
     }
 }
@@ -142,7 +217,7 @@ fn parts(url: &str) -> io::Result<(bool, String, u16, String)> {
     Ok((secure, name.into(), port, format!("/{path}")))
 }
 
-async fn dial(url: &str, crypto: Arc<CryptoProvider>) -> io::Result<BufReader<Line>> {
+async fn dial(url: &str, server: &Server, crypto: Arc<CryptoProvider>) -> io::Result<BufReader<Line>> {
     let (secure, host, port, path) = parts(url)?;
     let tcp = TcpStream::connect((host.as_str(), port)).await?;
     tcp.set_nodelay(true)?;
@@ -157,7 +232,7 @@ async fn dial(url: &str, crypto: Arc<CryptoProvider>) -> io::Result<BufReader<Li
     };
     let mut line = BufReader::with_capacity(2 * MOST, Line { tcp, tls });
     let key = base64::engine::general_purpose::STANDARD.encode(random::<16>());
-    let ask = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: link-kit\r\n\r\n");
+    let ask = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: {}\r\nAuthorization: Bearer {}\r\n\r\n", server.agent, server.word());
     line.write_all(ask.as_bytes()).await?;
     line.flush().await?;
     let mut head = Vec::new();
@@ -171,10 +246,11 @@ async fn dial(url: &str, crypto: Arc<CryptoProvider>) -> io::Result<BufReader<Li
     let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes());
     let want = base64::engine::general_purpose::STANDARD.encode(digest);
     let accept = String::from_utf8_lossy(&head).lines().filter_map(|l| l.split_once(':')).find(|(k, _)| k.eq_ignore_ascii_case("sec-websocket-accept")).map(|(_, v)| v.trim().to_string());
-    if first.split(' ').nth(1) != Some("101") || accept != Some(want) {
-        return Err(bad(&format!("relay: {first}")));
+    match first.split(' ').nth(1).and_then(|s| s.parse().ok()) {
+        Some(101) if accept == Some(want) => Ok(line),
+        Some(status @ 400..=599) => Err(io::Error::new(io::ErrorKind::PermissionDenied, Refused(status))),
+        _ => Err(bad("relay answer")),
     }
-    Ok(line)
 }
 
 const TEXT: u8 = 1;
@@ -264,15 +340,23 @@ async fn send(to: &Mutex<WriteHalf<BufReader<Line>>>, kind: u8, body: &[u8]) -> 
     to.flush().await
 }
 
-/// `quic`: the loopback address QUIC sends from. `base`: `wss://host/path`, the room is added to it.
-pub async fn enter(base: &str, room: &str, side: Side, quic: SocketAddr, crypto: Arc<CryptoProvider>) -> io::Result<Relay> {
-    let url = format!("{}/{room}?side={}", base.trim_end_matches('/'), side.word());
-    let line = timeout(Duration::from_secs(12), dial(&url, crypto)).await??;
+/// `quic`: the loopback address QUIC sends from. The room is added to the server's address.
+pub async fn enter(server: &Server, room: &str, side: Side, quic: SocketAddr, crypto: Arc<CryptoProvider>) -> io::Result<Relay> {
+    let url = format!("{}/{room}?side={}", server.url.trim_end_matches('/'), side.word());
+    if server.known_wrong() {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, Refused(401)));
+    }
+    let line = timeout(Duration::from_secs(12), dial(&url, server, crypto)).await?.inspect_err(|e| {
+        if Refused::of(e) == Some(401) {
+            server.set_wrong(Some(std::time::Instant::now()));
+        }
+    })?;
     let (mut from, to) = tokio::io::split(line);
     let to = Arc::new(Mutex::new(to));
     let here = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?);
     // from now on it hears nobody else on this computer
     here.connect(quic).await?;
+    crate::tunnel::roomy(&*here);
     let address = here.local_addr()?;
     let (there, other) = watch::channel(false);
     let mut work = JoinSet::new();
@@ -328,33 +412,53 @@ pub mod testing {
 
     type Room = HashMap<String, mpsc::Sender<(u8, Vec<u8>)>>;
 
+    /// What opens it.
+    pub const WORD: &str = "akt_only-for-tests";
+
+    /// One who has the word.
+    pub fn guest_of(url: &str) -> Server {
+        let s = Server::new(url, "test");
+        s.set_word(WORD);
+        s
+    }
+
     /// Its address: `ws://127.0.0.1:port/relay`.
     pub async fn serve() -> String {
+        serve_at(f64::INFINITY, Duration::ZERO).await
+    }
+
+    /// The same, but it lets only so many bytes a second through, all rooms together, as the site's does, and what it has it
+    /// passes on only every `nap` in one go, as a busy computer does. What finds no place in the queue is lost.
+    pub async fn serve_at(bytes_a_second: f64, nap: Duration) -> String {
+        let pace = Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
         let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let url = format!("ws://{}/relay", l.local_addr().unwrap());
         let rooms: Arc<Mutex<HashMap<String, Room>>> = Arc::default();
         tokio::spawn(async move {
             while let Ok((tcp, _)) = l.accept().await {
-                tokio::spawn(guest(tcp, rooms.clone()));
+                tokio::spawn(guest(tcp, rooms.clone(), pace.clone(), bytes_a_second, nap));
             }
         });
         url
     }
 
-    async fn guest(tcp: TcpStream, rooms: Arc<Mutex<HashMap<String, Room>>>) -> io::Result<()> {
+    async fn guest(tcp: TcpStream, rooms: Arc<Mutex<HashMap<String, Room>>>, pace: Arc<std::sync::Mutex<std::time::Instant>>, bytes_a_second: f64, nap: Duration) -> io::Result<()> {
         let mut tcp = BufReader::new(tcp);
         let mut head = Vec::new();
         while !head.ends_with(b"\r\n\r\n") {
             tcp.read_until(b'\n', &mut head).await?;
         }
         let head = String::from_utf8(head).unwrap();
+        if !head.lines().any(|l| l.strip_prefix("Authorization: Bearer ") == Some(WORD)) {
+            return tcp.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n").await;
+        }
         let key = head.lines().find_map(|l| l.strip_prefix("Sec-WebSocket-Key: ")).unwrap();
         let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes());
         let accept = base64::engine::general_purpose::STANDARD.encode(digest);
         tcp.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").as_bytes()).await?;
         let path = head.split(' ').nth(1).unwrap().to_string();
         let (room, side) = path.rsplit('/').next().unwrap().split_once("?side=").unwrap();
-        let (tx, mut rx) = mpsc::channel::<(u8, Vec<u8>)>(256);
+        let (tx, mut rx) = mpsc::channel::<(u8, Vec<u8>)>(1024);
         let there = {
             let mut r = rooms.lock().await;
             let room = r.entry(room.into()).or_default();
@@ -371,6 +475,18 @@ pub mod testing {
         let (mut from, mut to) = tokio::io::split(tcp);
         tokio::spawn(async move {
             while let Some((kind, body)) = rx.recv().await {
+                let pause = {
+                    let (mut free, now) = (pace.lock().unwrap(), std::time::Instant::now());
+                    let start = (*free).max(now.checked_sub(Duration::from_millis(100)).unwrap_or(now));
+                    *free = start + Duration::from_secs_f64(body.len() as f64 / bytes_a_second);
+                    start.saturating_duration_since(now)
+                };
+                if pause >= Duration::from_millis(15) {
+                    sleep(pause).await;
+                }
+                if !nap.is_zero() && rx.is_empty() {
+                    sleep(nap).await;
+                }
                 let mut b = vec![0x80 | kind];
                 if body.len() < 126 { b.push(body.len() as u8) } else { b.push(126); b.extend((body.len() as u16).to_be_bytes()) }
                 b.extend(body);
@@ -426,13 +542,111 @@ mod tests {
     }
 
     #[test]
-    fn packets_pass_through_the_room_and_only_to_the_other_side() {
+    fn words() {
+        assert!(is_word("akt_0123456789abcdefABCDEF-_"));
+        for wrong in ["", "short", "with space 123456", "akt_line\r\nHost: other", "akt_ünlü_1234567", &"a".repeat(201)] {
+            assert!(!is_word(wrong), "{wrong}");
+        }
+        let s = Server::new("wss://relay.example/x", "test");
+        assert!(!s.ready());
+        s.set_word("akt_0123456789");
+        assert!(s.ready());
+        s.set_word("akt_line\r\nHost: other");
+        assert!(!s.ready(), "what is no word closes the way");
+        assert!(!Server::default().ready());
+    }
+
+    /// A server that says everything in one breath and nothing more until it is asked: what was written before the handshake
+    /// was over must reach it all the same.
+    #[test]
+    fn the_first_words_do_not_wait_for_the_server() {
+        let papers = crate::testing::papers();
+        let mut config = rustls::ServerConfig::builder_with_provider(papers.crypto.clone()).with_safe_default_protocol_versions().unwrap().with_no_client_auth()
+            .with_single_cert(vec![papers.cert.clone()], papers.key.clone_key()).unwrap();
+        config.send_tls13_tickets = 0;
+        let door = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = door.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut tcp = door.accept().unwrap().0;
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut tls = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+            let mut got = [0u8; 5];
+            let mut n = 0;
+            while n < got.len() {
+                if tls.read_tls(&mut tcp).unwrap() == 0 {
+                    break;
+                }
+                tls.process_new_packets().unwrap();
+                let mut all = Vec::new();
+                while tls.wants_write() {
+                    tls.write_tls(&mut all).unwrap();
+                }
+                tcp.write_all(&all).unwrap();
+                n += tls.reader().read(&mut got[n..]).unwrap_or(0);
+            }
+            tls.writer().write_all(&got).unwrap();
+            while tls.wants_write() {
+                tls.write_tls(&mut tcp).unwrap();
+            }
+        });
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut roots = RootCertStore::empty();
+            roots.add(papers.cert.clone()).unwrap();
+            let config = ClientConfig::builder_with_provider(papers.crypto).with_safe_default_protocol_versions().unwrap().with_root_certificates(roots).with_no_client_auth();
+            let tls = ClientConnection::new(Arc::new(config), ServerName::try_from("link-kit.test").unwrap()).unwrap();
+            let mut line = Line { tcp: TcpStream::connect(at).await.unwrap(), tls: Some(tls) };
+            line.write_all(b"hello").await.unwrap();
+            line.flush().await.unwrap();
+            let mut back = [0u8; 5];
+            timeout(Duration::from_secs(4), line.read_exact(&mut back)).await.expect("the server heard us").unwrap();
+            assert_eq!(&back, b"hello");
+        });
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_wrong_word_is_told_apart_from_a_broken_line() {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let url = testing::serve().await;
+            let quic = UdpSocket::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+            let server = Server::new(&url, "test");
+            server.set_word("akt_another-one");
+            let e = enter(&server, "room", Side::A, quic, crate::testing::papers().crypto).await.err().unwrap();
+            assert_eq!(Refused::of(&e), Some(401));
+            // it is not shown there again, until there is another one
+            assert!(server.known_wrong());
+            let nowhere = Server { url: "ws://127.0.0.1:9/relay".into(), ..server };
+            assert_eq!(Refused::of(&enter(&nowhere, "room", Side::A, quic, crate::testing::papers().crypto).await.err().unwrap()), Some(401));
+            nowhere.set_word(testing::WORD);
+            assert!(!nowhere.known_wrong());
+            let nobody = testing::guest_of("ws://127.0.0.1:9/relay");
+            let e = enter(&nobody, "room", Side::A, quic, crate::testing::papers().crypto).await.err().unwrap();
+            assert_eq!(Refused::of(&e), None);
+        });
+    }
+
+    /// Through real TLS to a real server, with a word it does not know: `RELAY_URL=wss://… cargo test -- --ignored refuses`.
+    #[test]
+    #[ignore = "asks a server on the internet"]
+    fn a_real_server_refuses() {
+        let url = std::env::var("RELAY_URL").expect("RELAY_URL");
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let server = Server::new(&url, "TransferTCP");
+            server.set_word("akt_only-a-trial-no-key");
+            let quic = UdpSocket::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+            let e = enter(&server, "abcdefghijklmnop234567", Side::A, quic, crate::testing::papers().crypto).await.err().unwrap();
+            assert_eq!(Refused::of(&e), Some(401), "{e}");
+        });
+    }
+
+    #[test]
+    fn packets_pass_through_the_room_and_only_to_the_other_side() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let server = testing::guest_of(&testing::serve().await);
             let (qa, qb) = (UdpSocket::bind("127.0.0.1:0").await.unwrap(), UdpSocket::bind("127.0.0.1:0").await.unwrap());
-            let mut a = enter(&url, "room", Side::A, qa.local_addr().unwrap(), crate::testing::papers().crypto).await.unwrap();
+            let mut a = enter(&server, "room", Side::A, qa.local_addr().unwrap(), crate::testing::papers().crypto).await.unwrap();
             assert!(!*a.other.borrow());
-            let mut b = enter(&url, "room", Side::B, qb.local_addr().unwrap(), crate::testing::papers().crypto).await.unwrap();
+            let mut b = enter(&server, "room", Side::B, qb.local_addr().unwrap(), crate::testing::papers().crypto).await.unwrap();
             timeout(Duration::from_secs(3), a.other.wait_for(|o| *o)).await.unwrap().unwrap();
             timeout(Duration::from_secs(3), b.other.wait_for(|o| *o)).await.unwrap().unwrap();
             let mut buf = [0u8; 2000];

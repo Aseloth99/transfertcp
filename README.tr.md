@@ -103,6 +103,9 @@ listede durur (*Uzakta · doğrudan bağlı*) ve onunla her şey aynı ağdaki g
   gitmez; rastgele adlı bir konu, şifreli kısa notlar ve her web sitesi gibi bağlanan adresi görür. Kendi dış adresini öğrenmek için
   her program ayrıca herkese açık STUN sunucularına sorar.
 - Bağlantı iki yönlendiriciden doğrudan açılır (UDP). Bazı kurum ağları buna izin vermez; pencere bunu ve ne yapılabileceğini söyler.
+  Böyle ağlar için, yalnızca anahtarı olan bilgisayarlara açık bir yol daha vardır: yazarın kendi sunucusu üzerinden (Ayarlar →
+  Güvenlik). Tünel aynıdır: bir bilgisayardan öbürüne şifreli; sunucu kapalı paketleri geçirir, hiçbir şey saklamaz. Anahtar
+  yazılmadıkça program o sunucuya hiç bağlanmaz.
 - Ayarlar → Güvenlik eşleştirilen cihazları listeler; oradan bitirebilir ya da hepsini bir anahtarla kapatabilirsiniz. Hiç cihaz
   eşleştirmeyen birinin programı bu sunucuların hiçbirine bağlanmaz.
 
@@ -153,6 +156,7 @@ Neyin nerede durduğu:
 | Bu bilgisayarın kimliği | `%LOCALAPPDATA%\TransferTCP\certs\` |
 | Tanınan cihazlar | `%LOCALAPPDATA%\TransferTCP\trusted_devices.json` |
 | Başka ağdaki eşleştirilmiş cihazlar | `%LOCALAPPDATA%\TransferTCP\remote_devices.json` (anahtarları Windows hesabınızla korunur) |
+| Sunucu üzerinden aktarmanın anahtarı | `%LOCALAPPDATA%\TransferTCP\remote_relay.json` (Windows hesabınızla korunur; yalnızca yazdıysanız) |
 | Geçmiş, klasör eşitlemeleri, bekleyen gönderimler | `%LOCALAPPDATA%\TransferTCP\transfertcp.db` |
 | Günlük | `%LOCALAPPDATA%\TransferTCP\logs\` (dosya içeriği ve metin asla yazılmaz) |
 | Güncellemeden sonra önceki sürüm | `%LOCALAPPDATA%\TransferTCP\update\`, yenisi bir dakika çalışana kadar |

@@ -214,6 +214,31 @@ fn without_udp_the_way_goes_over_the_relay() {
     });
 }
 
+/// `RELAY_URL`, `RELAY_WORD`: another one instead of our own (`cargo test -- --nocapture holds_back` shows how fast it is).
+#[test]
+fn a_relay_that_holds_back_is_used_well() {
+    live(async {
+        let board = Board::default();
+        let mut e = env(&board, &link_kit::relay::testing::serve_at(10e6, Duration::from_millis(30)).await);
+        if let (Ok(url), Ok(word)) = (std::env::var("RELAY_URL"), std::env::var("RELAY_WORD")) {
+            let server = link_kit::relay::Server::new(&url, "TransferTCP");
+            server.set_word(&word);
+            e.relay = Arc::new(server);
+        }
+        e.locals = Vec::new;
+        let p = echo().await;
+        let mut a = start(&e, [6; 32], Side::A, Ipv4Addr::new(127, 77, 6, 1), &p);
+        let mut b = start(&e, [6; 32], Side::B, Ipv4Addr::new(127, 77, 6, 2), &p);
+        let (road, door) = a.up(30).await;
+        b.up(5).await;
+        assert_eq!(road, Road::Relay);
+        let took = round_trip(door, Ipv4Addr::new(127, 77, 6, 2), 6 << 20).await;
+        eprintln!("6 MB there and back at 10 MB/s in {took:?}");
+        // 12 MB at 10 MB/s; a busy computer may take some times as long
+        assert!(took < Duration::from_secs(8), "{took:?}");
+    });
+}
+
 #[test]
 fn trouble_has_a_name() {
     live(async {

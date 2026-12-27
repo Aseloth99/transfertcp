@@ -57,6 +57,13 @@
     if (f) await store.set("downloadFolder", f);
   }
 
+  // the key of the way over the server: written once, never shown again
+  let relayKey = $state("");
+  async function saveRelay(e: SubmitEvent) {
+    e.preventDefault();
+    if ((await store.run<null>("remote_relay_key", { key: relayKey })) !== undefined) relayKey = "";
+  }
+
   let asking = $state<"reset" | "trusted" | null>(null);
   async function reset() {
     asking = null;
@@ -249,6 +256,17 @@
       {:else}
         <p class="hint">{tr("remoteNone")}</p>
       {/if}
+      <div class="row col relay">
+        <div class="lbl"><b>{tr("relayTitle")}</b><small>{tr("relayHint")}</small></div>
+        {#if app.remote.relayKey}
+          <div class="line"><span class="ok"><Icon name="check" size={14} />{tr("relaySaved")}</span><button class="btn" onclick={() => store.run("remote_relay_key", { key: "" })}><Icon name="x" size={15} />{tr("relayForget")}</button></div>
+        {:else}
+          <form class="line" onsubmit={saveRelay}>
+            <input class="field mono" type="password" bind:value={relayKey} placeholder="akt_…" aria-label={tr("relayPaste")} autocomplete="off" spellcheck="false" maxlength="200" />
+            <button class="btn" disabled={!relayKey.trim()}><Icon name="key" size={15} />{tr("relaySave")}</button>
+          </form>
+        {/if}
+      </div>
     </section>
     <section class="card">
       <h3 class="card-title"><Icon name="file" size={15} />{tr("groupData")}</h3>
@@ -385,6 +403,14 @@
   }
   .line .field {
     flex: 1 1 200px;
+  }
+  .line .ok {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex: 1 1 200px;
+    font-size: 12.5px;
+    color: var(--ok-text);
   }
   .num.field {
     flex: none;

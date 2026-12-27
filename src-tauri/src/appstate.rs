@@ -458,7 +458,7 @@ impl AppState {
             "syncs": engine.map(|e| json!(e.syncer.pairs())).unwrap_or_else(|| json!([])),
             "trusted": shared.map(|s| trusted(s)).unwrap_or_else(|| json!([])),
             "web": engine.map(|e| e.web.view()).unwrap_or(Value::Null),
-            "remote": engine.map(|e| e.remote.view()).unwrap_or_else(|| json!({"on": false, "devices": [], "pairing": null})),
+            "remote": engine.map(|e| e.remote.view()).unwrap_or_else(|| json!({"on": false, "devices": [], "pairing": null, "relayKey": false})),
             "notice": notice,
             "dataDir": self.dir.display().to_string(),
         })

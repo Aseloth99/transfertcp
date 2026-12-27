@@ -104,7 +104,9 @@ files, folders, texts, folder sync.
   there; it sees a topic with a random name, short encrypted notes and, like every website, the address that connects. To learn its
   own outside address, each program also asks public STUN servers.
 - The connection is opened straight through both routers (UDP). Some company and school networks do not allow that; the window
-  then says so, and what can be done.
+  then says so, and what can be done. For such networks there is a way over the author's own server, for computers that have its key
+  only (Settings → Security). The tunnel is the same: encrypted from one computer to the other, the server passes sealed packets on
+  and keeps nothing. Without a key the program never contacts it.
 - Settings → Security lists the paired devices; end a pair there, or switch all of them off with one switch. The program of somebody
   who never pairs a device connects to none of these servers.
 
@@ -156,6 +158,7 @@ Where things are stored:
 | Identity of this computer | `%LOCALAPPDATA%\TransferTCP\certs\` |
 | Known devices | `%LOCALAPPDATA%\TransferTCP\trusted_devices.json` |
 | Paired devices on other networks | `%LOCALAPPDATA%\TransferTCP\remote_devices.json` (their keys are protected with your Windows account) |
+| Key of the way over the server | `%LOCALAPPDATA%\TransferTCP\remote_relay.json` (protected with your Windows account; only if you entered one) |
 | History, folder syncs, waiting transfers | `%LOCALAPPDATA%\TransferTCP\transfertcp.db` |
 | Log | `%LOCALAPPDATA%\TransferTCP\logs\` (never file contents or texts) |
 | Previous version after an update | `%LOCALAPPDATA%\TransferTCP\update\` until the new one has run for a minute |

@@ -15,11 +15,12 @@ pub fn papers() -> Papers {
     }
 }
 
+/// `relay`: its address, or empty.
 pub fn env(board: &Board, relay: &str) -> Env {
     Env {
         board: Arc::new(board.clone()),
         stun: Vec::new(),
-        relay: relay.into(),
+        relay: Arc::new(crate::relay::testing::guest_of(relay)),
         udp: |ip, port| std::net::UdpSocket::bind((ip, port)),
         locals: || vec![(Ipv4Addr::LOCALHOST, 8)],
         host: Ipv4Addr::LOCALHOST,

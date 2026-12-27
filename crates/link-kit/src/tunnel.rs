@@ -114,6 +114,14 @@ impl ClientCertVerifier for Anyone {
     }
 }
 
+/// Packets come in bursts, over the relay above all: a TCP line that had to wait brings everything at once. Windows keeps
+/// only 64 KB for a socket and drops the rest, which QUIC takes for a full line: it became ten times slower.
+pub(crate) fn roomy<'a>(socket: impl Into<socket2::SockRef<'a>>) {
+    if let Err(e) = socket.into().set_recv_buffer_size(4 << 20) {
+        log::warn!("link: small buffer: {e}");
+    }
+}
+
 fn transport() -> Arc<TransportConfig> {
     let mut t = TransportConfig::default();
     t.max_concurrent_bidi_streams(VarInt::from_u32(128))
@@ -189,6 +197,7 @@ impl Tunnel {
     /// Within `limit`, on both sides at about the same time.
     pub async fn open(way: Way, keys: &Keys, side: Side, papers: &Papers, limit: Duration) -> io::Result<Tunnel> {
         way.socket.set_nonblocking(true)?;
+        roomy(&way.socket);
         let (client, server) = configs(papers)?;
         let end = Endpoint::new(EndpointConfig::default(), (side == Side::B).then_some(server), way.socket, Arc::new(quinn::TokioRuntime))?;
         let shake = async {
@@ -342,6 +351,19 @@ mod tests {
     use super::*;
     use crate::keys::Secret;
     use crate::testing::papers;
+
+    #[test]
+    fn a_burst_finds_room() {
+        let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        roomy(&s);
+        assert!(socket2::SockRef::from(&s).recv_buffer_size().unwrap() >= 4 << 20);
+        let to = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        for _ in 0..1000 {
+            to.send_to(&[7; 1400], s.local_addr().unwrap()).unwrap();
+        }
+        s.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+        assert_eq!((0..1000).take_while(|_| s.recv(&mut [0; 1400]).is_ok()).count(), 1000);
+    }
 
     fn socket() -> (std::net::UdpSocket, SocketAddr) {
         let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();

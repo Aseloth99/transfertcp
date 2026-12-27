@@ -343,6 +343,7 @@ pub fn run() {
             commands::remote_type,
             commands::remote_cancel,
             commands::remote_retry,
+            commands::remote_relay_key,
             commands::remote_remove,
             commands::star_device,
             commands::rename_device,
@@ -398,7 +399,7 @@ pub fn run() {
                     // the desktop notice is made only when there is something to say
                     toast::TOAST_LABEL => {}
                     _ => {
-                        window::builder(app.handle(), &cfg)?.build()?;
+                        window::make(app.handle(), &cfg)?;
                     }
                 }
             }

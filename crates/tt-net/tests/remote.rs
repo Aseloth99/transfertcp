@@ -34,6 +34,11 @@ struct Program {
 }
 
 fn program(dir: &Path, name: &str, udp: u16, board: &Board, edit: impl FnOnce(&mut Settings)) -> Program {
+    let places = Places { board: Arc::new(board.clone()), stun: Vec::new(), relay: String::new(), locals: || vec![(Ipv4Addr::LOCALHOST, 8)], host: Ipv4Addr::LOCALHOST };
+    program_at(dir, name, udp, edit, places)
+}
+
+fn program_at(dir: &Path, name: &str, udp: u16, edit: impl FnOnce(&mut Settings), places: Places) -> Program {
     let paths = Paths {
         data: dir.join("data"),
         downloads: dir.join("in"),
@@ -58,7 +63,6 @@ fn program(dir: &Path, name: &str, udp: u16, board: &Board, edit: impl FnOnce(&m
         }
         true
     };
-    let places = Places { board: Arc::new(board.clone()), stun: Vec::new(), relay: String::new(), locals: || vec![(Ipv4Addr::LOCALHOST, 8)], host: Ipv4Addr::LOCALHOST };
     let engine = Engine::with_places(paths, settings, Arc::new(events), places).unwrap();
     engine.start(Duration::ZERO).unwrap();
     Program { engine, questions, paired, dir: dir.into() }
@@ -277,4 +281,54 @@ fn a_list_that_cannot_be_read_is_not_written_over() {
         p.engine.stop();
         let _ = fs::remove_dir_all(&p.dir);
     }
+}
+
+/// Two networks without a direct way: over the server, once both have its key, and with the reason in words until then.
+#[test]
+fn over_the_server_with_its_key_on_both_sides() {
+    use link_kit::relay::testing::{WORD, serve};
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (relay, board, dir) = (rt.block_on(serve()), Board::default(), folder("relay"));
+    // no address to try: as if every packet was held back
+    let far = |name: &str, udp: u16| program_at(&dir.join(name), name, udp, |_| {}, Places { board: Arc::new(board.clone()), stun: Vec::new(), relay: relay.clone(), locals: Vec::new, host: Ipv4Addr::LOCALHOST });
+    let (a, b) = (far("ra", 47941), far("rb", 47942));
+    let key = |p: &Program, key: &str| as_the_window(&p.engine, { let key = key.to_string(); move |e| e.remote.relay_key(&key) });
+    let pairing_error = |p: &Program| p.pairing()["error"].as_str().map(String::from);
+
+    assert_eq!(key(&a, "kısa"), Err("relay_key"));
+    assert_eq!(a.engine.remote.view()["relayKey"], false);
+    key(&a, &format!("  {WORD} ")).unwrap();
+    assert_eq!(a.engine.remote.view()["relayKey"], true);
+    let kept = fs::read_to_string(dir.join("ra/data/remote_relay.json")).unwrap();
+    assert!(!kept.contains("akt_"), "never in the open: {kept}");
+
+    // only one of them has it: both say so
+    let code = a.engine.remote.pair_show(true).unwrap();
+    b.engine.remote.pair_type(&code, true).unwrap();
+    assert!(until(60, || pairing_error(&b).is_some()), "{}", b.pairing());
+    assert_eq!(pairing_error(&b).as_deref(), Some("relay_here"));
+
+    // a key the server does not know
+    key(&b, "akt_not-the-right-one").unwrap();
+    b.engine.remote.pair_type(&code, true).unwrap();
+    assert!(until(60, || pairing_error(&b).is_some()), "{}", b.pairing());
+    assert_eq!(pairing_error(&b).as_deref(), Some("relay_wrong"));
+
+    key(&b, WORD).unwrap();
+    a.engine.remote.pair_cancel();
+    pair(&a, &b, true, true);
+    let road = |p: &Program| p.engine.remote.view()["devices"][0]["road"].clone();
+    assert_eq!((road(&a), road(&b)), ("relay".into(), "relay".into()));
+    let sent = dir.join("büyük.bin");
+    fs::write(&sent, vec![7u8; 6_000_000]).unwrap();
+    assert_eq!(a.send(&sent), Status::Completed);
+    assert_eq!(fs::read(dir.join("rb/in/büyük.bin")).unwrap(), fs::read(&sent).unwrap());
+
+    // without the key the way is closed at once, on both sides
+    key(&b, "").unwrap();
+    assert!(!dir.join("rb/data/remote_relay.json").exists());
+    assert!(until(90, || b.engine.remote.view()["devices"][0]["trouble"] == "relay_here"), "{}", b.engine.remote.view());
+    assert!(a.far().is_none());
+    a.engine.stop();
+    b.engine.stop();
 }

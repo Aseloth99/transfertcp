@@ -495,6 +495,12 @@ pub fn remote_retry(state: S, fingerprint: String) -> Result<(), String> {
     Ok(())
 }
 
+/// The key of the way over the server (empty: forget it). It is not shown again; the state says only that there is one.
+#[tauri::command(async)]
+pub fn remote_relay_key(state: S, key: String) -> Result<(), String> {
+    Ok(engine(&state)?.remote.relay_key(&key)?)
+}
+
 #[tauri::command(async)]
 pub fn remote_remove(state: S, fingerprint: String) -> Result<bool, String> {
     let engine = engine(&state)?;

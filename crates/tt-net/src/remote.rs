@@ -9,7 +9,8 @@ use crate::job::lock;
 use crate::shared::{Event, Shared};
 use chrono::Utc;
 use link_kit::keys::{Secret, Side, new_code, read_code, show_code};
-use link_kit::link::{self, Env, Link, Met, Pair, State, Trouble};
+use link_kit::link::{self, Env, Link, Met, Pair, Road, State, Trouble};
+use link_kit::relay::{Server, is_word};
 use link_kit::rendezvous::{NTFY, Ntfy, Rendezvous};
 use link_kit::tunnel::Papers;
 use serde::{Deserialize, Serialize};
@@ -32,8 +33,10 @@ const DOOR: u16 = 38619;
 pub const CODE_LIVES: Duration = Duration::from_secs(24 * 3600);
 /// The user's word is needed again for more than this.
 const MOST: usize = 32;
-/// Over our server when no direct way can be opened. Empty: there is none yet.
-const RELAY: &str = "";
+/// Over our server when no direct way can be opened. It serves the site owner's devices only: they have its key.
+const RELAY: &str = "wss://macik.com.tr/hubs/relay/v1";
+/// Another relay for a test copy that keeps to the loopback (`ws://127.0.0.1:port/path`); nowhere else looked at.
+const TEST_RELAY: &str = "TRANSFERTCP_TEST_RELAY";
 
 /// Where the two sides find each other. Tests use a board in memory.
 #[derive(Clone)]
@@ -49,7 +52,10 @@ impl Places {
     /// `host`: a test copy that keeps to the loopback looks for others only there (over the real board).
     pub fn from_host(host: Ipv4Addr) -> Self {
         if host.is_loopback() {
-            return Self { stun: Vec::new(), relay: String::new(), locals: || vec![(Ipv4Addr::LOCALHOST, 8)], host, ..Self::default() };
+            let relay = std::env::var(TEST_RELAY).ok().filter(|r| r.starts_with("ws://127.0.0.1:")).unwrap_or_default();
+            // with a relay to be tried there is no direct way
+            let locals: fn() -> Vec<(Ipv4Addr, u8)> = if relay.is_empty() { || vec![(Ipv4Addr::LOCALHOST, 8)] } else { Vec::new };
+            return Self { stun: Vec::new(), relay, locals, host, ..Self::default() };
         }
         Self::default()
     }
@@ -107,6 +113,7 @@ pub struct Remote {
     discovery: Arc<Discovery>,
     env: Env,
     file: PathBuf,
+    relay_file: PathBuf,
     /// Begins with the first pair or code: who does not use this has no threads of it.
     rt: Mutex<Option<Runtime>>,
     kept: Mutex<Vec<Kept>>,
@@ -130,6 +137,13 @@ fn trouble_key(t: Trouble) -> &'static str {
         Trouble::Routers => "remote_routers",
         Trouble::Blocked => "remote_blocked",
         Trouble::Tunnel => "remote_tunnel",
+        Trouble::WordHere => "relay_here",
+        Trouble::WordThere => "relay_there",
+        Trouble::WordWrong => "relay_wrong",
+        Trouble::RelayOff => "relay_off",
+        Trouble::RelayFull => "relay_full",
+        Trouble::RelayBusy => "relay_busy",
+        Trouble::RelayAlone => "relay_alone",
     }
 }
 
@@ -159,12 +173,17 @@ impl Remote {
             cert: shared.identity.cert.clone(),
             key: shared.identity.key.clone_key(),
         };
-        let env = Env { board: places.board, stun: places.stun, relay: places.relay, udp: tt_win::sockets::udp_exclusive, locals: places.locals, host: places.host, papers, budget: Arc::default() };
+        let relay = Arc::new(Server::new(&places.relay, "TransferTCP"));
+        let relay_file = shared.paths.data.join("remote_relay.json");
+        if let Some(word) = load_word(&relay_file) {
+            relay.set_word(&word);
+        }
+        let env = Env { board: places.board, stun: places.stun, relay, udp: tt_win::sockets::udp_exclusive, locals: places.locals, host: places.host, papers, budget: Arc::default() };
         let file = shared.paths.data.join("remote_devices.json");
         let list = load(&file);
         let unread = AtomicBool::new(list.is_none());
         let kept = list.unwrap_or_default().into_iter().map(fresh).collect();
-        Arc::new(Self { shared, discovery, env, file, rt: Mutex::default(), kept: Mutex::new(kept), unread, pairing: Mutex::default(), turns: Default::default(), port: Arc::default() })
+        Arc::new(Self { shared, discovery, env, file, relay_file, rt: Mutex::default(), kept: Mutex::new(kept), unread, pairing: Mutex::default(), turns: Default::default(), port: Arc::default() })
     }
 
     fn runtime(&self) -> std::io::Result<Handle> {
@@ -319,6 +338,34 @@ impl Remote {
         if let Some(link) = lock(&self.kept).iter().find(|k| k.stored.fingerprint == fingerprint).and_then(|k| k.link.as_ref()) {
             link.kick();
         }
+    }
+
+    /// The key of the way over the server, protected with the Windows account; empty: it is forgotten. Whoever is not
+    /// connected directly begins anew with it.
+    pub fn relay_key(self: &Arc<Self>, key: &str) -> Result<(), &'static str> {
+        let key = key.trim();
+        if key.is_empty() {
+            match std::fs::remove_file(&self.relay_file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err("remote_save"),
+                _ => {}
+            }
+        } else {
+            if !is_word(key) {
+                return Err("relay_key");
+            }
+            let safe = tt_win::dpapi::protect(key.as_bytes()).ok_or("remote_save")?;
+            write_json(&self.relay_file, &json!({ "key": hex(&safe) })).map_err(|_| "remote_save")?;
+        }
+        self.env.relay.set_word(key);
+        if self.shared.settings().remote {
+            let direct = |k: &Kept| matches!(k.state, State::Up { road: Road::Near | Road::Direct, .. });
+            let others: Vec<String> = lock(&self.kept).iter().filter(|k| !direct(k)).map(|k| k.stored.fingerprint.clone()).collect();
+            for fingerprint in others {
+                self.connect(&fingerprint);
+            }
+        }
+        (self.shared.events)(Event::Remote);
+        Ok(())
     }
 
     /// The pair ends here; the other side can no longer reach us. What the trust list says about the device stays.
@@ -508,7 +555,7 @@ impl Remote {
             "state": match p.state { State::Connecting => "connecting", State::Failed(_) => "failed", _ => "waiting" },
             "error": p.error,
         }));
-        json!({ "on": on, "devices": devices, "pairing": pairing })
+        json!({ "on": on, "devices": devices, "pairing": pairing, "relayKey": self.env.relay.ready() })
     }
 }
 
@@ -535,6 +582,17 @@ pub fn door(data: &std::path::Path, fingerprint: &str) -> Option<Device> {
 fn device_of(s: &Stored, online: bool) -> Device {
     let port = if s.port == 0 { DOOR } else { s.port };
     Device { ip: s.address.to_string(), port, name: s.name.clone(), hostname: s.hostname.clone(), fingerprint: Some(s.fingerprint.clone()), online, manual: false }
+}
+
+/// The relay's key; none when there is none or this account cannot read it.
+fn load_word(file: &std::path::Path) -> Option<String> {
+    let v: Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    let safe = unhex(v.get("key")?.as_str()?)?;
+    let word = tt_win::dpapi::unprotect(&safe).and_then(|w| String::from_utf8(w).ok());
+    if word.is_none() {
+        log::warn!("remote: the relay's key cannot be read by this account");
+    }
+    word
 }
 
 /// `None`: the file is there, but another program holds it.
