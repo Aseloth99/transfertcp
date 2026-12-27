@@ -398,7 +398,7 @@ pub fn run() {
                     // the desktop notice is made only when there is something to say
                     toast::TOAST_LABEL => {}
                     _ => {
-                        tauri::WebviewWindowBuilder::from_config(app.handle(), &cfg)?.build()?;
+                        window::builder(app.handle(), &cfg)?.build()?;
                     }
                 }
             }

@@ -174,6 +174,12 @@ test("a sentence keeps its changing part, and Windows' own words stay as they ar
   assert.equal(errorIn("tr", "Bağlantı kesildi"), "Bağlantı kesildi");
   assert.equal(errorIn("en", "Erişim engellendi. (os error 5)"), "Erişim engellendi. (os error 5)");
   assert.equal(errorIn("en", null), "");
+  // the other device sends the sizes with a point; only the Turkish sentence on the screen has the comma
+  const full = "Diskte yeterli boş alan yok (gerekli: 1.20 GB, boş: 512.00 MB).";
+  assert.equal(errorIn("tr", full), "Diskte yeterli boş alan yok (gerekli: 1,20 GB, boş: 512,00 MB).");
+  assert.equal(errorIn("tr", `Alıcı cihaz hatası: ${full}`), "Alıcı cihaz hatası: Diskte yeterli boş alan yok (gerekli: 1,20 GB, boş: 512,00 MB).");
+  assert.equal(errorIn("en", full), "Not enough free disk space (needed: 1.20 GB, free: 512.00 MB).");
+  assert.equal(errorIn("tr", "Disk 1.5"), "Disk 1.5");
 });
 
 test("a notice about files: the title, how many more, the device", () => {

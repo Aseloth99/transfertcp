@@ -4,7 +4,7 @@
  */
 import type { Lang } from "./i18n";
 import type { Accent, Design, LangPref, ThemeMode } from "./api";
-import { DEFAULT_DESIGN } from "./app";
+import { DEFAULT_ACCENT, DEFAULT_DESIGN } from "./app";
 
 /** The theme choices, in the order every app of the family lists them: System, Dark, Light. */
 export const THEME_MODES: readonly ThemeMode[] = ["system", "dark", "light"];
@@ -112,9 +112,9 @@ export function resolveDesign(design: unknown): Design {
   return design === "glass" || design === "neumorphic" ? design : DEFAULT_DESIGN;
 }
 
-/** The colour shown: an unknown name (from a newer version) is the default, cyan. */
+/** The colour shown: an unknown name (from a newer version) is the app's default. */
 export function resolveAccent(accent: unknown): Accent {
-  return typeof accent === "string" && accent in ACCENTS ? (accent as Accent) : "cyan";
+  return typeof accent === "string" && accent in ACCENTS ? (accent as Accent) : DEFAULT_ACCENT;
 }
 
 /**

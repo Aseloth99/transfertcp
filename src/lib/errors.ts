@@ -105,7 +105,9 @@ const PATTERNS: [RegExp, string, boolean][] = [
 
 export function errorIn(lang: Lang, text: string | null | undefined, depth = 0): string {
   const s = (text ?? "").trim();
-  if (lang === "tr" || !s) return s;
+  // the sizes come with a point from the other device; Turkish writes them with a comma
+  if (lang === "tr") return s.replace(/^(.*Diskte yeterli boş alan yok )(\(gerekli: .+)$/s, (_, start: string, sizes: string) => start + sizes.replace(/(\d)\.(\d)/g, "$1,$2"));
+  if (!s) return s;
   if (EXACT[s]) return EXACT[s];
   if (depth < 3) {
     for (const [pattern, english, nested] of PATTERNS) {
