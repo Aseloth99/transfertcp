@@ -126,7 +126,7 @@ test("every key the page itself uses exists (a dynamic one too)", () => {
   }
   // and no sentence is there for nothing
   const remote = read("crates/tt-net/src/remote.rs");
-  const words = [...remote.matchAll(/"(remote_(?!devices|enabled)[a-z]+)"/g)].map((m) => m[1]);
+  const words = [...remote.matchAll(/"((?:remote|relay)_(?!devices|enabled|key"\))[a-z_]+)"/g)].map((m) => m[1]);
   assert.ok(words.length > 12);
   assert.deepEqual(words.filter((k) => !isKey(k)), []);
   const fromRust = app.map(([, s]) => s).join("\n") + remote;
@@ -191,6 +191,12 @@ test("a notice about files: the title, how many more, the device", () => {
 });
 
 // ---------------------------------------------------------------- numbers and times
+
+test("a pairing code stands in groups while it is typed, an old long one as well", () => {
+  assert.deepEqual(["", "k7", "k7qf", "k7q-f29", "K7Q F29", "k7qf2"].map(fmt.grouped), ["", "K7", "K7Q-F", "K7Q-F29", "K7Q-F29", "K7Q-F2"]);
+  assert.equal(fmt.grouped("k7qf29mxrt4b8hwd99"), "K7QF-29MX-RT4B-8HWD");
+  assert.equal(fmt.grouped("ıi-İ"), "III", "the backend takes them for 1");
+});
 
 test("sizes, speeds and times in both languages", () => {
   assert.equal(fmt.size(800, "tr"), "800 B");
@@ -273,6 +279,15 @@ test("time left counts what is on its way only", () => {
   assert.deepEqual(speed.remaining([]), { bytes: 0, eta: null });
   assert.deepEqual(speed.remaining([x({ speed: 10 * MB }), x({ status: "pending" }), x({ status: "paused" }), x({ status: "waiting" })]), { bytes: 200 * MB, eta: 20 });
   assert.equal(speed.remaining([x({ speed: 0 })]).eta, null, "standing still has no end");
+});
+
+test("a device's card shows only what moves", () => {
+  const x = (o) => ({ ip: "10.0.0.5", direction: "send", status: "transferring", queued: false, awaiting: false, size: 100, done: 40, speed: 7, ...o });
+  assert.deepEqual(cards.moving("10.0.0.5", [x(), x({ direction: "receive", done: 10, speed: 3 }), x({ ip: "10.0.0.6" })]), { done: 50, size: 200, speed: 10, send: true });
+  assert.deepEqual(cards.moving("10.0.0.5", [x({ status: "paused", speed: 0 })]), { done: 40, size: 100, speed: 0, send: true }, "a paused one keeps its bar");
+  for (const o of [{ status: "pending" }, { status: "pending", queued: true }, { status: "connecting", queued: true }, { status: "waiting" }, { status: "connecting", awaiting: true }, { status: "completed" }, { status: "failed" }])
+    assert.equal(cards.moving("10.0.0.5", [x(o)]), null, JSON.stringify(o));
+  assert.equal(cards.moving("10.0.0.5", []), null);
 });
 
 // ---------------------------------------------------------------- what the cards say

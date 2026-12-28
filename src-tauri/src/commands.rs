@@ -463,24 +463,25 @@ pub fn rename_device(state: S, key: String, name: String) -> Result<(), String> 
 
 // ------------------------------------------------------------------ devices outside this network
 
-/// A code for the other computer; until it is used, cancelled or a day old. `accept`: what it sends is taken without asking.
+/// A code for the other computer; until it is used, cancelled, a day old or was typed wrong three times. `own`: that one is
+/// the user's as well: what it sends is taken without asking, and it gets the key of the way over the server.
 #[tauri::command(async)]
-pub fn remote_show(state: S, accept: bool) -> Result<String, String> {
+pub fn remote_show(state: S, own: bool) -> Result<String, String> {
     let engine = engine(&state)?;
     if !state.flag("advanced", "remote_enabled") {
         state.set("remote", &true.into())?;
     }
-    Ok(engine.remote.pair_show(accept)?)
+    Ok(engine.remote.pair_show(own)?)
 }
 
 /// The code the other computer shows. How it goes stands in the state (`remote.pairing`).
 #[tauri::command(async)]
-pub fn remote_type(state: S, code: String, accept: bool) -> Result<(), String> {
+pub fn remote_type(state: S, code: String, own: bool) -> Result<(), String> {
     let engine = engine(&state)?;
     if !state.flag("advanced", "remote_enabled") {
         state.set("remote", &true.into())?;
     }
-    Ok(engine.remote.pair_type(&code, accept)?)
+    Ok(engine.remote.pair_type(&code, own)?)
 }
 
 #[tauri::command(async)]

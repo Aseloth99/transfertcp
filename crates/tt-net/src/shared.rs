@@ -115,6 +115,8 @@ pub enum Event {
     Remote,
     /// A new device was paired; its name.
     Paired(String),
+    /// It was paired, but the two cannot connect at the moment (its card says why).
+    Unreached(String),
 }
 
 /// Returns true when the event reached somebody (a text must be shown before it is confirmed).

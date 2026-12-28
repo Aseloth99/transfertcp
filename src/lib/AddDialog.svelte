@@ -9,13 +9,13 @@
   import Switch from "./Switch.svelte";
   import { store } from "./store.svelte";
   import { tr, trf, tx } from "./tr";
-  import { duration } from "./format";
+  import { duration, grouped } from "./format";
   import { call, errorKey } from "./backend";
 
   let mode = $state<"far" | "near">("far");
   let address = $state("");
   let typed = $state("");
-  let accept = $state(false);
+  let own = $state(false);
   let busy = $state(false);
   let error = $state("");
 
@@ -23,7 +23,9 @@
   const shown = $derived(pairing && !pairing.error ? pairing.code : "");
   const looking = $derived(Boolean(pairing && !pairing.error && !pairing.code));
   const failed = $derived(error || (pairing?.error ?? ""));
-  const complete = $derived(typed.replace(/-/g, "").length === 16);
+  const letters = $derived(typed.replace(/-/g, "").length);
+  // (16: the code of an earlier version, which gets an answer of its own)
+  const complete = $derived(letters === 6 || letters === 16);
 
   // it worked: the pairing is gone without an error
   let was = false;
@@ -57,8 +59,8 @@
     given = true;
     await store.run("remote_cancel");
   }
-  const make = () => run(() => call("remote_show", { accept }));
-  const type = () => complete && run(() => call("remote_type", { code: typed, accept }));
+  const make = () => run(() => call("remote_show", { own }));
+  const type = () => complete && run(() => call("remote_type", { code: typed, own }));
   async function add() {
     let name = "";
     if (address.trim() && (await run(async () => (name = await call<string>("add_device", { address: address.trim() }))))) {
@@ -66,13 +68,12 @@
       store.say("success", trf("deviceAdded", { name }));
     }
   }
-  /** Groups of four, as the other computer shows it; only while writing at the end, so that the caret stays. */
+  /** In groups, as the other computer shows it; only while writing at the end, so that the caret stays. */
   function write(e: Event & { currentTarget: HTMLInputElement }) {
     const el = e.currentTarget;
     error = "";
-    if (el.selectionStart !== el.value.length) return;
-    const plain = el.value.toLocaleUpperCase("en").replace(/İ/g, "I").replace(/[^A-Z0-9]/g, "").slice(0, 16);
-    typed = plain.match(/.{1,4}/g)?.join("-") ?? "";
+    typed = el.selectionStart === el.value.length ? grouped(el.value) : el.value;
+    el.value = typed;
   }
   const enter = (go: () => unknown) => (e: KeyboardEvent) => {
     if (e.key === "Enter" && !e.isComposing) {
@@ -93,6 +94,10 @@
     <input class="field mono" bind:value={address} placeholder="192.168.1.20" spellcheck="false" autofocus aria-label={tr("addNear")} onkeydown={enter(add)} />
   {:else}
     <p class="hint">{tr("remoteHint")}</p>
+    <!-- first: a code that is out already carries the answer -->
+    {#if !shown}
+      <Switch checked={own} disabled={looking} label={tr("remoteOwn")} hint={tr("remoteOwnHint")} onchange={(v) => (own = v)} />
+    {/if}
     <section class={["way", { live: shown }]}>
       <b>{tr("remoteMine")}</b>
       {#if shown}
@@ -100,7 +105,8 @@
           <span class="mono" aria-label={tr("remoteCodeLabel")}>{shown}</span>
           <button class="icon-btn" aria-label={tr("textCopy")} onclick={() => store.copy(shown)}><Icon name="copy" size={15} /></button>
         </div>
-        <p class="hint wait"><span class="spin"></span>{pairing?.state === "connecting" ? tr("remoteConnecting") : trf("remoteWaits", { left: duration(pairing?.secondsLeft ?? 0, store.lang) })}</p>
+        {#if pairing?.note}<p class="tone-bad err" role="alert"><Icon name="warning" size={14} />{tx(pairing.note)}</p>{/if}
+        <p class="hint wait"><span class="spin"></span>{pairing?.state === "connecting" ? tr("remotePairing") : trf("remoteWaits", { left: duration(pairing?.secondsLeft ?? 0, store.lang) })}</p>
       {:else}
         <p class="hint">{tr("remoteMineHint")}</p>
         <button class="btn" disabled={busy || looking} onclick={make}><Icon name="key" size={15} />{tr("remoteMake")}</button>
@@ -110,12 +116,11 @@
       <section class="way">
         <b>{tr("remoteTheirs")}</b>
         <div class="type">
-          <input class="field mono" value={typed} oninput={write} onchange={(e) => (typed = e.currentTarget.value)} disabled={looking} placeholder="K7QF-29MX-RT4B-8HWD" maxlength="24" spellcheck="false" autocomplete="off" aria-label={tr("remoteCodeLabel")} onkeydown={enter(type)} />
+          <input class="field mono" value={typed} oninput={write} disabled={looking} placeholder="K7Q-F29" maxlength="24" spellcheck="false" autocomplete="off" aria-label={tr("remoteCodeLabel")} onkeydown={enter(type)} />
           <button class="btn primary" disabled={!complete || busy || looking} onclick={type}>{#if looking}<span class="spin"></span>{/if}{tr("remoteConnect")}</button>
         </div>
-        {#if looking}<p class="hint">{tr(pairing?.state === "connecting" ? "remoteConnecting" : "remoteSearching")}</p>{/if}
+        {#if looking}<p class="hint">{tr(pairing?.state === "connecting" ? "remotePairing" : "remoteSearching")}</p>{/if}
       </section>
-      <Switch checked={accept} disabled={looking} label={tr("remoteAccept")} hint={tr("remoteAcceptHint")} onchange={(v) => (accept = v)} />
     {/if}
   {/if}
   {#if failed && !(mode === "near" && !error)}<p class="tone-bad err" role="alert"><Icon name="warning" size={14} />{tx(failed)}</p>{/if}
@@ -166,9 +171,10 @@
     animation: rise 0.28s cubic-bezier(0.2, 0.9, 0.3, 1.2);
   }
   .code span {
-    font-size: 23px;
+    font-size: 34px;
+    line-height: 1.15;
     font-weight: 650;
-    letter-spacing: 0.04em;
+    letter-spacing: 0.08em;
     color: var(--accent-text);
     user-select: text;
   }

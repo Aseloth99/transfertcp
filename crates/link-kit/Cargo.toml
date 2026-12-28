@@ -20,6 +20,8 @@ ring = "0.17.14"
 ureq = "~3.5"
 rustls = { version = "0.23.48", default-features = false, features = ["std"] }
 webpki-roots = "1"
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std"] }
+curve25519-dalek = { version = "5.1", default-features = false, features = ["zeroize"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync"] }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 bytes = "1"

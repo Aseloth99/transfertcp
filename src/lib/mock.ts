@@ -272,7 +272,7 @@ export function createMock(query: string): Backend {
     copy_checksums: (a) => app.transfers.find((t) => t.id === a.id)?.files ?? 1,
     scan: () => new Promise((r) => setTimeout(() => r(3), 1500)),
     remote_show: () => {
-      app.remote.pairing = { code: "K7QF-29MX-RT4B-8HWD", secondsLeft: 86_340, state: "waiting", error: null };
+      app.remote.pairing = { code: "K7Q-F29", secondsLeft: 86_340, state: "waiting", error: null };
       send();
       return app.remote.pairing.code;
     },

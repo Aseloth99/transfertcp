@@ -30,6 +30,7 @@ struct Program {
     engine: Arc<Engine>,
     questions: Arc<AtomicUsize>,
     paired: Arc<Mutex<Vec<String>>>,
+    unreached: Arc<Mutex<Vec<String>>>,
     dir: PathBuf,
 }
 
@@ -51,7 +52,8 @@ fn program_at(dir: &Path, name: &str, udp: u16, edit: impl FnOnce(&mut Settings)
     settings.port = 0;
     edit(&mut settings);
     let (questions, paired) = (Arc::<AtomicUsize>::default(), Arc::<Mutex<Vec<String>>>::default());
-    let (q, p) = (questions.clone(), paired.clone());
+    let unreached = Arc::<Mutex<Vec<String>>>::default();
+    let (q, p, u) = (questions.clone(), paired.clone(), unreached.clone());
     let events = move |event| {
         match event {
             Event::Question(question) => {
@@ -59,13 +61,14 @@ fn program_at(dir: &Path, name: &str, udp: u16, edit: impl FnOnce(&mut Settings)
                 question.answer(true, false);
             }
             Event::Paired(name) => p.lock().unwrap().push(name),
+            Event::Unreached(name) => u.lock().unwrap().push(name),
             _ => {}
         }
         true
     };
     let engine = Engine::with_places(paths, settings, Arc::new(events), places).unwrap();
     engine.start(Duration::ZERO).unwrap();
-    Program { engine, questions, paired, dir: dir.into() }
+    Program { engine, questions, paired, unreached, dir: dir.into() }
 }
 
 fn folder(name: &str) -> PathBuf {
@@ -102,7 +105,7 @@ fn as_the_window<T: Send + 'static>(engine: &Arc<Engine>, call: impl FnOnce(&Eng
 
 fn pair(a: &Program, b: &Program, a_accepts: bool, b_accepts: bool) {
     let code = a.engine.remote.pair_show(a_accepts).unwrap();
-    assert_eq!(code.len(), 19, "{code}");
+    assert_eq!(code.len(), 7, "{code}");
     assert_eq!(a.engine.remote.pair_type(&code, true), Err("remote_self"));
     b.engine.remote.pair_type(&code.to_lowercase().replace('-', " "), b_accepts).unwrap();
     assert!(until(20, || !a.paired.lock().unwrap().is_empty() && !b.paired.lock().unwrap().is_empty()), "{} {}", a.pairing(), b.pairing());
@@ -175,7 +178,7 @@ fn a_paired_device_is_there_and_takes_files() {
 
 #[test]
 fn a_device_that_claims_to_be_a_known_one_is_not_paired() {
-    let (one, two, board) = (folder("one"), folder("two"), Board::default());
+    let (one, two, three, board) = (folder("one"), folder("two"), folder("three"), Board::default());
     let a = program(&one, "Bir", 39753, &board, |_| {});
     let b = program(&two, "İki", 39754, &board, |_| {});
     // "İki" is known here with another certificate
@@ -189,8 +192,34 @@ fn a_device_that_claims_to_be_a_known_one_is_not_paired() {
     assert!(until(20, || a.pairing()["error"] == "remote_identity"), "{}", a.pairing());
     assert_eq!(a.engine.remote.view()["devices"], serde_json::json!([]));
     assert_eq!(a.engine.shared.trust.try_read().unwrap().find(&id).unwrap().pin().unwrap(), "ab".repeat(32));
-    // nonsense instead of a code
+    // Known there without any certificate: only the user can say that it is the same device
+    let id = a.engine.shared.paths.fingerprint.clone();
+    let c = program(&three, "Üç", 39749, &board, |_| {});
+    let theirs = c.engine.shared.paths.fingerprint.clone();
+    c.engine.shared.trust.edit(|l| ((), l.trust(&tt_core::trust::Update { fingerprint: &id, name: "Bir", ip: "192.168.1.8", ..Default::default() }, chrono::Utc::now()))).unwrap();
+    for (own, pinned) in [(false, false), (true, true)] {
+        let code = a.engine.remote.pair_show(false).unwrap();
+        c.engine.remote.pair_type(&code, own).unwrap();
+        if own {
+            assert!(until(20, || !c.paired.lock().unwrap().is_empty()), "{}", c.pairing());
+        } else {
+            assert!(until(20, || c.pairing()["error"] == "remote_unproven"), "{}", c.pairing());
+        }
+        assert_eq!(c.engine.shared.trust.try_read().unwrap().find(&id).unwrap().pin().is_some(), pinned);
+    }
+    assert!(a.engine.shared.trust.try_read().unwrap().find(&theirs).is_some());
+    c.engine.stop();
+    // nonsense instead of a code, and one of a version before this
     assert_eq!(b.engine.remote.pair_type("1234", true), Err("remote_code"));
+    assert_eq!(b.engine.remote.pair_type("K7QF-29MX-RT4B-8HWD", true), Err("remote_old"));
+    // three wrong ones: the right one is worth nothing any more, and both are told
+    let code = a.engine.remote.pair_show(true).unwrap();
+    let last = code.chars().last().unwrap();
+    for c in ['0', '1', '2', '3'].into_iter().filter(|c| *c != last).take(3) {
+        b.engine.remote.pair_type(&format!("{}{c}", &code[..6]), true).unwrap();
+        assert!(until(10, || b.pairing()["error"] == "remote_wrong"), "{}", b.pairing());
+    }
+    assert!(until(5, || a.pairing()["error"] == "remote_burned"), "{}", a.pairing());
     // no board: said so
     board.down.store(true, Ordering::SeqCst);
     b.engine.remote.pair_type(&code, true).unwrap();
@@ -199,7 +228,7 @@ fn a_device_that_claims_to_be_a_known_one_is_not_paired() {
     assert!(b.pairing().is_null());
     a.engine.stop();
     b.engine.stop();
-    let _ = (fs::remove_dir_all(one), fs::remove_dir_all(two));
+    let _ = (fs::remove_dir_all(one), fs::remove_dir_all(two), fs::remove_dir_all(three));
 }
 
 #[test]
@@ -293,7 +322,6 @@ fn over_the_server_with_its_key_on_both_sides() {
     let far = |name: &str, udp: u16| program_at(&dir.join(name), name, udp, |_| {}, Places { board: Arc::new(board.clone()), stun: Vec::new(), relay: relay.clone(), locals: Vec::new, host: Ipv4Addr::LOCALHOST });
     let (a, b) = (far("ra", 47941), far("rb", 47942));
     let key = |p: &Program, key: &str| as_the_window(&p.engine, { let key = key.to_string(); move |e| e.remote.relay_key(&key) });
-    let pairing_error = |p: &Program| p.pairing()["error"].as_str().map(String::from);
 
     assert_eq!(key(&a, "kısa"), Err("relay_key"));
     assert_eq!(a.engine.remote.view()["relayKey"], false);
@@ -302,23 +330,46 @@ fn over_the_server_with_its_key_on_both_sides() {
     let kept = fs::read_to_string(dir.join("ra/data/remote_relay.json")).unwrap();
     assert!(!kept.contains("akt_"), "never in the open: {kept}");
 
-    // only one of them has it: both say so
-    let code = a.engine.remote.pair_show(true).unwrap();
+    // Only one of them has it. The pairing itself needs no way between the two: it works, and then both say why the
+    // device cannot be reached.
+    let trouble = |p: &Program, of: &Program| p.engine.remote.view()["devices"].as_array().unwrap().iter().find(|d| d["fingerprint"] == of.engine.shared.paths.fingerprint.as_str()).map(|d| d["trouble"].clone());
+    let code = a.engine.remote.pair_show(false).unwrap();
     b.engine.remote.pair_type(&code, true).unwrap();
-    assert!(until(60, || pairing_error(&b).is_some()), "{}", b.pairing());
-    assert_eq!(pairing_error(&b).as_deref(), Some("relay_here"));
+    assert!(until(10, || !a.paired.lock().unwrap().is_empty() && !b.paired.lock().unwrap().is_empty()), "{} {}", a.pairing(), b.pairing());
+    assert!(until(60, || trouble(&b, &a) == Some("relay_here".into()) && trouble(&a, &b) == Some("relay_there".into())), "{} {}", a.engine.remote.view(), b.engine.remote.view());
+    assert!(!dir.join("rb/data/remote_relay.json").exists(), "a key goes only to a computer of one's own");
+    assert_eq!((a.unreached.lock().unwrap().clone(), b.unreached.lock().unwrap().clone()), (vec!["rb".to_string()], vec!["ra".to_string()]), "told once");
 
     // a key the server does not know
     key(&b, "akt_not-the-right-one").unwrap();
-    b.engine.remote.pair_type(&code, true).unwrap();
-    assert!(until(60, || pairing_error(&b).is_some()), "{}", b.pairing());
-    assert_eq!(pairing_error(&b).as_deref(), Some("relay_wrong"));
+    assert!(until(60, || trouble(&b, &a) == Some("relay_wrong".into())), "{}", b.engine.remote.view());
 
-    key(&b, WORD).unwrap();
-    a.engine.remote.pair_cancel();
-    pair(&a, &b, true, true);
+    // paired once more as the user's own computer. The key somebody wrote there himself stays; without one ours goes along.
+    for p in [&a, &b] {
+        p.paired.lock().unwrap().clear();
+    }
+    let again = |p: &Program, q: &Program, own: bool| {
+        let code = p.engine.remote.pair_show(true).unwrap();
+        q.engine.remote.pair_type(&code, own).unwrap();
+        assert!(until(10, || !p.paired.lock().unwrap().is_empty() && !q.paired.lock().unwrap().is_empty()), "{} {}", p.pairing(), q.pairing());
+    };
+    again(&a, &b, true);
+    assert!(until(60, || trouble(&b, &a) == Some("relay_wrong".into())), "{}", b.engine.remote.view());
+    key(&b, "").unwrap();
+    // (nobody plants a key in a computer whose user does not call the other one his own)
+    for own in [false, true] {
+        for p in [&a, &b] {
+            p.paired.lock().unwrap().clear();
+        }
+        again(&a, &b, own);
+        assert_eq!(b.engine.remote.view()["relayKey"], own);
+    }
+    let kept = fs::read_to_string(dir.join("rb/data/remote_relay.json")).unwrap();
+    assert!(!kept.contains("akt_"), "never in the open: {kept}");
+    assert!(until(40, || a.far().is_some() && b.far().is_some()), "{} {}", a.engine.remote.view(), b.engine.remote.view());
     let road = |p: &Program| p.engine.remote.view()["devices"][0]["road"].clone();
     assert_eq!((road(&a), road(&b)), ("relay".into(), "relay".into()));
+    assert_eq!(a.engine.remote.view()["devices"].as_array().unwrap().len(), 1, "the same device");
     let sent = dir.join("büyük.bin");
     fs::write(&sent, vec![7u8; 6_000_000]).unwrap();
     assert_eq!(a.send(&sent), Status::Completed);

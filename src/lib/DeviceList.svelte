@@ -9,11 +9,12 @@
   import Icon from "./Icon.svelte";
   import Avatar from "./Avatar.svelte";
   import { frame, tip } from "./tip.svelte";
-  import { isActive, PHONE, store } from "./store.svelte";
+  import { PHONE, store } from "./store.svelte";
   import { tr, trf } from "./tr";
   import { ago, percent, rate } from "./format";
+  import { moving } from "./cards";
   import { remoteLine } from "./remote";
-  import type { DeviceView, Transfer } from "./api";
+  import type { DeviceView } from "./api";
 
   const devices = $derived(store.app?.devices ?? []);
   const online = $derived(devices.filter((d) => d.online).length);
@@ -30,22 +31,6 @@
     const n = await store.run<number>("scan");
     scanning = false;
     if (n !== undefined) store.say("info", n ? trf("scanned", { n }) : tr("scannedNone"));
-  }
-
-  /** What moves between this computer and the device now. */
-  function moving(d: DeviceView): { done: number; size: number; speed: number; send: boolean } | null {
-    let done = 0;
-    let size = 0;
-    let speed = 0;
-    let send = false;
-    for (const t of (store.app?.transfers ?? []) as Transfer[]) {
-      if (t.ip !== d.ip || !isActive(t.status) || t.awaiting || t.status === "waiting") continue;
-      done += t.done;
-      size += t.size;
-      speed += t.speed;
-      send ||= t.direction === "send";
-    }
-    return size ? { done, size, speed, send } : null;
   }
 
   function openMenu(e: MouseEvent, d: DeviceView) {
@@ -94,7 +79,7 @@
 
   <div class="list">
     {#each devices as d (d.key)}
-      {const m = $derived(moving(d))}
+      {const m = $derived(moving(d.ip, store.app?.transfers ?? []))}
       <div
         class={["card dev", { picked: store.targets.includes(d.key), over: store.over === d.key, away: !d.online }]}
         data-device={d.key}

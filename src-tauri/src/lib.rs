@@ -129,6 +129,7 @@ fn on_event(app: &AppHandle, state: &Arc<AppState>, event: Event) -> bool {
         Event::PortChanged(port) => notify(app, "warn", "port_changed", &port.to_string(), "", true),
         Event::Finished(_) | Event::Job(_) | Event::Device(_) | Event::Trust | Event::Sync | Event::Web | Event::Remote => {}
         Event::Paired(name) => notify(app, "success", "remote_paired", &name, "", true),
+        Event::Unreached(name) => notify(app, "error", "remote_unreached", &name, "", true),
     }
     state.bump();
     true

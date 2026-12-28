@@ -8,8 +8,9 @@ use crate::identity::{cert_sha256, hex};
 use crate::job::lock;
 use crate::shared::{Event, Shared};
 use chrono::Utc;
-use link_kit::keys::{Secret, Side, new_code, read_code, show_code};
-use link_kit::link::{self, Env, Link, Met, Pair, Road, State, Trouble};
+use link_kit::keys::{NoCode, Secret, Side, new_code, read_code, show_code};
+use link_kit::link::{self, Env, Link, Pair, Road, State, Trouble};
+use link_kit::meet::{self, Met};
 use link_kit::relay::{Server, is_word};
 use link_kit::rendezvous::{NTFY, Ntfy, Rendezvous};
 use link_kit::tunnel::Papers;
@@ -29,7 +30,8 @@ pub use link_kit::link::is_own_address;
 
 /// The door's usual port on the device's own address; nothing else listens there.
 const DOOR: u16 = 38619;
-/// How long a code can be used: the other computer may be an hour's way off. With 80 random bits nobody guesses it.
+/// How long a code can be used: the other computer may be an hour's way off. Nobody finds it in that time: a few wrong
+/// tries and it is over.
 pub const CODE_LIVES: Duration = Duration::from_secs(24 * 3600);
 /// The user's word is needed again for more than this.
 const MOST: usize = 32;
@@ -95,6 +97,8 @@ struct Kept {
     state: State,
     /// Counts the starts: a word from an earlier link is not for this one.
     turn: u64,
+    /// Paired a moment ago, and never connected yet: the user is told when that does not work.
+    new: bool,
 }
 
 struct Pairing {
@@ -134,7 +138,11 @@ fn trouble_key(t: Trouble) -> &'static str {
         Trouble::Nobody => "remote_nobody",
         Trouble::Udp => "remote_udp",
         Trouble::OneWay => "remote_oneway",
+        Trouble::UdpHere => "remote_udp_here",
+        Trouble::UdpThere => "remote_udp_there",
         Trouble::Routers => "remote_routers",
+        Trouble::RoutersHere => "remote_routers_here",
+        Trouble::RoutersThere => "remote_routers_there",
         Trouble::Blocked => "remote_blocked",
         Trouble::Tunnel => "remote_tunnel",
         Trouble::WordHere => "relay_here",
@@ -144,6 +152,10 @@ fn trouble_key(t: Trouble) -> &'static str {
         Trouble::RelayFull => "relay_full",
         Trouble::RelayBusy => "relay_busy",
         Trouble::RelayAlone => "relay_alone",
+        Trouble::Wrong => "remote_wrong",
+        Trouble::Burned => "remote_burned",
+        Trouble::Broken => "remote_broken",
+        Trouble::Many => "remote_many",
     }
 }
 
@@ -152,6 +164,8 @@ struct Who {
     fingerprint: String,
     name: String,
     hostname: String,
+    /// The key of the way over the server, if its user calls ours a computer of his own.
+    relay: Option<String>,
 }
 
 fn who(words: &[u8]) -> Option<Who> {
@@ -163,6 +177,7 @@ fn who(words: &[u8]) -> Option<Who> {
         fingerprint: Some(text("fingerprint").to_lowercase()).filter(|t| (16..=128).contains(&t.len()) && t.bytes().all(|b| b.is_ascii_hexdigit()))?,
         name: [name, hostname.clone(), "?".into()].into_iter().find(|n| !n.is_empty())?,
         hostname,
+        relay: Some(text("relayKey")).filter(|k| is_word(k)).map(String::from),
     })
 }
 
@@ -239,12 +254,18 @@ impl Remote {
     }
 
     fn changed(&self, fingerprint: &str, turn: u64, state: State) {
+        let mut unreached = None;
         let (device, moved) = {
             let mut kept = lock(&self.kept);
             let Some(k) = kept.iter_mut().find(|k| k.stored.fingerprint == fingerprint && k.turn == turn) else { return };
             let before = k.stored.port;
-            if let State::Up { door, .. } = &state {
-                k.stored.port = door.port();
+            match &state {
+                State::Up { door, .. } => (k.stored.port, k.new) = (door.port(), false),
+                State::Failed(t) if std::mem::take(&mut k.new) => {
+                    log::info!("remote: paired, but: {}", trouble_key(*t));
+                    unreached = Some(k.stored.name.clone());
+                }
+                _ => {}
             }
             k.state = state;
             let moved = (k.stored.port != before).then(|| device_of(&Stored { port: before, ..k.stored.clone() }, false));
@@ -259,6 +280,9 @@ impl Remote {
         }
         if let Some(device) = device {
             self.discovery.put_remote(device);
+        }
+        if let Some(name) = unreached {
+            (self.shared.events)(Event::Unreached(name));
         }
         (self.shared.events)(Event::Remote);
     }
@@ -385,28 +409,34 @@ impl Remote {
 
     // ---- pairing
 
-    fn words(&self) -> Value {
+    /// `own`: the other computer is the user's own as well; it gets the key of the way over the server.
+    fn words(&self, own: bool) -> Value {
         let me = self.shared.me();
-        json!({ "fingerprint": me.fingerprint, "name": me.device_name, "hostname": me.hostname })
+        let mut words = json!({ "fingerprint": me.fingerprint, "name": me.device_name, "hostname": me.hostname });
+        if let Some(key) = own.then(|| load_word(&self.relay_file)).flatten() {
+            words["relayKey"] = key.into();
+        }
+        words
     }
 
     /// A new code for the other computer; an earlier one is worth nothing any more.
-    /// `accept`: what this device sends is taken without a question.
-    pub fn pair_show(self: &Arc<Self>, accept: bool) -> Result<String, &'static str> {
+    /// `own`: the other computer is the user's own: what it sends is taken without a question, and it gets our key of the
+    /// way over the server.
+    pub fn pair_show(self: &Arc<Self>, own: bool) -> Result<String, &'static str> {
         let shown = new_code();
-        self.pair(read_code(&shown).ok_or("remote_code")?, true, accept)?;
+        self.pair(read_code(&shown).map_err(|_| "remote_code")?, true, own)?;
         Ok(shown)
     }
 
-    pub fn pair_type(self: &Arc<Self>, typed: &str, accept: bool) -> Result<(), &'static str> {
-        let code = read_code(typed).ok_or("remote_code")?;
-        if lock(&self.pairing).as_ref().is_some_and(|p| p.error.is_none() && read_code(&p.code).as_ref() == Some(&code)) {
+    pub fn pair_type(self: &Arc<Self>, typed: &str, own: bool) -> Result<(), &'static str> {
+        let code = read_code(typed).map_err(|e| if e == NoCode::Old { "remote_old" } else { "remote_code" })?;
+        if lock(&self.pairing).as_ref().is_some_and(|p| p.error.is_none() && read_code(&p.code).as_ref() == Ok(&code)) {
             return Err("remote_self");
         }
-        self.pair(code, false, accept)
+        self.pair(code, false, own)
     }
 
-    fn pair(self: &Arc<Self>, code: String, show: bool, accept: bool) -> Result<(), &'static str> {
+    fn pair(self: &Arc<Self>, code: String, show: bool, own: bool) -> Result<(), &'static str> {
         if lock(&self.kept).len() >= MOST {
             return Err("remote_full");
         }
@@ -417,15 +447,17 @@ impl Remote {
         *lock(&self.pairing) = Some(Pairing { id, code: shown, until: Instant::now() + CODE_LIVES, state: State::Waiting, error: None, work: None });
         let me = self.clone();
         let work = rt.spawn(async move {
-            let words = me.words();
+            let words = me.words(own);
             let step = |s: State| {
                 if let Some(p) = lock(&me.pairing).as_mut().filter(|p| p.id == id) {
                     p.state = s;
                 }
                 (me.shared.events)(Event::Remote);
             };
-            let met = if show { link::show(&me.env, &code, &words, CODE_LIVES, &step).await } else { link::type_in(&me.env, &code, &words, &step).await };
-            let done = met.map_err(trouble_key).and_then(|m| me.met(m, accept));
+            let met = if show { meet::show(&me.env, &code, &words, CODE_LIVES, &step).await } else { meet::type_in(&me.env, &code, &words, &step).await };
+            // (the user may have cancelled in the meantime)
+            let wanted = || lock(&me.pairing).as_ref().is_some_and(|p| p.id == id);
+            let done = met.map_err(trouble_key).and_then(|m| if wanted() { me.met(m, own) } else { Err("remote_broken") });
             let ours = {
                 let mut pairing = lock(&me.pairing);
                 match (&done, pairing.as_mut().filter(|p| p.id == id)) {
@@ -441,8 +473,10 @@ impl Remote {
                     (_, None) => false,
                 }
             };
-            if let (Ok(name), true) = (done, ours) {
-                (me.shared.events)(Event::Paired(name));
+            if let Ok(name) = done {
+                if ours {
+                    (me.shared.events)(Event::Paired(name));
+                }
                 if me.shared.settings().remote {
                     me.connect_all();
                 }
@@ -457,7 +491,7 @@ impl Remote {
     }
 
     /// Both proved that they know the code: the device is written down and trusted from now on.
-    fn met(&self, met: Met, accept: bool) -> Result<String, &'static str> {
+    fn met(self: &Arc<Self>, met: Met, own: bool) -> Result<String, &'static str> {
         let who = who(&met.other).ok_or("remote_tunnel")?;
         if who.fingerprint.eq_ignore_ascii_case(&self.shared.paths.fingerprint) {
             return Err("remote_self");
@@ -484,18 +518,22 @@ impl Remote {
         // A device that says it is one we know must have that one's certificate: a code does not make somebody else of it.
         let ip = address.to_string();
         let known = self.shared.trust.edit(|l| {
-            let pin = l.find(&who.fingerprint).and_then(|r| r.pin());
+            let record = l.find(&who.fingerprint);
+            let pin = record.and_then(|r| r.pin());
             if pin.as_ref().is_some_and(|pin| *pin != cert) {
-                return (false, false);
+                return (Err("remote_identity"), false);
+            }
+            // Known, but never with a certificate (from unencrypted days): the name alone proves nothing, and what is meant
+            // for that device would go to this one. Only the user can say that it is his.
+            if record.is_some() && pin.is_none() && !own {
+                return (Err("remote_unproven"), false);
             }
             // what the user has allowed this very device before stays allowed
-            let auto_accept = if pin.is_some() { accept.then_some(true) } else { Some(accept) };
+            let auto_accept = if pin.is_some() { own.then_some(true) } else { Some(own) };
             let changed = l.trust(&Update { fingerprint: &who.fingerprint, name: &who.name, ip: &ip, cert: Some(&cert), auto_accept, ..Default::default() }, Utc::now());
-            (true, changed)
+            (Ok(()), changed)
         });
-        if !known.map_err(|_| "trust_unreadable")? {
-            return Err("remote_identity");
-        }
+        known.map_err(|_| "trust_unreadable")??;
         let stored = Stored {
             fingerprint: who.fingerprint.clone(),
             name: who.name.clone(),
@@ -507,7 +545,7 @@ impl Remote {
             since: Utc::now().to_rfc3339(),
         };
         self.discovery.put_remote(device_of(&stored, false));
-        let new = fresh(stored);
+        let new = Kept { new: true, ..fresh(stored) };
         let old = match kept.iter_mut().find(|k| k.stored.fingerprint == who.fingerprint) {
             Some(k) => std::mem::replace(k, new).link,
             None => {
@@ -519,6 +557,14 @@ impl Remote {
         drop(kept);
         if let (Some(old), Some(rt)) = (old, &*lock(&self.rt)) {
             rt.spawn(old.stop());
+        }
+        // Only from a computer the user calls his own, and never over one that is here (it may only be unreadable now).
+        if own
+            && let Some(key) = who.relay
+            && !self.relay_file.exists()
+            && let Err(e) = self.relay_key(&key)
+        {
+            log::warn!("remote: the other computer's key was not kept: {e}");
         }
         (self.shared.events)(Event::Trust);
         Ok(who.name)
@@ -554,6 +600,8 @@ impl Remote {
             "secondsLeft": p.until.saturating_duration_since(Instant::now()).as_secs(),
             "state": match p.state { State::Connecting => "connecting", State::Failed(_) => "failed", _ => "waiting" },
             "error": p.error,
+            // not over: the code stands, but nobody can come to it at the moment
+            "note": match p.state { State::Failed(t) if p.error.is_none() => Some(trouble_key(t)), _ => None },
         }));
         json!({ "on": on, "devices": devices, "pairing": pairing, "relayKey": self.env.relay.ready() })
     }
@@ -567,7 +615,7 @@ impl Drop for Remote {
 }
 
 fn fresh(stored: Stored) -> Kept {
-    Kept { stored, link: None, state: State::Waiting, turn: 0 }
+    Kept { stored, link: None, state: State::Waiting, turn: 0, new: false }
 }
 
 /// Where a paired device's door is while its tunnel stands (for the command line: the running program holds the tunnel).

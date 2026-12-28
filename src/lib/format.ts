@@ -118,3 +118,9 @@ export function nameHue(name: string): number {
   for (const c of name.trim().toLowerCase()) h = Math.imul(h ^ (c.codePointAt(0) ?? 0), 0x01000193) >>> 0;
   return h;
 }
+
+/** A pairing code while it is typed: `K7Q-F29`. A longer one, of an earlier version, in groups of four. */
+export function grouped(typed: string): string {
+  const plain = typed.toLocaleUpperCase("en").replace(/İ/g, "I").replace(/[^A-Z0-9]/g, "").slice(0, 16);
+  return plain.match(plain.length > 6 ? /.{1,4}/g : /.{1,3}/g)?.join("-") ?? "";
+}

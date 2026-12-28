@@ -30,7 +30,6 @@ const KNOCKS: usize = 16;
 const PIECE: usize = 64 * 1024;
 /// What a stream starts with.
 const DOOR: u8 = b'T';
-const PAIRING: u8 = b'P';
 const ASKED: u8 = b'?';
 /// So long an answer may take.
 const ASK: Duration = Duration::from_secs(2);
@@ -297,33 +296,6 @@ impl Tunnel {
     pub async fn close(&self) {
         self.line.close(VarInt::from_u32(BYE), b"bye");
         _ = timeout(Duration::from_millis(600), self.end.wait_idle()).await;
-    }
-
-    /// The first meeting: each tells the other who it is.
-    pub async fn exchange(&self, own: &[u8]) -> io::Result<Vec<u8>> {
-        const MOST: usize = 16 * 1024;
-        let (mut to, mut from) = if self.side == Side::A { self.line.open_bi().await? } else { self.line.accept_bi().await? };
-        if self.side == Side::A {
-            to.write_all(&[PAIRING]).await?;
-        } else {
-            let mut kind = [0u8; 1];
-            from.read_exact(&mut kind).await.map_err(other)?;
-            if kind[0] != PAIRING {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-        }
-        to.write_all(own).await?;
-        _ = to.finish();
-        let theirs = from.read_to_end(MOST).await.map_err(other)?;
-        // both know now that the other one has read it
-        let (mut to, mut from) = if self.side == Side::A { self.line.open_bi().await? } else { self.line.accept_bi().await? };
-        to.write_all(b"ok").await?;
-        _ = to.finish();
-        if from.read_to_end(8).await.map_err(other)? != b"ok" {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        _ = timeout(Duration::from_secs(2), to.stopped()).await;
-        Ok(theirs)
     }
 }
 

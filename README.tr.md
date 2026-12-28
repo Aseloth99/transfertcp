@@ -94,11 +94,14 @@ kullanın.
 
 ### Başka ağdaki bilgisayarlar
 
-Cihaz listesinin üstündeki **+** ile **Başka Ağdan** sekmesini açın. Bir bilgisayar 16 harflik bir kod gösterir, kod öbüründe
-yazılır; kod bir kez, en çok 24 saat ve onu gösteren bilgisayarda TransferTCP açıkken geçerlidir. Bundan sonra cihaz iki tarafta da
+Cihaz listesinin üstündeki **+** ile **Başka Ağdan** sekmesini açın. Bir bilgisayar altı karakterlik bir kod gösterir
+(`K7Q-F29` gibi), kod öbüründe yazılır; kod bir kez, en çok 24 saat ve onu gösteren bilgisayarda TransferTCP açıkken geçerlidir, üç
+yanlış denemede de biter. Kodun kendisi iki bilgisayardan dışarı çıkmaz (CPace, parolayla doğrulanan anahtar değişimi); kısa olması
+kimseye fırsat vermez. Bundan sonra cihaz iki tarafta da
 listede durur (*Uzakta · doğrudan bağlı*) ve onunla her şey aynı ağdaki gibi çalışır: dosyalar, klasörler, metinler, klasör eşitleme.
 
-- Başında kimsenin olmadığı bilgisayar için **Ondan gelenleri sormadan kabul et** açılabilir.
+- **Öbür bilgisayar da benim** açıksa ondan gelenler sorulmadan kabul edilir (başında kimsenin olmadığı bilgisayar için); iki tarafta da
+  açıksa sunucu üzerinden aktarma anahtarınız öbürüne kendiliğinden geçer.
 - İki program birbirini herkese açık [ntfy.sh](https://ntfy.sh) sunucusuna bırakılan şifreli notlarla bulur. O sunucuya dosya ve ad
   gitmez; rastgele adlı bir konu, şifreli kısa notlar ve her web sitesi gibi bağlanan adresi görür. Kendi dış adresini öğrenmek için
   her program ayrıca herkese açık STUN sunucularına sorar.

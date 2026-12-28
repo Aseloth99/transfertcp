@@ -119,6 +119,13 @@ pub struct Board {
 
 type Notes = HashMap<String, Vec<(Instant, String)>>;
 
+impl Board {
+    /// Everything anybody ever wrote on it.
+    pub fn all(&self) -> Vec<String> {
+        self.notes.0.lock().unwrap_or_else(PoisonError::into_inner).values().flatten().map(|(_, n)| n.clone()).collect()
+    }
+}
+
 impl Rendezvous for Board {
     fn publish(&self, topic: &str, note: &str) -> io::Result<()> {
         if self.down.load(Ordering::SeqCst) {

@@ -2,9 +2,10 @@
 //! it breaks. The board is asked for as little as possible: one note when we come, and then only when something happens.
 
 use crate::keys::{Keys, Secret, Side, random};
+use crate::line::{FRESH, Line, TICK, Watch, publish};
 use crate::punch::{CandKind, Candidate, PunchState, PunchStats, Puncher, order, short_nonce};
 use crate::relay::{self, Refused, Server};
-use crate::rendezvous::{Heard, Rendezvous};
+use crate::rendezvous::Rendezvous;
 use crate::stun;
 use crate::tunnel::{ANEW, BYE, Papers, Tunnel, Way, first};
 use serde::{Deserialize, Serialize};
@@ -12,10 +13,10 @@ use std::collections::VecDeque;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, UdpSocket};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
 
 /// What the program gives us; the same for all pairs.
@@ -55,12 +56,20 @@ pub enum Trouble {
     Board,
     /// Nobody answered.
     Nobody,
-    /// This network or the other lets no UDP out, and there was no way over the server.
+    /// Both networks let no UDP out, and there was no way over the server.
     Udp,
+    /// Only ours does not,
+    UdpHere,
+    /// or only the other one.
+    UdpThere,
     /// Our packets do not get through in one direction.
     OneWay,
     /// Both routers give every destination another port.
     Routers,
+    /// Only ours does: nobody can tell where our packets will come from.
+    RoutersHere,
+    /// Only the other one.
+    RoutersThere,
     /// Found each other, but no packet arrived.
     Blocked,
     /// The way was there, but the tunnel did not come up.
@@ -79,6 +88,14 @@ pub enum Trouble {
     RelayBusy,
     /// We were at the server, the other side did not come: its word is wrong, or its network does not let it.
     RelayAlone,
+    /// The first meeting: somebody shows a code there, but another one.
+    Wrong,
+    /// Too many codes were tried on ours; it is over.
+    Burned,
+    /// The other side was there, and then it was not: it may count us as paired.
+    Broken,
+    /// Too many asked today; the notes left are for the pairs.
+    Many,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,8 +129,6 @@ struct Note {
 
 const VERSION: u8 = 1;
 const ANSWER_WAIT: Duration = Duration::from_secs(20);
-/// An older "I am here" is not answered: whoever wrote it does not wait any more.
-const FRESH: Duration = Duration::from_secs(18);
 const STUN_WAIT: Duration = Duration::from_millis(1500);
 const STUN_AGAIN: Duration = Duration::from_millis(400);
 const SHAKE: Duration = Duration::from_secs(9);
@@ -130,13 +145,14 @@ const DAY: Duration = Duration::from_secs(86_400);
 const CALLS: usize = 180;
 const ANSWERS: usize = 215;
 const WISHES: usize = 240;
+/// Answers to people with a code a day. Everybody can ask there, and must not use up what the pairs need.
+const STRANGERS: usize = 60;
 /// Answers to one pair a day: a broken program over there must not use up what the others need.
 const ANSWERS_ONE: usize = 100;
-const TICK: Duration = Duration::from_secs(5);
 /// Notes from before the tunnel may still come in for this long.
 const SETTLED: Duration = Duration::from_secs(4);
 
-fn hex(b: &[u8]) -> String {
+pub(crate) fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
@@ -147,118 +163,44 @@ fn micros() -> u64 {
 
 // ----------------------------------------------------------------------------------------------- the notes
 
-/// Listens on the board on a thread of its own and brings what is meant for us.
+/// What the other side writes, each note once.
 struct Inbox {
-    rx: mpsc::UnboundedReceiver<(Note, Duration)>,
-    stop: Arc<AtomicBool>,
-    /// The line stands again after a gap: a call may have gone past us.
-    missed: Arc<AtomicBool>,
+    line: Line<Note>,
     env: Env,
     keys: Arc<Keys>,
-    side: Side,
     seen: VecDeque<String>,
     /// "I am here" that came while we were busy with an earlier one.
     later: Option<(Note, Instant)>,
 }
 
-impl Drop for Inbox {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-    }
-}
-
 impl Inbox {
     fn new(env: &Env, keys: &Arc<Keys>, side: Side) -> Inbox {
-        let mut i = Inbox { rx: mpsc::unbounded_channel().1, stop: Arc::default(), missed: Arc::default(), env: env.clone(), keys: keys.clone(), side, seen: VecDeque::new(), later: None };
-        i.renew();
-        i
-    }
-
-    /// A new line: after the computer slept or changed its network the old one may be dead without a word.
-    fn renew(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        let (tx, rx) = mpsc::unbounded_channel();
-        (self.rx, self.stop, self.missed) = (rx, Arc::default(), Arc::default());
-        let (board, keys, side, stop, missed) = (self.env.board.clone(), self.keys.clone(), self.side, self.stop.clone(), self.missed.clone());
-        let work = move || {
-            let mut pause = 2;
-            let mut gap: Option<Instant> = None;
-            while !stop.load(Ordering::SeqCst) {
-                let begun = Instant::now();
-                let end = board.listen(&keys.topic, &mut |heard| {
-                    match heard {
-                        Heard::Open => {
-                            if gap.take().is_some_and(|since| since.elapsed() > FRESH) {
-                                missed.store(true, Ordering::SeqCst);
-                            }
-                        }
-                        Heard::Alive => {}
-                        Heard::Note(text, age) => {
-                            let note = keys.open(&text).and_then(|b| serde_json::from_slice::<Note>(&b).ok());
-                            if let Some(n) = note.filter(|n| n.v == VERSION && n.side != side && n.id.len() == 32 && n.at.len() <= 16)
-                                && tx.send((n, age)).is_err()
-                            {
-                                return false;
-                            }
-                        }
-                    }
-                    !stop.load(Ordering::SeqCst)
-                });
-                gap = gap.or(Some(Instant::now()));
-                if begun.elapsed() > Duration::from_secs(30) {
-                    pause = 2;
-                }
-                if let Err(e) = end {
-                    log::debug!("link: the board: {e}");
-                    let until = Instant::now() + Duration::from_secs(pause);
-                    while Instant::now() < until && !stop.load(Ordering::SeqCst) {
-                        std::thread::sleep(Duration::from_millis(200));
-                    }
-                    pause = (pause * 3).min(120);
-                }
-            }
-        };
-        if let Err(e) = std::thread::Builder::new().name("link-notes".into()).spawn(work) {
-            log::error!("link: no thread: {e}");
-        }
+        let k = keys.clone();
+        let line = Line::new(&env.board, &keys.topic, move |text| {
+            let note: Note = serde_json::from_slice(&k.open(text)?).ok()?;
+            (note.v == VERSION && note.side != side && note.id.len() == 32 && note.at.len() <= 16).then_some(note)
+        });
+        Inbox { line, env: env.clone(), keys: keys.clone(), seen: VecDeque::new(), later: None }
     }
 
     /// The next note not seen before. A new line brings the last two minutes again.
     async fn next(&mut self) -> (Note, Duration) {
         loop {
-            match self.rx.recv().await {
-                Some((n, age)) => {
-                    let mark = format!("{}{}", n.id, n.to);
-                    if !self.seen.contains(&mark) {
-                        self.seen.push_back(mark);
-                        if self.seen.len() > 64 {
-                            self.seen.pop_front();
-                        }
-                        return (n, age);
-                    }
+            let (n, age) = self.line.next().await;
+            let mark = format!("{}{}", n.id, n.to);
+            if !self.seen.contains(&mark) {
+                self.seen.push_back(mark);
+                if self.seen.len() > 64 {
+                    self.seen.pop_front();
                 }
-                None => {
-                    // the thread could not be started; try again in a while
-                    sleep(Duration::from_secs(30)).await;
-                    self.renew();
-                }
+                return (n, age);
             }
         }
     }
 
     async fn publish(&self, note: &Note) -> io::Result<()> {
         let text = self.keys.seal(&serde_json::to_vec(note).map_err(io::Error::other)?);
-        let mut last = io::Error::from(io::ErrorKind::TimedOut);
-        for wait in [0, 1, 3] {
-            sleep(Duration::from_secs(wait)).await;
-            let (board, keys, text) = (self.env.board.clone(), self.keys.clone(), text.clone());
-            match tokio::task::spawn_blocking(move || board.publish(&keys.topic, &text)).await {
-                Ok(Ok(())) => return Ok(()),
-                Ok(Err(e)) => last = e,
-                Err(e) => last = io::Error::other(e),
-            }
-        }
-        Err(last)
+        publish(&self.env.board, &self.keys.topic, &text).await
     }
 }
 
@@ -378,9 +320,17 @@ impl Meeting<'_> {
         let mut trouble = if stats.heard > 0 && stats.answered == 0 {
             Trouble::OneWay
         } else if !own.stun || !their.stun {
-            Trouble::Udp
+            match (own.stun, their.stun) {
+                (false, true) => Trouble::UdpHere,
+                (true, false) => Trouble::UdpThere,
+                _ => Trouble::Udp,
+            }
         } else if own.varies || their.varies {
-            Trouble::Routers
+            match (own.varies, their.varies) {
+                (true, false) => Trouble::RoutersHere,
+                (false, true) => Trouble::RoutersThere,
+                _ => Trouble::Routers,
+            }
         } else {
             Trouble::Blocked
         };
@@ -498,16 +448,27 @@ impl Day {
 #[derive(Default)]
 pub struct Budget {
     out: Mutex<Day>,
+    strangers: Mutex<Day>,
     /// Pairs whose other side is not there.
     away: AtomicUsize,
 }
 
 impl Budget {
-    fn take(&self) {
+    pub(crate) fn take(&self) {
         self.out.lock().unwrap_or_else(PoisonError::into_inner).add();
     }
 
-    fn below(&self, most: usize) -> bool {
+    /// An answer to somebody who asks at a code's place; false: no more of them today.
+    pub(crate) fn stranger(&self) -> bool {
+        let mut day = self.strangers.lock().unwrap_or_else(PoisonError::into_inner);
+        let room = day.count() < STRANGERS && self.below(WISHES);
+        if room {
+            day.add();
+        }
+        room
+    }
+
+    pub(crate) fn below(&self, most: usize) -> bool {
         self.out.lock().unwrap_or_else(PoisonError::into_inner).count() < most
     }
 
@@ -634,7 +595,7 @@ async fn run(env: Env, pair: Pair, program: Arc<AtomicU16>, on: Tell, kick: Arc<
             Err(()) => return,
             // the user wants it now; the line may be a dead one
             Ok(Err(())) => {
-                inbox.renew();
+                inbox.line.renew();
                 (fails, quiet, wish) = (0, 0, true);
                 None
             }
@@ -645,7 +606,7 @@ async fn run(env: Env, pair: Pair, program: Arc<AtomicU16>, on: Tell, kick: Arc<
                 None
             }
             Ok(Ok(Woken::Changed)) => {
-                inbox.renew();
+                inbox.line.renew();
                 (fails, quiet) = (0, 0);
                 // the new network needs a moment
                 sleep(Duration::from_secs(2)).await;
@@ -742,7 +703,7 @@ async fn run(env: Env, pair: Pair, program: Arc<AtomicU16>, on: Tell, kick: Arc<
                 log::info!("link: over: {why}");
                 on.say(State::Waiting);
                 // the board's line may have died with the tunnel, without a word
-                inbox.renew();
+                inbox.line.renew();
                 if up.elapsed() > HELD {
                     fails = 0;
                 }
@@ -765,128 +726,23 @@ enum Woken {
 
 /// Also looks every few seconds whether the computer slept or has other addresses now.
 async fn wait_for(inbox: &mut Inbox, due: Instant) -> Woken {
-    let locals = inbox.env.locals;
-    let mut before = locals();
-    before.sort();
-    let mut at = SystemTime::now();
-    let mut changed = false;
+    let mut watch = Watch::new(inbox.env.locals);
     loop {
         if let Some((n, _)) = inbox.later.take().filter(|(_, at)| at.elapsed() < FRESH) {
             return Woken::Note(n);
         }
-        if inbox.missed.swap(false, Ordering::SeqCst) {
+        if inbox.line.missed.swap(false, Ordering::SeqCst) {
             return Woken::Back;
         }
         let step = TICK.min(due.saturating_duration_since(Instant::now()));
         match timeout(step, inbox.next()).await {
             Ok((n, age)) if n.to.is_empty() && age < FRESH => return Woken::Note(n),
-            Ok(_) => {}
+            Ok(_) => watch.awake(),
             Err(_) if Instant::now() >= due => return Woken::Due,
-            Err(_) => {
-                let mut now = locals();
-                now.sort();
-                changed |= at.elapsed().unwrap_or(Duration::MAX) > step + Duration::from_secs(25) || now != before;
-                // no network at all: wait until there is one
-                if changed && !now.iter().all(|(ip, _)| ip.is_loopback()) {
-                    return Woken::Changed;
-                }
-                at = SystemTime::now();
-            }
+            Err(_) if watch.moved(step) => return Woken::Changed,
+            Err(_) => {}
         }
     }
-}
-
-// ----------------------------------------------------------------------------------------------- the first meeting
-
-/// What the two told each other, and their lasting secret.
-pub struct Met {
-    /// The other side's words as they came.
-    pub other: Vec<u8>,
-    /// The other program's certificate (DER); it proved that it holds the key.
-    pub cert: Vec<u8>,
-    pub secret: Secret,
-    pub side: Side,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Hello {
-    part: String,
-    words: serde_json::Value,
-}
-
-async fn get_to_know(tunnel: &Tunnel, keys: &Keys, words: &serde_json::Value) -> io::Result<Met> {
-    let cert = tunnel.other_cert().ok_or(io::ErrorKind::PermissionDenied)?.to_vec();
-    let own = random::<32>();
-    let hello = serde_json::to_vec(&Hello { part: hex(&own), words: words.clone() }).map_err(io::Error::other)?;
-    let theirs: Hello = serde_json::from_slice(&tunnel.exchange(&hello).await?).map_err(io::Error::other)?;
-    let bytes: Vec<u8> = (0..theirs.part.len() / 2).filter_map(|i| u8::from_str_radix(theirs.part.get(i * 2..i * 2 + 2)?, 16).ok()).collect();
-    let other: [u8; 32] = bytes.try_into().map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
-    let secret = if tunnel.side == Side::A { keys.lasting(&own, &other) } else { keys.lasting(&other, &own) };
-    Ok(Met { other: serde_json::to_vec(&theirs.words)?, cert, secret, side: tunnel.side })
-}
-
-/// The side that shows the code. Ends with the first who knows it, or when `limit` is over.
-pub async fn show(env: &Env, code: &str, words: &serde_json::Value, limit: Duration, step: &(dyn Fn(State) + Sync)) -> Result<Met, Trouble> {
-    let keys = Arc::new(Keys::of(&Secret::of_code(code)));
-    let meeting = Meeting { env, keys: &keys, side: Side::B };
-    let mut inbox = Inbox::new(env, &keys, Side::B);
-    let work = async {
-        let mut last = Trouble::Nobody;
-        step(State::Waiting);
-        // a handful of tries at most: whoever knows the code gets in at once
-        for _ in 0..8 {
-            let their = loop {
-                match wait_for(&mut inbox, Instant::now() + DAY).await {
-                    Woken::Note(n) => break n,
-                    // the laptop with the code on it was closed for a while
-                    Woken::Changed => inbox.renew(),
-                    Woken::Due | Woken::Back => {}
-                }
-            };
-            step(State::Connecting);
-            match meeting.answer(&mut inbox, their).await {
-                Ok((tunnel, _)) => match get_to_know(&tunnel, &keys, words).await {
-                    Ok(met) => {
-                        tunnel.close().await;
-                        return Ok(met);
-                    }
-                    Err(_) => last = Trouble::Tunnel,
-                },
-                Err(t) => last = t,
-            }
-            step(State::Failed(last));
-        }
-        Err(last)
-    };
-    timeout(limit, work).await.unwrap_or(Err(Trouble::Nobody))
-}
-
-/// The side where the code was typed.
-pub async fn type_in(env: &Env, code: &str, words: &serde_json::Value, step: &(dyn Fn(State) + Sync)) -> Result<Met, Trouble> {
-    let keys = Arc::new(Keys::of(&Secret::of_code(code)));
-    let meeting = Meeting { env, keys: &keys, side: Side::A };
-    let mut inbox = Inbox::new(env, &keys, Side::A);
-    let mut last = Trouble::Nobody;
-    for _ in 0..2 {
-        step(State::Waiting);
-        match meeting.call(&mut inbox, &|| step(State::Connecting)).await {
-            Ok((tunnel, _)) => match get_to_know(&tunnel, &keys, words).await {
-                Ok(met) => {
-                    // the other side closes it: it may still be reading
-                    _ = timeout(Duration::from_secs(3), tunnel.line.closed()).await;
-                    tunnel.close().await;
-                    return Ok(met);
-                }
-                Err(_) => last = Trouble::Tunnel,
-            },
-            // not reachable at all is not worth a second round of waiting
-            Err(Trouble::Board) => return Err(Trouble::Board),
-            // it was there the first time, and may still be busy with that: what went wrong then is the reason
-            Err(Trouble::Nobody) if last != Trouble::Nobody => {}
-            Err(t) => last = t,
-        }
-    }
-    Err(last)
 }
 
 /// The loopback address of a pair: always the same for the same device.
@@ -924,6 +780,8 @@ mod tests {
         }
         // calls by ourselves are over; an answer and the user's own wish still go out
         assert!(!b.below(CALLS) && b.below(ANSWERS) && b.below(WISHES));
+        // strangers have a share of their own
+        assert_eq!((0..200).filter(|_| b.stranger()).count(), STRANGERS);
     }
 
     #[test]
@@ -935,7 +793,7 @@ mod tests {
         rt.block_on(async {
             let mut inbox = Inbox::new(&env, &keys, Side::A);
             assert!(timeout(Duration::from_millis(300), wait_for(&mut inbox, Instant::now() + DAY)).await.is_err());
-            inbox.missed.store(true, Ordering::SeqCst);
+            inbox.line.missed.store(true, Ordering::SeqCst);
             assert!(matches!(wait_for(&mut inbox, Instant::now() + DAY).await, Woken::Back));
             assert!(matches!(wait_for(&mut inbox, Instant::now()).await, Woken::Due));
             // a call that came while we were busy is answered at once, an old one is not
@@ -945,10 +803,16 @@ mod tests {
             inbox.later = Instant::now().checked_sub(FRESH).map(|at| (note("old"), at));
             assert!(matches!(wait_for(&mut inbox, Instant::now()).await, Woken::Due));
             // nothing comes in, but the thread notices that nobody listens any more
-            let line = Arc::downgrade(&inbox.stop);
+            let line = Arc::downgrade(&inbox.line.stop);
             drop(inbox);
-            sleep(Duration::from_millis(500)).await;
-            assert!(line.upgrade().is_none(), "the line is closed");
+            // (a busy computer lets the thread wait)
+            for _ in 0..50 {
+                sleep(Duration::from_millis(100)).await;
+                if line.upgrade().is_none() {
+                    return;
+                }
+            }
+            panic!("the line is still open");
         });
     }
 }

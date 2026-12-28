@@ -94,12 +94,14 @@ of a home network; use it on networks you trust.
 
 ### Computers on another network
 
-Open the **Another Network** tab with the **+** above the device list. One computer shows a code of 16 letters and digits, and you
-type it on the other; it works once, for 24 hours at most, while TransferTCP runs on the computer that shows it. After that the
-device stands in the list on both sides (*Remote · direct*), and everything works with it as on the same network:
+Open the **Another Network** tab with the **+** above the device list. One computer shows a code of six letters and digits
+(like `K7Q-F29`), and you type it on the other; it works once, for 24 hours at most, while TransferTCP runs on the computer that shows
+it, and three wrong tries end it. The code itself never leaves the two computers (CPace, a password-authenticated key exchange), so its
+shortness gives nobody a chance. After that the device stands in the list on both sides (*Remote · direct*), and everything works with it as on the same network:
 files, folders, texts, folder sync.
 
-- For a computer nobody sits at, **Take its files without asking** can be switched on.
+- With **The other computer is mine too**, its files are taken without asking (for a computer nobody sits at). With it on at
+  both computers, your key for the way over the server goes along by itself.
 - The two programs find each other through sealed notes on the public server [ntfy.sh](https://ntfy.sh). No file and no name goes
   there; it sees a topic with a random name, short encrypted notes and, like every website, the address that connects. To learn its
   own outside address, each program also asks public STUN servers.

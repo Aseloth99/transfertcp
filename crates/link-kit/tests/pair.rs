@@ -1,7 +1,8 @@
 //! Two ends on this computer: the first meeting, the tunnel, what happens when one goes and comes back, the relay.
 use link_kit::keys::{Keys, Secret, Side, new_code, random, read_code};
-use link_kit::link::{self, Env, Link, Pair, Road, State, Trouble};
-use link_kit::rendezvous::{Board, Rendezvous as _};
+use link_kit::link::{Env, Link, Pair, Road, State, Trouble};
+use link_kit::meet::{self, Met};
+use link_kit::rendezvous::{Board, Heard, Rendezvous};
 use link_kit::testing::env;
 use serde_json::{Value, json};
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -102,28 +103,169 @@ async fn futures_join(a: impl Future<Output = ()>, b: impl Future<Output = ()>) 
 const HOME: Ipv4Addr = Ipv4Addr::new(127, 77, 1, 1);
 const SCHOOL: Ipv4Addr = Ipv4Addr::new(127, 77, 2, 2);
 
+async fn show(e: &Env, code: &str, name: &str, limit: u64) -> Result<Met, Trouble> {
+    meet::show(e, code, &json!({ "name": name }), Duration::from_secs(limit), &|_| {}).await
+}
+
+async fn type_in(e: &Env, code: &str, name: &str) -> Result<Met, Trouble> {
+    meet::type_in(e, code, &json!({ "name": name }), &|_| {}).await
+}
+
+/// Shows `code` on a task of its own.
+fn shown(e: &Env, code: &str, name: &'static str) -> tokio::task::JoinHandle<Result<Met, Trouble>> {
+    let (e, code) = (e.clone(), code.to_string());
+    tokio::spawn(async move { show(&e, &code, name, 60).await })
+}
+
+fn name(m: &Met) -> String {
+    serde_json::from_slice::<Value>(&m.other).unwrap()["name"].as_str().unwrap().into()
+}
+
 #[test]
-fn a_code_pairs_two_computers() {
+fn a_short_code_pairs_two_computers_without_any_way_between_them() {
+    live(async {
+        let board = Board::default();
+        let (mut a, mut b) = (env(&board, ""), env(&board, ""));
+        // no address to try: only the board
+        (a.locals, b.locals) = (Vec::new, Vec::new);
+        let code = read_code(&new_code()).unwrap();
+        let (cert_a, cert_b) = (a.papers.cert.to_vec(), b.papers.cert.to_vec());
+        assert!(cert_a != cert_b);
+        // typed before the other one listens: it waits
+        let begun = Instant::now();
+        let typed = { let (b, code) = (b.clone(), code.clone()); tokio::spawn(async move { type_in(&b, &code, "Okul").await }) };
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let shown = shown(&a, &code, "Ev");
+        let Ok(Ok(typed)) = typed.await else { panic!("not paired") };
+        let Ok(Ok(shown)) = shown.await else { panic!("not paired") };
+        eprintln!("paired in {:?}", begun.elapsed());
+        assert!(begun.elapsed() < Duration::from_secs(4));
+        assert!(typed.secret == shown.secret && typed.side == Side::A && shown.side == Side::B);
+        assert!(typed.cert == cert_a && shown.cert == cert_b, "each has the other one's certificate");
+        assert_eq!((name(&typed), name(&shown)), ("Ev".into(), "Okul".into()));
+        // a question, an answer, two proofs; none of them tells the code
+        assert_eq!(board.published.load(Ordering::SeqCst), 4);
+        assert!(board.all().iter().all(|n| !n.contains(&code) && !n.contains("Okul") && !n.contains("Ev\"")));
+    });
+}
+
+#[test]
+fn a_few_wrong_codes_end_the_right_one() {
     live(async {
         let board = Board::default();
         let (a, b) = (env(&board, ""), env(&board, ""));
-        let code = read_code(&new_code()).unwrap();
-        let c2 = code.clone();
-        let (cert_a, cert_b) = (a.papers.cert.to_vec(), b.papers.cert.to_vec());
-        assert!(cert_a != cert_b);
-        let shown = tokio::spawn(async move { link::show(&a, &c2, &json!({ "name": "Ev" }), Duration::from_secs(30), &|_| {}).await });
+        let shown = shown(&a, "K7QF29", "Ev");
+        let begun = Instant::now();
+        for wrong in ["K7QF28", "K7AAAA", "K70000"] {
+            assert_eq!(type_in(&b, wrong, "?").await.err(), Some(Trouble::Wrong), "{wrong}");
+        }
+        assert!(begun.elapsed() < Duration::from_secs(14), "told soon: {:?}", begun.elapsed());
+        assert_eq!(shown.await.unwrap().err(), Some(Trouble::Burned));
+        let end = timeout(Duration::from_secs(45), type_in(&b, "K7QF29", "?")).await.expect("in time");
+        assert_eq!(end.err(), Some(Trouble::Nobody), "the right one comes too late");
+    });
+}
+
+#[test]
+fn two_codes_at_one_place_do_not_get_in_each_others_way() {
+    live(async {
+        let board = Board::default();
+        let all: Vec<Env> = (0..4).map(|_| env(&board, "")).collect();
+        let (one, two, other) = (shown(&all[0], "K7QF29", "Bir"), shown(&all[1], "K7ZZZZ", "İki"), shown(&all[2], "M7QF29", "Üç"));
         tokio::time::sleep(Duration::from_millis(200)).await;
-        // a wrong code finds nobody
-        let nothing = json!({});
-        assert!(timeout(Duration::from_secs(3), link::type_in(&b, "0000000000000000", &nothing, &|_| {})).await.is_err());
-        // each knows the other one's certificate: not a claim, the tunnel has checked the key
-        let Ok(typed) = link::type_in(&b, &code, &json!({ "name": "Okul" }), &|_| {}).await else { panic!("not paired") };
-        let Ok(Ok(shown)) = shown.await else { panic!("not paired") };
-        assert!(typed.secret == shown.secret && typed.side != shown.side);
-        assert!(typed.cert == cert_a && shown.cert == cert_b);
-        assert!(typed.secret != Secret::of_code(&code), "the code itself is worth nothing afterwards");
-        let name = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap()["name"].clone();
-        assert_eq!((name(&typed.other), name(&shown.other)), (json!("Ev"), json!("Okul")));
+        let b = &all[3];
+        assert_eq!(type_in(b, "K7ZZZZ", "?").await.map(|m| name(&m)).ok().as_deref(), Some("İki"));
+        assert_eq!(type_in(b, "K7QF29", "?").await.map(|m| name(&m)).ok().as_deref(), Some("Bir"));
+        assert!(one.await.unwrap().is_ok() && two.await.unwrap().is_ok());
+        other.abort();
+    });
+}
+
+/// The board, and somebody at it who reads every note first.
+struct Watched<F>(Board, F);
+
+impl<F: Fn(&Board, &str, &Value) + Send + Sync> Rendezvous for Watched<F> {
+    fn publish(&self, topic: &str, note: &str) -> std::io::Result<()> {
+        (self.1)(&self.0, topic, &serde_json::from_str(note).unwrap());
+        self.0.publish(topic, note)
+    }
+    fn listen(&self, topic: &str, on: &mut dyn FnMut(Heard) -> bool) -> std::io::Result<()> {
+        self.0.listen(topic, on)
+    }
+}
+
+fn watched(by: impl Fn(&Board, &str, &Value) + Send + Sync + 'static) -> Env {
+    let board = Board::default();
+    Env { board: Arc::new(Watched(board.clone(), by)), ..env(&board, "") }
+}
+
+/// Otherwise one side would hold a pair the other knows nothing of.
+#[test]
+fn a_strangers_wrong_and_a_late_answer_do_not_split_the_two() {
+    live(async {
+        let id = |n: u32| format!("{n:032x}");
+        let liar = watched(move |b, topic, v| if v["kind"] == "prove" {
+            b.publish(topic, &json!({ "v": 1, "kind": "wrong", "id": id(1), "to": v["id"] }).to_string()).unwrap();
+        });
+        // longer than one side waits
+        let slow = watched(|_, _, v| if v["kind"] == "done" { std::thread::sleep(Duration::from_secs(17)) });
+        let both = |e: Env| async move {
+            let shown = shown(&e, "K7QF29", "Ev");
+            (type_in(&e, "K7QF29", "Okul").await.map(|m| m.secret).ok(), shown.await.unwrap().map(|m| m.secret).ok())
+        };
+        let (one, two) = (tokio::spawn(both(liar)), tokio::spawn(both(slow)));
+        for (a, b) in [one.await.unwrap(), two.await.unwrap()] {
+            assert!(a.is_some() && a == b);
+        }
+    });
+}
+
+#[test]
+fn strangers_questions_end_the_code_and_not_the_pairs() {
+    live(async {
+        let board = Board::default();
+        let topic = Arc::new(std::sync::Mutex::new((String::new(), Value::Null)));
+        let t = topic.clone();
+        let spy = Env { board: Arc::new(Watched(board.clone(), move |_: &Board, topic: &str, v: &Value| *t.lock().unwrap() = (topic.into(), v.clone()))), ..env(&board, "") };
+        _ = timeout(Duration::from_millis(500), type_in(&spy, "K7AAAA", "?")).await;
+        let (topic, mut ask) = topic.lock().unwrap().clone();
+        let e = env(&board, "");
+        let mut ends = Vec::new();
+        for code in 0..7 {
+            let shown = shown(&e, "K7QF29", "Ev");
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            for n in 0..14 {
+                ask["id"] = format!("{:032x}", code * 100 + n + 7).into();
+                board.publish(&topic, &ask.to_string()).unwrap();
+            }
+            ends.push(shown.await.unwrap().err().unwrap());
+        }
+        assert_eq!(ends[..5], [Trouble::Burned; 5]);
+        assert_eq!(ends[5..], [Trouble::Many; 2]);
+        // a pair is still found
+        let p = echo().await;
+        let mut a = start(&e, [11; 32], Side::A, Ipv4Addr::new(127, 77, 11, 1), &p);
+        let _b = start(&e, [11; 32], Side::B, Ipv4Addr::new(127, 77, 11, 2), &p);
+        a.up(15).await;
+    });
+}
+
+#[test]
+fn who_shows_a_code_hears_that_the_board_is_out_of_reach() {
+    live(async {
+        let board = Board::default();
+        board.down.store(true, Ordering::SeqCst);
+        let e = env(&board, "");
+        assert_eq!(type_in(&e, "K7QF29", "?").await.err(), Some(Trouble::Board));
+        let (tx, mut said) = watch::channel(State::Waiting);
+        let e2 = e.clone();
+        let shown = tokio::spawn(async move { meet::show(&e2, "K7QF29", &json!({ "name": "Ev" }), Duration::from_secs(90), &|s| _ = tx.send(s)).await });
+        timeout(Duration::from_secs(25), said.wait_for(|s| *s == State::Failed(Trouble::Board))).await.expect("in time").unwrap();
+        // it goes on trying, and the code still works
+        board.down.store(false, Ordering::SeqCst);
+        timeout(Duration::from_secs(35), said.wait_for(|s| *s == State::Waiting)).await.expect("in time").unwrap();
+        assert!(type_in(&e, "K7QF29", "Okul").await.is_ok());
+        assert_eq!(shown.await.unwrap().map(|m| name(&m)).ok().as_deref(), Some("Okul"));
     });
 }
 
@@ -319,10 +461,27 @@ fn a_code_nobody_shows_is_not_found() {
     live(async {
         let said = std::sync::Mutex::new(Vec::new());
         let e = env(&Board::default(), "");
-        let nothing = json!({});
         let step = |s| said.lock().unwrap().push(s);
-        assert!(timeout(Duration::from_secs(22), link::type_in(&e, "0000000000000000", &nothing, &step)).await.is_err());
+        let end = timeout(Duration::from_secs(34), meet::type_in(&e, "000000", &json!({}), &step)).await.expect("in time");
+        assert_eq!(end.err(), Some(Trouble::Nobody));
         assert!(said.lock().unwrap().iter().all(|s| *s == State::Waiting), "{said:?}");
+    });
+}
+
+/// `cargo test -- --ignored`: one real meeting over the real board, with a code made up here.
+#[test]
+#[ignore = "needs the internet"]
+fn a_short_code_over_the_real_board() {
+    live(async {
+        let mut e = env(&Board::default(), "");
+        e.board = Arc::new(link_kit::rendezvous::Ntfy::new(link_kit::rendezvous::NTFY, "link-kit"));
+        let code = read_code(&new_code()).unwrap();
+        let shown = shown(&e, &code, "Ev");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let begun = Instant::now();
+        assert_eq!(type_in(&e, &code, "Okul").await.map(|m| name(&m)).ok().as_deref(), Some("Ev"));
+        assert_eq!(shown.await.unwrap().map(|m| name(&m)).ok().as_deref(), Some("Okul"));
+        eprintln!("paired over the real board in {:?}", begun.elapsed());
     });
 }
 

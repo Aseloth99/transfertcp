@@ -29,6 +29,22 @@ export function stateText(t: Transfer, lang: Lang, autoResume: boolean): string 
   }
 }
 
+/** What moves between this computer and the device at `ip` now; a transfer that waits (its turn, an answer, the connection) does not. */
+export function moving(ip: string, transfers: Transfer[]): { done: number; size: number; speed: number; send: boolean } | null {
+  let done = 0;
+  let size = 0;
+  let speed = 0;
+  let send = false;
+  for (const t of transfers) {
+    if (t.ip !== ip || t.awaiting || t.queued || (t.status !== "connecting" && t.status !== "transferring" && t.status !== "paused")) continue;
+    done += t.done;
+    size += t.size;
+    speed += t.speed;
+    send ||= t.direction === "send";
+  }
+  return size ? { done, size, speed, send } : null;
+}
+
 /** Who asks, in one line under the title, and how much it should be believed. */
 export function peerLine(a: IncomingAsk, lang: Lang): { text: string; tone: "ok" | "warn" | "bad" | "" } {
   const keys: Record<IncomingAsk["state"], [Key, "ok" | "warn" | "bad" | ""]> = {
