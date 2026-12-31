@@ -39,6 +39,10 @@ const MOST: usize = 32;
 const RELAY: &str = "wss://macik.com.tr/hubs/relay/v1";
 /// Another relay for a test copy that keeps to the loopback (`ws://127.0.0.1:port/path`); nowhere else looked at.
 const TEST_RELAY: &str = "TRANSFERTCP_TEST_RELAY";
+/// And another board (`http://127.0.0.1:port`): the real one takes only so many notes a day, and those are the user's.
+const TEST_BOARD: &str = "TRANSFERTCP_TEST_BOARD";
+/// For the same test copy: once this file is there, a direct way opens.
+const TEST_DIRECT: &str = "TRANSFERTCP_TEST_DIRECT";
 
 /// Where the two sides find each other. Tests use a board in memory.
 #[derive(Clone)]
@@ -48,16 +52,24 @@ pub struct Places {
     pub relay: String,
     pub locals: fn() -> Vec<(Ipv4Addr, u8)>,
     pub host: Ipv4Addr,
+    /// When a pair on the server looks for a direct way, and how long that has to hold.
+    pub again: &'static [Duration],
+    pub held: Duration,
 }
 
 impl Places {
-    /// `host`: a test copy that keeps to the loopback looks for others only there (over the real board).
+    /// `host`: a test copy that keeps to the loopback looks for others only there.
     pub fn from_host(host: Ipv4Addr) -> Self {
         if host.is_loopback() {
             let relay = std::env::var(TEST_RELAY).ok().filter(|r| r.starts_with("ws://127.0.0.1:")).unwrap_or_default();
-            // with a relay to be tried there is no direct way
-            let locals: fn() -> Vec<(Ipv4Addr, u8)> = if relay.is_empty() { || vec![(Ipv4Addr::LOCALHOST, 8)] } else { Vec::new };
-            return Self { stun: Vec::new(), relay, locals, host, ..Self::default() };
+            let board = match std::env::var(TEST_BOARD) {
+                Ok(b) if b.starts_with("http://127.0.0.1:") => Arc::new(Ntfy::new(&b, "TransferTCP")) as Arc<dyn Rendezvous>,
+                _ => Self::default().board,
+            };
+            // with a relay to be tried there is no direct way, until the trial opens one
+            let open = || vec![(Ipv4Addr::LOCALHOST, 8)];
+            let locals: fn() -> Vec<(Ipv4Addr, u8)> = if relay.is_empty() { open } else { || if std::env::var_os(TEST_DIRECT).is_some_and(|f| std::path::Path::new(&f).exists()) { vec![(Ipv4Addr::LOCALHOST, 8)] } else { Vec::new() } };
+            return Self { board, stun: Vec::new(), relay, locals, host, again: const { &[Duration::from_secs(3)] }, held: Duration::from_secs(5), ..Self::default() };
         }
         Self::default()
     }
@@ -71,6 +83,8 @@ impl Default for Places {
             relay: RELAY.into(),
             locals: || tt_win::netif::interfaces().iter().filter(|i| !i.loopback).map(|i| (i.ip, i.prefix)).collect(),
             host: Ipv4Addr::UNSPECIFIED,
+            again: link::AGAIN,
+            held: link::HELD,
         }
     }
 }
@@ -89,6 +103,10 @@ struct Stored {
     /// Protected with the Windows account, hex.
     secret: String,
     since: String,
+    /// The user's own computer as well: the key of the way over the server goes there and may come from there. It says
+    /// nothing about files; that is in the trust list.
+    #[serde(default)]
+    own: bool,
 }
 
 struct Kept {
@@ -99,6 +117,8 @@ struct Kept {
     turn: u64,
     /// Paired a moment ago, and never connected yet: the user is told when that does not work.
     new: bool,
+    /// `stored.own`, where the link sees it.
+    mine: Arc<AtomicBool>,
 }
 
 struct Pairing {
@@ -118,6 +138,8 @@ pub struct Remote {
     env: Env,
     file: PathBuf,
     relay_file: PathBuf,
+    /// One change of the relay's key at a time: the user may write one while another comes in.
+    key_change: Mutex<()>,
     /// Begins with the first pair or code: who does not use this has no threads of it.
     rt: Mutex<Option<Runtime>>,
     kept: Mutex<Vec<Kept>>,
@@ -135,6 +157,7 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
 fn trouble_key(t: Trouble) -> &'static str {
     match t {
         Trouble::Board => "remote_board",
+        Trouble::Full => "remote_today",
         Trouble::Nobody => "remote_nobody",
         Trouble::Udp => "remote_udp",
         Trouble::OneWay => "remote_oneway",
@@ -190,15 +213,18 @@ impl Remote {
         };
         let relay = Arc::new(Server::new(&places.relay, "TransferTCP"));
         let relay_file = shared.paths.data.join("remote_relay.json");
-        if let Some(word) = load_word(&relay_file) {
-            relay.set_word(&word);
+        match load_word(&relay_file) {
+            KeyFile::Key(word) => relay.set_word(&word),
+            KeyFile::Missing => {}
+            // what the user took away does not come back by itself, and an unreadable one may be readable tomorrow
+            KeyFile::Removed | KeyFile::Unreadable => relay.set_shut(true),
         }
-        let env = Env { board: places.board, stun: places.stun, relay, udp: tt_win::sockets::udp_exclusive, locals: places.locals, host: places.host, papers, budget: Arc::default() };
+        let env = Env { board: places.board, stun: places.stun, relay, udp: tt_win::sockets::udp_exclusive, locals: places.locals, host: places.host, papers, budget: Arc::default(), again: places.again, held: places.held };
         let file = shared.paths.data.join("remote_devices.json");
         let list = load(&file);
         let unread = AtomicBool::new(list.is_none());
         let kept = list.unwrap_or_default().into_iter().map(fresh).collect();
-        Arc::new(Self { shared, discovery, env, file, relay_file, rt: Mutex::default(), kept: Mutex::new(kept), unread, pairing: Mutex::default(), turns: Default::default(), port: Arc::default() })
+        Arc::new(Self { shared, discovery, env, file, relay_file, key_change: Mutex::default(), rt: Mutex::default(), kept: Mutex::new(kept), unread, pairing: Mutex::default(), turns: Default::default(), port: Arc::default() })
     }
 
     fn runtime(&self) -> std::io::Result<Handle> {
@@ -240,7 +266,11 @@ impl Remote {
         k.turn = turn;
         k.state = State::Waiting;
         let port = if k.stored.port == 0 { DOOR } else { k.stored.port };
-        let pair = Pair { secret: Secret(secret), side: k.stored.side, own: k.stored.address, port };
+        let (me, id) = (Arc::downgrade(self), fingerprint.to_string());
+        let gift = Arc::new(move |key: String| if let Some(me) = me.upgrade() {
+            me.key_came(&id, turn, &key);
+        });
+        let pair = Pair { secret: Secret(secret), side: k.stored.side, own: k.stored.address, port, mine: k.mine.clone(), gift };
         let (me, id) = (Arc::downgrade(self), fingerprint.to_string());
         let old = k.link.replace(Link::start(&rt, self.env.clone(), pair, self.port.clone(), move |state| {
             if let Some(me) = me.upgrade() {
@@ -364,32 +394,100 @@ impl Remote {
         }
     }
 
-    /// The key of the way over the server, protected with the Windows account; empty: it is forgotten. Whoever is not
-    /// connected directly begins anew with it.
+    /// The key of the way over the server, protected with the Windows account; empty: it is forgotten, and none comes from
+    /// another computer any more. Whoever is not connected directly begins anew with it; the others of the user's computers
+    /// get it through the tunnel.
     pub fn relay_key(self: &Arc<Self>, key: &str) -> Result<(), &'static str> {
-        let key = key.trim();
-        if key.is_empty() {
-            match std::fs::remove_file(&self.relay_file) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err("remote_save"),
-                _ => {}
-            }
-        } else {
-            if !is_word(key) {
-                return Err("relay_key");
-            }
-            let safe = tt_win::dpapi::protect(key.as_bytes()).ok_or("remote_save")?;
-            write_json(&self.relay_file, &json!({ "key": hex(&safe) })).map_err(|_| "remote_save")?;
-        }
-        self.env.relay.set_word(key);
+        self.keep_key(key.trim(), true)?;
         if self.shared.settings().remote {
             let direct = |k: &Kept| matches!(k.state, State::Up { road: Road::Near | Road::Direct, .. });
-            let others: Vec<String> = lock(&self.kept).iter().filter(|k| !direct(k)).map(|k| k.stored.fingerprint.clone()).collect();
+            let others: Vec<String> = {
+                let kept = lock(&self.kept);
+                for link in kept.iter().filter(|k| direct(k)).filter_map(|k| k.link.as_ref()) {
+                    link.news();
+                }
+                kept.iter().filter(|k| !direct(k)).map(|k| k.stored.fingerprint.clone()).collect()
+            };
             for fingerprint in others {
                 self.connect(&fingerprint);
             }
         }
         (self.shared.events)(Event::Remote);
         Ok(())
+    }
+
+    /// `by_user`: written here, so it counts in any case; otherwise only while one is wanted. False: it was not.
+    fn keep_key(&self, key: &str, by_user: bool) -> Result<bool, &'static str> {
+        let _one = lock(&self.key_change);
+        if !by_user && (!self.env.relay.wants() || self.env.relay.has_refused(key)) {
+            return Ok(false);
+        }
+        let words = if key.is_empty() {
+            json!({ "removed": true })
+        } else {
+            if !is_word(key) {
+                return Err("relay_key");
+            }
+            json!({ "key": hex(&tt_win::dpapi::protect(key.as_bytes()).ok_or("remote_save")?) })
+        };
+        write_json(&self.relay_file, &words).map_err(|_| "remote_save")?;
+        self.env.relay.set_word(key);
+        self.env.relay.set_shut(key.is_empty());
+        Ok(true)
+    }
+
+    /// The key came from another computer of the user's (`link-kit` has asked for it only when there is none here, or the
+    /// server refused ours). The link it came over goes on with it by itself.
+    fn key_came(&self, fingerprint: &str, turn: u64, key: &str) {
+        let name = {
+            let kept = lock(&self.kept);
+            let Some(k) = kept.iter().find(|k| k.stored.fingerprint == fingerprint && k.turn == turn && k.stored.own) else { return };
+            match self.keep_key(key, false) {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(e) => {
+                    log::warn!("remote: the key from {} was not kept: {e}", k.stored.name);
+                    return;
+                }
+            }
+            log::info!("remote: the key of the way over the server came from {}", k.stored.name);
+            for other in kept.iter().filter(|k| k.stored.fingerprint != fingerprint) {
+                if let Some(link) = &other.link {
+                    // on to the next one, if that is the user's as well; whoever could not be reached is tried again
+                    if matches!(other.state, State::Up { .. }) { link.news() } else { link.kick() }
+                }
+            }
+            k.stored.name.clone()
+        };
+        (self.shared.events)(Event::RelayKey(name));
+        (self.shared.events)(Event::Remote);
+    }
+
+    /// Whoever took the key away here and now says that the other computer is his own wants that one's key.
+    fn key_welcome(&self) {
+        let _one = lock(&self.key_change);
+        if matches!(load_word(&self.relay_file), KeyFile::Removed) && std::fs::remove_file(&self.relay_file).is_ok() {
+            self.env.relay.set_shut(false);
+        }
+    }
+
+    /// The device is the user's own computer, or it is not: whether it shares the key of the way over the server.
+    pub fn set_own(&self, fingerprint: &str, own: bool) -> bool {
+        if own {
+            self.key_welcome();
+        }
+        {
+            let mut kept = lock(&self.kept);
+            let Some(k) = kept.iter_mut().find(|k| k.stored.fingerprint == fingerprint) else { return false };
+            k.stored.own = own;
+            k.mine.store(own, Ordering::SeqCst);
+            if let Some(link) = k.link.as_ref().filter(|_| own) {
+                if matches!(k.state, State::Up { .. }) { link.news() } else { link.kick() }
+            }
+            self.save(&kept);
+        }
+        (self.shared.events)(Event::Remote);
+        true
     }
 
     /// The pair ends here; the other side can no longer reach us. What the trust list says about the device stays.
@@ -413,7 +511,7 @@ impl Remote {
     fn words(&self, own: bool) -> Value {
         let me = self.shared.me();
         let mut words = json!({ "fingerprint": me.fingerprint, "name": me.device_name, "hostname": me.hostname });
-        if let Some(key) = own.then(|| load_word(&self.relay_file)).flatten() {
+        if let Some(key) = own.then(|| self.env.relay.good_word()).flatten() {
             words["relayKey"] = key.into();
         }
         words
@@ -543,6 +641,7 @@ impl Remote {
             side: met.side,
             secret: hex(&secret),
             since: Utc::now().to_rfc3339(),
+            own,
         };
         self.discovery.put_remote(device_of(&stored, false));
         let new = Kept { new: true, ..fresh(stored) };
@@ -558,10 +657,13 @@ impl Remote {
         if let (Some(old), Some(rt)) = (old, &*lock(&self.rt)) {
             rt.spawn(old.stop());
         }
+        if own {
+            self.key_welcome();
+        }
         // Only from a computer the user calls his own, and never over one that is here (it may only be unreadable now).
         if own
             && let Some(key) = who.relay
-            && !self.relay_file.exists()
+            && matches!(load_word(&self.relay_file), KeyFile::Missing)
             && let Err(e) = self.relay_key(&key)
         {
             log::warn!("remote: the other computer's key was not kept: {e}");
@@ -592,7 +694,7 @@ impl Remote {
             };
             json!({
                 "fingerprint": k.stored.fingerprint, "name": k.stored.name, "key": device_of(&k.stored, false).key(), "since": k.stored.since,
-                "state": state, "road": road, "delay": delay, "trouble": trouble,
+                "state": state, "road": road, "delay": delay, "trouble": trouble, "own": k.stored.own,
             })
         }).collect();
         let pairing = lock(&self.pairing).as_ref().map(|p| json!({
@@ -615,7 +717,8 @@ impl Drop for Remote {
 }
 
 fn fresh(stored: Stored) -> Kept {
-    Kept { stored, link: None, state: State::Waiting, turn: 0, new: false }
+    let mine = Arc::new(AtomicBool::new(stored.own));
+    Kept { stored, link: None, state: State::Waiting, turn: 0, new: false, mine }
 }
 
 /// Where a paired device's door is while its tunnel stands (for the command line: the running program holds the tunnel).
@@ -632,15 +735,30 @@ fn device_of(s: &Stored, online: bool) -> Device {
     Device { ip: s.address.to_string(), port, name: s.name.clone(), hostname: s.hostname.clone(), fingerprint: Some(s.fingerprint.clone()), online, manual: false }
 }
 
-/// The relay's key; none when there is none or this account cannot read it.
-fn load_word(file: &std::path::Path) -> Option<String> {
-    let v: Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
-    let safe = unhex(v.get("key")?.as_str()?)?;
-    let word = tt_win::dpapi::unprotect(&safe).and_then(|w| String::from_utf8(w).ok());
-    if word.is_none() {
-        log::warn!("remote: the relay's key cannot be read by this account");
+/// What is in the file of the relay's key.
+enum KeyFile {
+    Missing,
+    /// The user took it away on this computer.
+    Removed,
+    Key(String),
+    /// Damaged, held by another program, or protected by another Windows account.
+    Unreadable,
+}
+
+fn load_word(file: &std::path::Path) -> KeyFile {
+    let bytes = match std::fs::read(file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return KeyFile::Missing,
+        read => read.unwrap_or_default(),
+    };
+    let v: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+    if v["removed"] == true {
+        return KeyFile::Removed;
     }
-    word
+    let word = v["key"].as_str().and_then(unhex).and_then(|safe| tt_win::dpapi::unprotect(&safe)).and_then(|w| String::from_utf8(w).ok());
+    word.map_or_else(|| {
+        log::warn!("remote: the relay's key cannot be read by this account");
+        KeyFile::Unreadable
+    }, KeyFile::Key)
 }
 
 /// `None`: the file is there, but another program holds it.

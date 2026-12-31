@@ -101,14 +101,16 @@ shortness gives nobody a chance. After that the device stands in the list on bot
 files, folders, texts, folder sync.
 
 - With **The other computer is mine too**, its files are taken without asking (for a computer nobody sits at). With it on at
-  both computers, your key for the way over the server goes along by itself.
+  both computers, the two also share the key of the way over the server: written on one, it goes to the other by itself, sealed.
+  You can switch that on and off for each device later (Settings → Security, "Mine").
 - The two programs find each other through sealed notes on the public server [ntfy.sh](https://ntfy.sh). No file and no name goes
   there; it sees a topic with a random name, short encrypted notes and, like every website, the address that connects. To learn its
   own outside address, each program also asks public STUN servers.
 - The connection is opened straight through both routers (UDP). Some company and school networks do not allow that; the window
   then says so, and what can be done. For such networks there is a way over the author's own server, for computers that have its key
   only (Settings → Security). The tunnel is the same: encrypted from one computer to the other, the server passes sealed packets on
-  and keeps nothing. Without a key the program never contacts it.
+  and keeps nothing. While two computers are connected that way, they quietly try for a direct connection from time to time and
+  change over to it when there is one; a transfer under way ends on the way it began. Without a key the program never contacts it.
 - Settings → Security lists the paired devices; end a pair there, or switch all of them off with one switch. The program of somebody
   who never pairs a device connects to none of these servers.
 

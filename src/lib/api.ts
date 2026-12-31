@@ -73,6 +73,8 @@ export interface RemoteDevice {
   delay: number | null;
   /** Why it failed: a key of the dictionary. */
   trouble: string | null;
+  /** The user's own computer as well: the two share the key of the way over the server. */
+  own: boolean;
 }
 
 export interface RemoteView {

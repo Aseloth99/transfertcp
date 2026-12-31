@@ -228,7 +228,7 @@ impl Desk<'_> {
         let text = serde_json::to_string(m).map_err(|_| Trouble::Board)?;
         publish(&self.env.board, &self.at.topic, &text).await.map_err(|e| {
             log::info!("link: the board took no note: {e}");
-            Trouble::Board
+            Trouble::of_board(&e)
         })
     }
 }
@@ -289,7 +289,9 @@ async fn shown(env: &Env, code: &str, words: &serde_json::Value, step: &(dyn Fn(
                     talks.pop_front();
                 }
                 // (a note that did not get out is the other side's to miss: it asks again)
-                _ = desk.say(&a).await;
+                if desk.say(&a).await == Err(Trouble::Full) {
+                    return Err(Trouble::Full);
+                }
             }
             Kind::Prove => {
                 // one try for every answer of ours: it is over with this

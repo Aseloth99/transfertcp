@@ -286,6 +286,10 @@ fn take_bytes(shared: &Shared, wire: &mut Wire, job: &Arc<Job>, info: &FileInfo,
         if writer.has_failed() {
             return Ok(()); // `finish` says why
         }
+        // (the wire looks at this only while it waits, and bytes that keep coming leave nothing to wait for)
+        if shared.is_closing() {
+            return Err(lost(WireError::Stopped, got, size));
+        }
         if told_pause && !job.wants_pause() {
             told_pause = false;
             wire.send(&control(MessageType::Resume, id)).map_err(|e| lost(e, got, size))?;

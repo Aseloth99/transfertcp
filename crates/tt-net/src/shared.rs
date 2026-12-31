@@ -117,6 +117,8 @@ pub enum Event {
     Paired(String),
     /// It was paired, but the two cannot connect at the moment (its card says why).
     Unreached(String),
+    /// The key of the way over the server came from this computer of the user's.
+    RelayKey(String),
 }
 
 /// Returns true when the event reached somebody (a text must be shown before it is confirmed).

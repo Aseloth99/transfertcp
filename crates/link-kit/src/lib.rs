@@ -7,7 +7,8 @@
 //! 4. `relay`: when a network lets no UDP out, the same packets through a server on port 443. It sees only cipher text.
 //! 5. `tunnel`: QUIC over whichever way there is; both sides prove that they know the secret. It carries plain TCP
 //!    connections: a door on the loopback here, the program's own port over there.
-//! 6. `link`: keeps all this up for one pair, for as long as the program runs.
+//! 6. `link`: keeps all this up for one pair, for as long as the program runs. `ways`: from the server to a direct way as
+//!    soon as there is one, without cutting anything off.
 
 mod cpace;
 pub mod keys;
@@ -19,6 +20,7 @@ pub mod relay;
 pub mod rendezvous;
 pub mod stun;
 pub mod tunnel;
+mod ways;
 
 pub use rustls::pki_types;
 

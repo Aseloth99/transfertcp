@@ -246,6 +246,9 @@
                 <small class={line.tone}>{tr(line.key)}{line.delay ? ` · ${trf("remoteDelay", { ms: line.delay })}` : ""}</small>
                 {#if line.tip}<small class="why">{tr(line.tip)}</small>{/if}
               </div>
+              <label class="auto" {@attach tip(() => tr("remoteOwnTip"))}>{tr("remoteOwnShort")}
+                <button type="button" class={["switch", { on: d.own }]} role="switch" aria-checked={d.own} aria-label={tr("remoteOwn")} onclick={() => store.run("remote_own", { fingerprint: d.fingerprint, on: !d.own })}><i></i></button>
+              </label>
               {#if st.remote && d.state !== "up"}
                 <button class="icon-btn quiet" {@attach tip(() => tr("remoteRetry"))} aria-label={tr("remoteRetry")} onclick={() => store.run("remote_retry", { fingerprint: d.fingerprint })}><Icon name="refresh" size={14} /></button>
               {/if}

@@ -6,10 +6,12 @@ use base64::Engine as _;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore};
+use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf, WriteHalf};
@@ -37,6 +39,10 @@ pub struct Server {
     word: std::sync::Mutex<String>,
     /// When the server said that it does not know the word.
     wrong: std::sync::Mutex<Option<std::time::Instant>>,
+    /// Every word it did not know while we ran: such a one is not taken from another computer.
+    refused: std::sync::Mutex<HashSet<String>>,
+    /// The user took the word away: none comes back by itself.
+    shut: AtomicBool,
 }
 
 /// A word the server does not know is not shown to it again for this long: it shuts out whoever tries many.
@@ -49,7 +55,7 @@ pub fn is_word(word: &str) -> bool {
 
 impl Server {
     pub fn new(url: &str, agent: &'static str) -> Self {
-        Self { url: url.into(), agent, word: Default::default(), wrong: Default::default() }
+        Self { url: url.into(), agent, word: Default::default(), wrong: Default::default(), refused: Default::default(), shut: Default::default() }
     }
 
     /// Anything that is no word closes the way over the server.
@@ -60,6 +66,37 @@ impl Server {
 
     fn set_wrong(&self, at: Option<std::time::Instant>) {
         *self.wrong.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = at;
+    }
+
+    /// Whether a word may come from another computer of the user's.
+    pub fn set_shut(&self, shut: bool) {
+        self.shut.store(shut, Ordering::SeqCst);
+    }
+
+    /// What it said to `word`. The answer may be late, and another word here by now.
+    pub(crate) fn answered(&self, word: &str, known: bool) {
+        let mut refused = self.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if known { refused.remove(word) } else { refused.insert(word.into()) };
+        drop(refused);
+        if self.word() == word {
+            self.set_wrong((!known).then(std::time::Instant::now));
+        }
+    }
+
+    /// The server did not know this one.
+    pub fn has_refused(&self, word: &str) -> bool {
+        self.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(word)
+    }
+
+    /// The word, to be handed on. One the server has refused is of no use to anybody.
+    pub fn good_word(&self) -> Option<String> {
+        let word = self.word();
+        (!self.url.is_empty() && !word.is_empty() && !self.has_refused(&word)).then_some(word)
+    }
+
+    /// We have none, or the server refused ours; and the user has not taken it away here.
+    pub fn wants(&self) -> bool {
+        !self.url.is_empty() && !self.shut.load(Ordering::SeqCst) && self.good_word().is_none()
     }
 
     fn known_wrong(&self) -> bool {
@@ -217,7 +254,7 @@ fn parts(url: &str) -> io::Result<(bool, String, u16, String)> {
     Ok((secure, name.into(), port, format!("/{path}")))
 }
 
-async fn dial(url: &str, server: &Server, crypto: Arc<CryptoProvider>) -> io::Result<BufReader<Line>> {
+async fn dial(url: &str, server: &Server, word: &str, crypto: Arc<CryptoProvider>) -> io::Result<BufReader<Line>> {
     let (secure, host, port, path) = parts(url)?;
     let tcp = TcpStream::connect((host.as_str(), port)).await?;
     tcp.set_nodelay(true)?;
@@ -232,7 +269,7 @@ async fn dial(url: &str, server: &Server, crypto: Arc<CryptoProvider>) -> io::Re
     };
     let mut line = BufReader::with_capacity(2 * MOST, Line { tcp, tls });
     let key = base64::engine::general_purpose::STANDARD.encode(random::<16>());
-    let ask = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: {}\r\nAuthorization: Bearer {}\r\n\r\n", server.agent, server.word());
+    let ask = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: {}\r\nAuthorization: Bearer {word}\r\n\r\n", server.agent);
     line.write_all(ask.as_bytes()).await?;
     line.flush().await?;
     let mut head = Vec::new();
@@ -346,11 +383,13 @@ pub async fn enter(server: &Server, room: &str, side: Side, quic: SocketAddr, cr
     if server.known_wrong() {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, Refused(401)));
     }
-    let line = timeout(Duration::from_secs(12), dial(&url, server, crypto)).await?.inspect_err(|e| {
+    let word = server.word();
+    let line = timeout(Duration::from_secs(12), dial(&url, server, &word, crypto)).await?.inspect_err(|e| {
         if Refused::of(e) == Some(401) {
-            server.set_wrong(Some(std::time::Instant::now()));
+            server.answered(&word, false);
         }
     })?;
+    server.answered(&word, true);
     let (mut from, to) = tokio::io::split(line);
     let to = Arc::new(Mutex::new(to));
     let here = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?);
@@ -553,7 +592,10 @@ mod tests {
         assert!(s.ready());
         s.set_word("akt_line\r\nHost: other");
         assert!(!s.ready(), "what is no word closes the way");
-        assert!(!Server::default().ready());
+        assert!(s.wants());
+        s.set_shut(true);
+        assert!(!s.wants(), "the user took it away");
+        assert!(!Server::default().ready() && !Server::default().wants());
     }
 
     /// A server that says everything in one breath and nothing more until it is asked: what was written before the handshake
@@ -617,8 +659,14 @@ mod tests {
             assert!(server.known_wrong());
             let nowhere = Server { url: "ws://127.0.0.1:9/relay".into(), ..server };
             assert_eq!(Refused::of(&enter(&nowhere, "room", Side::A, quic, crate::testing::papers().crypto).await.err().unwrap()), Some(401));
+            // nobody else gets it either, and a better one is welcome
+            assert!(nowhere.good_word().is_none() && nowhere.wants() && nowhere.has_refused("akt_another-one"));
             nowhere.set_word(testing::WORD);
-            assert!(!nowhere.known_wrong());
+            assert!(!nowhere.known_wrong() && !nowhere.wants());
+            // a late answer to the old one says nothing about the new one
+            nowhere.answered("akt_another-one", false);
+            assert!(!nowhere.known_wrong() && nowhere.good_word().is_some());
+            assert_eq!(nowhere.good_word().as_deref(), Some(testing::WORD));
             let nobody = testing::guest_of("ws://127.0.0.1:9/relay");
             let e = enter(&nobody, "room", Side::A, quic, crate::testing::papers().crypto).await.err().unwrap();
             assert_eq!(Refused::of(&e), None);

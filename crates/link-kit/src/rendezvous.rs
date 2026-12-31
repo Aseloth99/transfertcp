@@ -76,16 +76,21 @@ fn next_line(from: &mut impl BufRead) -> io::Result<Option<String>> {
     Ok(Some(String::from_utf8_lossy(&line).trim_end().to_string()))
 }
 
+/// 429: it takes only so many notes a day from one network (250 of ours and of everybody else behind the same address).
+fn refused(status: u16) -> io::Error {
+    if status == 429 { io::Error::new(io::ErrorKind::QuotaExceeded, "HTTP 429") } else { other(format!("HTTP {status}")) }
+}
+
 impl Rendezvous for Ntfy {
     fn publish(&self, topic: &str, note: &str) -> io::Result<()> {
         let r = self.agent.post(format!("{}/{topic}", self.base)).send(note).map_err(other)?;
-        if r.status().is_success() { Ok(()) } else { Err(other(format!("HTTP {}", r.status().as_u16()))) }
+        if r.status().is_success() { Ok(()) } else { Err(refused(r.status().as_u16())) }
     }
 
     fn listen(&self, topic: &str, on: &mut dyn FnMut(Heard) -> bool) -> io::Result<()> {
         let mut r = self.agent.get(format!("{}/{topic}/json?since={}s", self.base, PAST.as_secs())).call().map_err(other)?;
         if r.status().as_u16() != 200 {
-            return Err(other(format!("HTTP {}", r.status().as_u16())));
+            return Err(refused(r.status().as_u16()));
         }
         // the board's clock counts, not ours: a laptop's may be wrong
         let mut now = 0;
@@ -163,9 +168,87 @@ impl Rendezvous for Board {
     }
 }
 
+/// The board as ntfy speaks, on this computer: trials must not use up the real one's notes, which are the user's.
+#[cfg(any(test, feature = "testing"))]
+pub mod testing {
+    use super::*;
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+
+    /// Its address. It runs until the process ends and takes `most` notes.
+    pub fn serve(most: usize) -> String {
+        let door = TcpListener::bind("127.0.0.1:0").expect("a port");
+        let at = format!("http://{}", door.local_addr().expect("its address"));
+        std::thread::spawn(move || {
+            let board = Board::default();
+            for guest in door.incoming().flatten() {
+                let board = board.clone();
+                std::thread::spawn(move || talk(guest, &board, most));
+            }
+        });
+        at
+    }
+
+    fn talk(guest: TcpStream, board: &Board, most: usize) -> io::Result<()> {
+        let mut out = guest.try_clone()?;
+        let mut from = io::BufReader::new(guest);
+        while let Some(first) = next_line(&mut from)?.filter(|l| !l.is_empty()) {
+            let mut length = 0;
+            while let Some(line) = next_line(&mut from)?.filter(|l| !l.is_empty()) {
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut note = vec![0; length];
+            from.read_exact(&mut note)?;
+            let topic = first.split(['/', ' ', '?']).nth(2).unwrap_or("").to_string();
+            if first.starts_with("POST") {
+                let full = board.published.load(Ordering::SeqCst) >= most;
+                if !full {
+                    board.publish(&topic, &String::from_utf8_lossy(&note))?;
+                }
+                write!(out, "HTTP/1.1 {}\r\nContent-Length: 2\r\n\r\n{{}}", if full { "429 Too Many Requests" } else { "200 OK" })?;
+                continue;
+            }
+            write!(out, "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n")?;
+            let mut spoke = Instant::now();
+            return board.listen(&topic, &mut |h| {
+                let now = 1_800_000_000;
+                let (event, at, note) = match h {
+                    Heard::Open => ("open", now, String::new()),
+                    Heard::Note(note, age) => ("message", now - age.as_secs(), note),
+                    Heard::Alive if spoke.elapsed() < Duration::from_secs(5) => return true,
+                    Heard::Alive => ("keepalive", now, String::new()),
+                };
+                spoke = Instant::now();
+                writeln!(out, "{}", serde_json::json!({ "time": at, "event": event, "message": note })).is_ok()
+            });
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_board_that_is_full_for_today_says_so() {
+        let ntfy = Ntfy::new(&testing::serve(2), "test");
+        ntfy.publish("one", "a").unwrap();
+        ntfy.publish("one", "b \"ö\"").unwrap();
+        assert_eq!(ntfy.publish("one", "c").unwrap_err().kind(), io::ErrorKind::QuotaExceeded);
+        let mut seen = Vec::new();
+        ntfy.listen("one", &mut |h| {
+            if let Heard::Note(n, age) = h {
+                assert!(age < Duration::from_secs(5));
+                seen.push(n);
+            }
+            seen.len() < 2
+        }).unwrap();
+        assert_eq!(seen, ["a", "b \"ö\""]);
+        assert_ne!(Ntfy::new("http://127.0.0.1:9", "test").publish("one", "a").unwrap_err().kind(), io::ErrorKind::QuotaExceeded);
+    }
 
     #[test]
     fn lines_of_the_board() {

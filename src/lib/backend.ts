@@ -37,6 +37,7 @@ export const COMMANDS = [
   "remote_cancel",
   "remote_retry",
   "remote_relay_key",
+  "remote_own",
   "remote_remove",
   "star_device",
   "rename_device",

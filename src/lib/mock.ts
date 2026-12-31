@@ -170,7 +170,7 @@ function remote(q: URLSearchParams, tr: boolean, now: number): RemoteView {
   const state = ({ relay: "up", away: "waiting" } as Record<string, RemoteDevice["state"]>)[kind] ?? (kind as RemoteDevice["state"]);
   return {
     on: kind !== "off", pairing: null, relayKey: kind === "relay",
-    devices: q.get("empty") === "1" ? [] : [{ fingerprint: "d", key: "127.77.12.40:38619", name: tr ? "Okul Dizüstü" : "School Laptop", since: new Date(now - 9 * 86_400_000).toISOString(), state, road: state === "up" ? (kind === "relay" ? "relay" : "direct") : null, delay: state === "up" ? 24 : null, trouble: state === "failed" ? "remote_udp" : null }],
+    devices: q.get("empty") === "1" ? [] : [{ fingerprint: "d", key: "127.77.12.40:38619", name: tr ? "Okul Dizüstü" : "School Laptop", since: new Date(now - 9 * 86_400_000).toISOString(), state, road: state === "up" ? (kind === "relay" ? "relay" : "direct") : null, delay: state === "up" ? 24 : null, trouble: state === "failed" ? "remote_udp" : null, own: true }],
   };
 }
 
@@ -282,6 +282,12 @@ export function createMock(query: string): Backend {
       setTimeout(() => ((app.remote.pairing = { code: "", secondsLeft: 40, state: "failed", error: "remote_nobody" }), send()), 1800);
     },
     remote_cancel: () => void ((app.remote.pairing = null), send()),
+    remote_own: (a) => {
+      const d = app.remote.devices.find((x) => x.fingerprint === a.fingerprint);
+      if (d) d.own = a.on as boolean;
+      send();
+      return true;
+    },
     remote_remove: (a) => {
       app.remote.devices = app.remote.devices.filter((d) => d.fingerprint !== a.fingerprint);
       send();

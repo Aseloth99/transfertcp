@@ -31,11 +31,13 @@ struct Program {
     questions: Arc<AtomicUsize>,
     paired: Arc<Mutex<Vec<String>>>,
     unreached: Arc<Mutex<Vec<String>>>,
+    /// From whom the key of the way over the server came.
+    came: Arc<Mutex<Vec<String>>>,
     dir: PathBuf,
 }
 
 fn program(dir: &Path, name: &str, udp: u16, board: &Board, edit: impl FnOnce(&mut Settings)) -> Program {
-    let places = Places { board: Arc::new(board.clone()), stun: Vec::new(), relay: String::new(), locals: || vec![(Ipv4Addr::LOCALHOST, 8)], host: Ipv4Addr::LOCALHOST };
+    let places = Places { board: Arc::new(board.clone()), stun: Vec::new(), relay: String::new(), locals: || vec![(Ipv4Addr::LOCALHOST, 8)], host: Ipv4Addr::LOCALHOST, again: &[], held: Duration::from_secs(3) };
     program_at(dir, name, udp, edit, places)
 }
 
@@ -52,8 +54,8 @@ fn program_at(dir: &Path, name: &str, udp: u16, edit: impl FnOnce(&mut Settings)
     settings.port = 0;
     edit(&mut settings);
     let (questions, paired) = (Arc::<AtomicUsize>::default(), Arc::<Mutex<Vec<String>>>::default());
-    let unreached = Arc::<Mutex<Vec<String>>>::default();
-    let (q, p, u) = (questions.clone(), paired.clone(), unreached.clone());
+    let (unreached, came) = (Arc::<Mutex<Vec<String>>>::default(), Arc::<Mutex<Vec<String>>>::default());
+    let (q, p, u, c) = (questions.clone(), paired.clone(), unreached.clone(), came.clone());
     let events = move |event| {
         match event {
             Event::Question(question) => {
@@ -62,13 +64,14 @@ fn program_at(dir: &Path, name: &str, udp: u16, edit: impl FnOnce(&mut Settings)
             }
             Event::Paired(name) => p.lock().unwrap().push(name),
             Event::Unreached(name) => u.lock().unwrap().push(name),
+            Event::RelayKey(name) => c.lock().unwrap().push(name),
             _ => {}
         }
         true
     };
     let engine = Engine::with_places(paths, settings, Arc::new(events), places).unwrap();
     engine.start(Duration::ZERO).unwrap();
-    Program { engine, questions, paired, unreached, dir: dir.into() }
+    Program { engine, questions, paired, unreached, came, dir: dir.into() }
 }
 
 fn folder(name: &str) -> PathBuf {
@@ -319,7 +322,7 @@ fn over_the_server_with_its_key_on_both_sides() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (relay, board, dir) = (rt.block_on(serve()), Board::default(), folder("relay"));
     // no address to try: as if every packet was held back
-    let far = |name: &str, udp: u16| program_at(&dir.join(name), name, udp, |_| {}, Places { board: Arc::new(board.clone()), stun: Vec::new(), relay: relay.clone(), locals: Vec::new, host: Ipv4Addr::LOCALHOST });
+    let far = |name: &str, udp: u16| program_at(&dir.join(name), name, udp, |_| {}, Places { board: Arc::new(board.clone()), stun: Vec::new(), relay: relay.clone(), locals: Vec::new, host: Ipv4Addr::LOCALHOST, again: &[], held: Duration::from_secs(3) });
     let (a, b) = (far("ra", 47941), far("rb", 47942));
     let key = |p: &Program, key: &str| as_the_window(&p.engine, { let key = key.to_string(); move |e| e.remote.relay_key(&key) });
 
@@ -344,7 +347,8 @@ fn over_the_server_with_its_key_on_both_sides() {
     key(&b, "akt_not-the-right-one").unwrap();
     assert!(until(60, || trouble(&b, &a) == Some("relay_wrong".into())), "{}", b.engine.remote.view());
 
-    // paired once more as the user's own computer. The key somebody wrote there himself stays; without one ours goes along.
+    // Paired once more as the user's own computer. The key somebody wrote there himself stays for as long as the server
+    // takes it; this one it does not, so ours comes in its place.
     for p in [&a, &b] {
         p.paired.lock().unwrap().clear();
     }
@@ -354,7 +358,8 @@ fn over_the_server_with_its_key_on_both_sides() {
         assert!(until(10, || !p.paired.lock().unwrap().is_empty() && !q.paired.lock().unwrap().is_empty()), "{} {}", p.pairing(), q.pairing());
     };
     again(&a, &b, true);
-    assert!(until(60, || trouble(&b, &a) == Some("relay_wrong".into())), "{}", b.engine.remote.view());
+    assert!(until(40, || a.far().is_some() && b.far().is_some()), "{} {}", a.engine.remote.view(), b.engine.remote.view());
+    assert_eq!(b.came.lock().unwrap().drain(..).collect::<Vec<_>>(), ["ra"], "told once");
     key(&b, "").unwrap();
     // (nobody plants a key in a computer whose user does not call the other one his own)
     for own in [false, true] {
@@ -377,9 +382,104 @@ fn over_the_server_with_its_key_on_both_sides() {
 
     // without the key the way is closed at once, on both sides
     key(&b, "").unwrap();
-    assert!(!dir.join("rb/data/remote_relay.json").exists());
+    assert_eq!(serde_json::from_slice::<Value>(&fs::read(dir.join("rb/data/remote_relay.json")).unwrap()).unwrap(), serde_json::json!({ "removed": true }));
     assert!(until(90, || b.engine.remote.view()["devices"][0]["trouble"] == "relay_here"), "{}", b.engine.remote.view());
     assert!(a.far().is_none());
+    assert_eq!(b.engine.remote.view()["relayKey"], false, "what the user took away does not come back by itself");
+    // until he asks for it
+    let id = a.engine.shared.paths.fingerprint.clone();
+    assert!(as_the_window(&b.engine, move |e| e.remote.set_own(&id, true)));
+    assert!(until(60, || a.far().is_some() && b.far().is_some()), "{} {}", a.engine.remote.view(), b.engine.remote.view());
     a.engine.stop();
     b.engine.stop();
+}
+
+/// Paired first, the key comes later and is written on one computer only.
+#[test]
+fn a_key_written_on_one_computer_goes_to_the_users_others() {
+    use link_kit::relay::testing::{WORD, serve};
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (relay, board, dir) = (rt.block_on(serve()), Board::default(), folder("keys"));
+    let far = |name: &str, udp: u16| program_at(&dir.join(name), name, udp, |_| {}, Places { board: Arc::new(board.clone()), stun: Vec::new(), relay: relay.clone(), locals: Vec::new, host: Ipv4Addr::LOCALHOST, again: &[], held: Duration::from_secs(3) });
+    let (home, school, laptop, friend) = (far("ev", 47943), far("okul", 47944), far("dizustu", 47945), far("arkadas", 47946));
+    let join = |p: &Program, q: &Program, p_own: bool, q_own: bool| {
+        for x in [p, q] {
+            x.paired.lock().unwrap().clear();
+        }
+        let code = p.engine.remote.pair_show(p_own).unwrap();
+        q.engine.remote.pair_type(&code, q_own).unwrap();
+        assert!(until(15, || !p.paired.lock().unwrap().is_empty() && !q.paired.lock().unwrap().is_empty()), "{} {}", p.pairing(), q.pairing());
+    };
+    join(&home, &school, true, true);
+    // the laptop knows only the one at school
+    join(&school, &laptop, true, true);
+    // the friend says that this is his own computer; here nobody has said so
+    join(&home, &friend, false, true);
+    let has = |p: &Program| p.engine.remote.view()["relayKey"] == true;
+    assert!([&home, &school, &laptop, &friend].iter().all(|p| !has(p)));
+    as_the_window(&home.engine, |e| e.remote.relay_key(WORD)).unwrap();
+    assert!(until(60, || has(&school) && has(&laptop)), "{} {}", school.engine.remote.view(), laptop.engine.remote.view());
+    assert!(until(60, || laptop.far().is_some() && home.far().is_some()), "{} {}", home.engine.remote.view(), laptop.engine.remote.view());
+    assert_eq!((school.came.lock().unwrap().clone(), laptop.came.lock().unwrap().clone()), (vec!["ev".to_string()], vec!["okul".to_string()]));
+    let trouble = || friend.engine.remote.view()["devices"][0]["trouble"].clone();
+    assert!(until(60, || trouble() == "relay_here"), "{}", friend.engine.remote.view());
+    assert!(!has(&friend) && !dir.join("arkadas/data/remote_relay.json").exists());
+    // the user marks it later on: now it goes there too
+    let id = friend.engine.shared.paths.fingerprint.clone();
+    assert!(as_the_window(&home.engine, move |e| e.remote.set_own(&id, true)));
+    assert!(until(60, || has(&friend)), "{}", friend.engine.remote.view());
+    // it is kept like one that was written there, and is still there after a new start
+    let kept = fs::read_to_string(dir.join("okul/data/remote_relay.json")).unwrap();
+    assert!(!kept.contains("akt_"), "never in the open: {kept}");
+    school.engine.stop();
+    drop(school);
+    let school = far("okul", 47944);
+    assert!(has(&school));
+    assert_eq!(school.engine.remote.view()["devices"].as_array().unwrap().iter().map(|d| d["own"].clone()).collect::<Vec<_>>(), [true, true]);
+    for p in [home, school, laptop, friend] {
+        p.engine.stop();
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// A direct way opens while a file is on its way over the server: the file arrives whole, the next one goes the new way.
+#[test]
+fn a_file_survives_the_change_to_a_direct_way() {
+    use link_kit::relay::testing::{WORD, serve_at};
+    static OPEN: AtomicBool = AtomicBool::new(false);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    // 4 MB a second
+    let (relay, board, dir) = (rt.block_on(serve_at(4e6, Duration::ZERO)), Board::default(), folder("change"));
+    let far = |name: &str, udp: u16| program_at(&dir.join(name), name, udp, |_| {}, Places {
+        board: Arc::new(board.clone()), stun: Vec::new(), relay: relay.clone(), host: Ipv4Addr::LOCALHOST, again: const { &[Duration::from_secs(1)] }, held: Duration::from_secs(3),
+        locals: || if OPEN.load(Ordering::SeqCst) { vec![(Ipv4Addr::LOCALHOST, 8)] } else { vec![] },
+    });
+    let (a, b) = (far("ca", 47947), far("cb", 47948));
+    as_the_window(&a.engine, |e| e.remote.relay_key(WORD)).unwrap();
+    pair(&a, &b, true, true);
+    let road = |p: &Program| p.engine.remote.view()["devices"][0]["road"].clone();
+    assert_eq!((road(&a), road(&b)), ("relay".into(), "relay".into()));
+    let sent = dir.join("film.bin");
+    fs::write(&sent, (0..40_000_000u32).map(|i| (i * 7 % 253) as u8).collect::<Vec<_>>()).unwrap();
+    let job = a.engine.send(&a.far().unwrap(), &[sent.clone()]).remove(0);
+    let done = || job.read(|t| t.done);
+    assert!(until(20, || done() > 4_000_000));
+    OPEN.store(true, Ordering::SeqCst);
+    assert!(until(15, || road(&a) == "near" && road(&b) == "near"), "{}", a.engine.remote.view());
+    let then = done();
+    assert!(job.busy.load(Ordering::SeqCst) && then < 36_000_000, "still under way: {then}");
+    assert!(a.far().is_some() && b.far().is_some(), "never away");
+    assert!(until(60, || !job.busy.load(Ordering::SeqCst)));
+    assert_eq!(job.read(|t| (t.status, t.error.clone())), (Status::Completed, None));
+    assert_eq!(fs::read(dir.join("cb/in/film.bin")).unwrap(), fs::read(&sent).unwrap());
+    let begun = Instant::now();
+    let second = dir.join("ikinci.bin");
+    fs::copy(&sent, &second).unwrap();
+    assert_eq!(a.send(&second), Status::Completed);
+    // (over the server it takes ten seconds)
+    assert!(begun.elapsed() < Duration::from_secs(8), "{:?}", begun.elapsed());
+    assert_eq!(fs::read(dir.join("cb/in/ikinci.bin")).unwrap(), fs::read(&sent).unwrap());
+    a.engine.stop();
+    b.engine.stop();
+    let _ = fs::remove_dir_all(dir);
 }

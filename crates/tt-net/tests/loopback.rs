@@ -152,14 +152,15 @@ fn a_file_the_receiver_is_still_writing_is_tried_again() {
 fn a_broken_transfer_goes_on_where_it_stopped() {
     let (a, b) = (device("a6"), device("b6"));
     a.change(|s| s.speed_limit = 8_000_000);
-    let big = file(&a.dir, "src/yarım.bin", 12_000_000);
+    // (long enough: a busy computer may let this thread wait for seconds, and there must still be something to break)
+    let big = file(&a.dir, "src/yarım.bin", 60_000_000);
     let jobs = send(&a.shared, &b.target(), &gather(std::slice::from_ref(&big)), None, &Policy::Window);
     assert!(until(10, || jobs[0].read(|t| t.done > 3_000_000)));
     // The receiver's program dies and comes back on the same port.
     let (dir, port) = (b.dir.clone(), b.port);
     b.shared.closing.store(true, Ordering::SeqCst);
     b.server.stop();
-    assert!(until(20, || jobs[0].read(|t| t.retry > 0)));
+    assert!(until(20, || jobs[0].read(|t| t.retry > 0)), "{:?}", jobs[0].snapshot());
     drop(b);
     a.change(|s| s.speed_limit = 0);
     let b = device_in("b6", dir);

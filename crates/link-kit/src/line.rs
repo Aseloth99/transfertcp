@@ -125,6 +125,8 @@ pub(crate) async fn publish(board: &Arc<dyn Rendezvous>, topic: &str, text: &str
         let (board, topic, text) = (board.clone(), topic.to_string(), text.to_string());
         match tokio::task::spawn_blocking(move || board.publish(&topic, &text)).await {
             Ok(Ok(())) => return Ok(()),
+            // asking again would not help today
+            Ok(Err(e)) if e.kind() == io::ErrorKind::QuotaExceeded => return Err(e),
             Ok(Err(e)) => last = e,
             Err(e) => last = io::Error::other(e),
         }

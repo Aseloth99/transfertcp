@@ -26,5 +26,7 @@ pub fn env(board: &Board, relay: &str) -> Env {
         host: Ipv4Addr::LOCALHOST,
         papers: papers(),
         budget: Arc::default(),
+        again: &[],
+        held: std::time::Duration::from_secs(3),
     }
 }

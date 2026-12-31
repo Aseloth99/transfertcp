@@ -130,6 +130,7 @@ fn on_event(app: &AppHandle, state: &Arc<AppState>, event: Event) -> bool {
         Event::Finished(_) | Event::Job(_) | Event::Device(_) | Event::Trust | Event::Sync | Event::Web | Event::Remote => {}
         Event::Paired(name) => notify(app, "success", "remote_paired", &name, "", true),
         Event::Unreached(name) => notify(app, "error", "remote_unreached", &name, "", true),
+        Event::RelayKey(name) => notify(app, "success", "relay_came", &name, "", true),
     }
     state.bump();
     true
@@ -345,6 +346,7 @@ pub fn run() {
             commands::remote_cancel,
             commands::remote_retry,
             commands::remote_relay_key,
+            commands::remote_own,
             commands::remote_remove,
             commands::star_device,
             commands::rename_device,

@@ -502,6 +502,12 @@ pub fn remote_relay_key(state: S, key: String) -> Result<(), String> {
     Ok(engine(&state)?.remote.relay_key(&key)?)
 }
 
+/// The device is the user's own computer: the key of the way over the server goes there by itself, and comes from there.
+#[tauri::command(async)]
+pub fn remote_own(state: S, fingerprint: String, on: bool) -> Result<bool, String> {
+    Ok(engine(&state)?.remote.set_own(&fingerprint, on))
+}
+
 #[tauri::command(async)]
 pub fn remote_remove(state: S, fingerprint: String) -> Result<bool, String> {
     let engine = engine(&state)?;

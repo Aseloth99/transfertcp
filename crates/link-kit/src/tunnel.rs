@@ -15,9 +15,8 @@ use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
-use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
@@ -31,6 +30,11 @@ const PIECE: usize = 64 * 1024;
 /// What a stream starts with.
 const DOOR: u8 = b'T';
 const ASKED: u8 = b'?';
+/// The two programs' own words (`ways`). Versions before 2.5 of the program close such a stream without an answer.
+const TALK: u8 = b'W';
+const TALK_MOST: usize = 8 * 1024;
+/// The last of what we sent, over a slow server.
+const ARRIVES: Duration = Duration::from_secs(120);
 /// So long an answer may take.
 const ASK: Duration = Duration::from_secs(2);
 
@@ -38,6 +42,8 @@ const ASK: Duration = Duration::from_secs(2);
 pub const BYE: u32 = 1;
 /// Closed because the other side already looks for a new way.
 pub const ANEW: u32 = 3;
+/// Closed because there is a better way, and nothing travels on this one any more.
+pub const MOVED: u32 = 4;
 const STRANGER: u32 = 2;
 
 fn other(e: impl std::fmt::Display) -> io::Error {
@@ -164,7 +170,12 @@ pub struct Tunnel {
     pub side: Side,
     /// Our place on the relay, when the way goes over it.
     relay: Option<Relay>,
+    /// Every connection it carries holds one of these.
+    flow: Arc<()>,
 }
+
+/// A stream of the two programs' own words: to answer, and to hear.
+pub(crate) type Words = (SendStream, RecvStream);
 
 fn session(line: &Connection) -> io::Result<[u8; 32]> {
     let mut out = [0u8; 32];
@@ -231,7 +242,7 @@ impl Tunnel {
         let line = timeout(limit, shake).await??;
         // nobody else comes in through this port
         end.set_server_config(None);
-        Ok(Tunnel { line, end, side, relay: None })
+        Ok(Tunnel { line, end, side, relay: None, flow: Arc::default() })
     }
 
     /// The certificate of the other side, which holds the key to it.
@@ -244,59 +255,92 @@ impl Tunnel {
         self.relay = Some(relay);
     }
 
-    /// Carries connections until the line ends: those made at `door` to the other side's program, the other side's to
-    /// `program` here, coming from `own` (so that the program can tell the devices apart). The door is closed with it.
-    pub async fn carry(&self, door: TcpListener, own: Ipv4Addr, program: Arc<AtomicU16>) -> quinn::ConnectionError {
-        loop {
-            match first(self.line.accept_bi(), door.accept()).await {
-                Ok(Ok((to, mut from))) => {
-                    let port = program.load(Ordering::SeqCst);
-                    tokio::spawn(async move {
-                        let mut kind = [0u8; 1];
-                        if from.read_exact(&mut kind).await.is_ok() && kind[0] == DOOR && port != 0
-                            && let Ok(tcp) = to_program(own, port).await
-                        {
-                            pump(tcp, to, from).await;
-                        }
-                    });
-                }
-                Ok(Err(gone)) => return gone,
-                Err(Ok((tcp, _))) => {
-                    let line = self.line.clone();
-                    tokio::spawn(async move {
-                        if let Ok((mut to, from)) = line.open_bi().await
-                            && to.write_all(&[DOOR]).await.is_ok()
-                        {
-                            pump(tcp, to, from).await;
-                        }
-                    });
-                }
-                Err(Err(_)) => tokio::time::sleep(Duration::from_millis(50)).await,
+    /// A connection made at our door goes to the other side's program.
+    pub(crate) fn enter(&self, tcp: TcpStream) {
+        let (line, flow) = (self.line.clone(), self.flow.clone());
+        tokio::spawn(async move {
+            let _flow = flow;
+            if let Ok((mut to, from)) = line.open_bi().await
+                && to.write_all(&[DOOR]).await.is_ok()
+            {
+                pump(tcp, to, from).await;
             }
-        }
+        });
     }
 
-    /// Whether the other side is still at the other end: it acknowledges what we send, even if it does nothing with it.
-    pub async fn answers(&self) -> bool {
-        let heard = || self.line.stats().udp_rx.datagrams;
-        let before = heard();
-        let Ok(Ok((mut to, _))) = timeout(ASK, self.line.open_bi()).await else { return false };
-        _ = to.write_all(&[ASKED]).await;
-        _ = to.finish();
-        for _ in 0..20 {
-            tokio::time::sleep(ASK / 20).await;
-            if heard() > before {
-                return true;
+    /// What the other side has opened: a connection to our program at `port`, which sees it come from `own` (so that it can
+    /// tell the devices apart), or something it has to say.
+    pub(crate) fn serve(&self, (to, mut from): Words, own: Ipv4Addr, port: u16, words: mpsc::Sender<Words>) {
+        let flow = self.flow.clone();
+        tokio::spawn(async move {
+            let _flow = flow;
+            let mut kind = [0u8; 1];
+            if from.read_exact(&mut kind).await.is_err() {
+                return;
             }
-        }
-        false
+            match kind[0] {
+                DOOR if port != 0 => if let Ok(tcp) = to_program(own, port).await {
+                    pump(tcp, to, from).await;
+                },
+                TALK => _ = words.try_send((to, from)),
+                _ => {}
+            }
+        });
     }
 
-    /// Says goodbye and waits a moment until it is out.
-    pub async fn close(&self) {
-        self.line.close(VarInt::from_u32(BYE), b"bye");
+    /// Something is on its way through it.
+    pub(crate) fn busy(&self) -> bool {
+        Arc::strong_count(&self.flow) > 1
+    }
+
+    /// Closes it, says why (`BYE`, `ANEW`, `MOVED`), and waits a moment until that is out.
+    pub async fn close(&self, why: u32) {
+        self.line.close(VarInt::from_u32(why), b"");
         _ = timeout(Duration::from_millis(600), self.end.wait_idle()).await;
     }
+}
+
+/// Whether the other side is still at the other end: it acknowledges what we send, even if it does nothing with it.
+pub(crate) async fn answers(line: &Connection) -> bool {
+    let heard = || line.stats().udp_rx.datagrams;
+    let before = heard();
+    let Ok(Ok((mut to, _))) = timeout(ASK, line.open_bi()).await else { return false };
+    _ = to.write_all(&[ASKED]).await;
+    _ = to.finish();
+    for _ in 0..20 {
+        tokio::time::sleep(ASK / 20).await;
+        if heard() > before {
+            return true;
+        }
+    }
+    false
+}
+
+/// Says something to the other program; what it answers comes in on the stream.
+pub(crate) async fn talk(line: &Connection, words: &[u8]) -> io::Result<RecvStream> {
+    let (mut to, from) = timeout(ASK, line.open_bi()).await??;
+    to.write_all(&[TALK]).await?;
+    write_words(&mut to, words).await?;
+    Ok(from)
+}
+
+pub(crate) async fn write_words(to: &mut SendStream, words: &[u8]) -> io::Result<()> {
+    let len = u16::try_from(words.len()).ok().filter(|n| usize::from(*n) <= TALK_MOST).ok_or(io::ErrorKind::InvalidInput)?;
+    to.write_all(&[&len.to_be_bytes(), words].concat()).await?;
+    _ = to.finish();
+    Ok(())
+}
+
+/// `UnexpectedEof`: the stream was closed without a word.
+pub(crate) async fn read_words(from: &mut RecvStream) -> io::Result<Vec<u8>> {
+    let mut len = [0u8; 2];
+    tokio::io::AsyncReadExt::read_exact(from, &mut len).await?;
+    let mut words = vec![0; usize::from(u16::from_be_bytes(len))];
+    if words.len() > TALK_MOST {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    tokio::io::AsyncReadExt::read_exact(from, &mut words).await?;
+    Ok(words)
 }
 
 async fn to_program(own: Ipv4Addr, port: u16) -> io::Result<TcpStream> {
@@ -309,8 +353,13 @@ async fn to_program(own: Ipv4Addr, port: u16) -> io::Result<TcpStream> {
 async fn pump(mut tcp: TcpStream, to: SendStream, from: RecvStream) {
     _ = tcp.set_nodelay(true);
     let mut quic = tokio::io::join(from, to);
-    if tokio::io::copy_bidirectional_with_sizes(&mut tcp, &mut quic, PIECE, PIECE).await.is_err() {
-        let (mut from, mut to) = quic.into_inner();
+    let done = tokio::io::copy_bidirectional_with_sizes(&mut tcp, &mut quic, PIECE, PIECE).await;
+    let (mut from, mut to) = quic.into_inner();
+    if done.is_ok() {
+        drop(tcp);
+        // handed over is not arrived: a tunnel that is closed for a better one waits for this (`busy`)
+        _ = timeout(ARRIVES, to.stopped()).await;
+    } else {
         _ = to.reset(VarInt::from_u32(1));
         _ = from.stop(VarInt::from_u32(1));
         // not a clean end for the program either

@@ -7,7 +7,7 @@ use link_kit::testing::env;
 use serde_json::{Value, json};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -49,8 +49,16 @@ fn start(env: &Env, secret: [u8; 32], side: Side, own: Ipv4Addr, program: &Arc<A
 }
 
 fn start_at(env: &Env, secret: [u8; 32], side: Side, own: Ipv4Addr, port: u16, program: &Arc<AtomicU16>) -> End {
+    start_as(env, secret, side, own, port, program, false)
+}
+
+/// `mine`: the other computer is the user's own; the server's word is taken from it.
+fn start_as(env: &Env, secret: [u8; 32], side: Side, own: Ipv4Addr, port: u16, program: &Arc<AtomicU16>, mine: bool) -> End {
     let (tx, state) = watch::channel(State::Waiting);
-    let link = Link::start(&Handle::current(), env.clone(), Pair { secret: Secret(secret), side, own, port }, program.clone(), move |s| {
+    let relay = env.relay.clone();
+    let gift = Arc::new(move |word: String| relay.set_word(&word));
+    let pair = Pair { secret: Secret(secret), side, own, port, mine: Arc::new(AtomicBool::new(mine)), gift };
+    let link = Link::start(&Handle::current(), env.clone(), pair, program.clone(), move |s| {
         eprintln!("{side:?}: {s:?}");
         _ = tx.send(s);
     });
@@ -378,6 +386,170 @@ fn a_relay_that_holds_back_is_used_well() {
         eprintln!("6 MB there and back at 10 MB/s in {took:?}");
         // 12 MB at 10 MB/s; a busy computer may take some times as long
         assert!(took < Duration::from_secs(8), "{took:?}");
+    });
+}
+
+/// In front of a server: how many lines go through it at the moment.
+async fn counted(url: &str) -> (String, Arc<AtomicUsize>) {
+    let to = url.strip_prefix("ws://").unwrap().split('/').next().unwrap().to_string();
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (at, open) = (l.local_addr().unwrap(), Arc::new(AtomicUsize::new(0)));
+    let count = open.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let (to, open) = (to.clone(), count.clone());
+            tokio::spawn(async move {
+                let mut on = TcpStream::connect(to).await.unwrap();
+                open.fetch_add(1, Ordering::SeqCst);
+                _ = tokio::io::copy_bidirectional(&mut s, &mut on).await;
+                open.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+    (format!("ws://{at}/relay"), open)
+}
+
+#[test]
+fn from_the_server_to_a_direct_way_without_cutting_anything_off() {
+    static OPEN: AtomicBool = AtomicBool::new(false);
+    live(async {
+        let board = Board::default();
+        let (url, guests) = counted(&link_kit::relay::testing::serve().await).await;
+        let mut e = env(&board, &url);
+        e.again = const { &[Duration::from_secs(1)] };
+        e.locals = || if OPEN.load(Ordering::SeqCst) { vec![(Ipv4Addr::LOCALHOST, 8)] } else { vec![] };
+        let p = echo().await;
+        let (home, school) = (Ipv4Addr::new(127, 77, 14, 1), Ipv4Addr::new(127, 77, 14, 2));
+        let mut a = start(&e, [14; 32], Side::A, home, &p);
+        let mut b = start(&e, [14; 32], Side::B, school, &p);
+        let (road, door) = a.up(30).await;
+        assert_eq!((road, b.up(5).await.0), (Road::Relay, Road::Relay));
+        // something is on its way, and will be for a while
+        let slow = tokio::spawn(async move {
+            let mut s = TcpStream::connect(door).await.unwrap();
+            s.read_exact(&mut [0; 4]).await.unwrap();
+            for i in 0..90u32 {
+                s.write_all(&i.to_be_bytes()).await.unwrap();
+                assert_eq!(s.read_u32().await.unwrap(), i);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+        // tries that lead nowhere disturb nobody
+        a.state.mark_unchanged();
+        assert!(timeout(Duration::from_secs(4), a.state.changed()).await.is_err(), "it stays as it is");
+        let notes = board.published.load(Ordering::SeqCst);
+        OPEN.store(true, Ordering::SeqCst);
+        let near = |s: &State| matches!(s, State::Up { road: Road::Near, .. });
+        let seen = Instant::now();
+        timeout(Duration::from_secs(12), a.state.wait_for(near)).await.expect("in time").unwrap();
+        timeout(Duration::from_secs(2), b.state.wait_for(near)).await.expect("in time").unwrap();
+        eprintln!("direct after {:?}", seen.elapsed());
+        assert_eq!(a.up(1).await.1, door, "the same door");
+        assert_eq!(board.published.load(Ordering::SeqCst), notes, "the board hears nothing of it");
+        assert!(!slow.is_finished() && guests.load(Ordering::SeqCst) == 2, "the old way is still there");
+        // new ones go the new way, both ways round
+        round_trip(door, school, 16 << 20).await;
+        round_trip(b.up(1).await.1, home, 1 << 20).await;
+        slow.await.expect("nothing was cut off");
+        // then the server is left
+        for _ in 0..250 {
+            if guests.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(guests.load(Ordering::SeqCst), 0, "the place on the server is free");
+        round_trip(door, school, 1 << 20).await;
+        assert_eq!((a.up(1).await.0, b.up(1).await.0), (Road::Near, Road::Near));
+        // and a goodbye ends it on both sides
+        b.link.stop().await;
+        a.waiting(5).await;
+    });
+}
+
+/// The word of the way over the server is written at home; the computer at school has none, and there is no other way to it.
+#[test]
+fn the_servers_word_goes_to_the_users_other_computer_and_to_nobody_else() {
+    use link_kit::relay::{Server, testing::{WORD, serve}};
+    live(async {
+        let url = serve().await;
+        let p = echo().await;
+        // who begins, who has said that the other one is his own, whether the word was taken away there, and what comes of it
+        let cases = [(true, true, true, false, true), (false, true, true, false, true), (true, false, true, false, false), (true, true, false, false, false), (true, true, true, true, false)];
+        let mut all = Vec::new();
+        for (i, (home_first, home_says, school_says, shut, there)) in cases.into_iter().enumerate() {
+            let (url, p) = (url.clone(), p.clone());
+            all.push(tokio::spawn(async move {
+                let board = Board::default();
+                let mut home = env(&board, &url);
+                home.locals = Vec::new;
+                let mut school = home.clone();
+                school.relay = Arc::new(Server::new(&url, "test"));
+                school.relay.set_shut(shut);
+                let i = i as u8;
+                let ip = |n| Ipv4Addr::new(127, 77, 20 + i, n);
+                let first = |a: bool| start_as(if a { &home } else { &school }, [30 + i; 32], if a { Side::A } else { Side::B }, ip(if a { 1 } else { 2 }), 0, &p, if a { home_says } else { school_says });
+                let one = first(home_first);
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                let mut other = first(!home_first);
+                if there {
+                    let begun = Instant::now();
+                    let (road, door) = other.up(20).await;
+                    eprintln!("case {i}: over the server after {:?}", begun.elapsed());
+                    assert_eq!(road, Road::Relay);
+                    assert_eq!(school.relay.good_word().as_deref(), Some(WORD));
+                    round_trip(door, ip(if home_first { 1 } else { 2 }), 1000).await;
+                    // on the board nothing can be read
+                    assert!(board.all().iter().all(|n| !n.contains("akt_")));
+                } else {
+                    let failed = |s: &State| matches!(s, State::Failed(Trouble::WordHere | Trouble::WordThere));
+                    timeout(Duration::from_secs(20), other.state.wait_for(failed)).await.expect("in time").unwrap();
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    assert!(school.relay.good_word().is_none(), "case {i}");
+                }
+                drop(one);
+            }));
+        }
+        for case in all {
+            case.await.unwrap();
+        }
+    });
+}
+
+#[test]
+fn the_servers_word_goes_through_a_tunnel_that_stands() {
+    use link_kit::relay::{Server, testing::{WORD, serve}};
+    live(async {
+        let (url, board, p) = (serve().await, Board::default(), echo().await);
+        let none = |e: &Env| Env { relay: Arc::new(Server::new(&url, "test")), ..e.clone() };
+        let home = none(&env(&board, &url));
+        let school = none(&home);
+        let mut a = start_as(&home, [40; 32], Side::A, Ipv4Addr::new(127, 77, 40, 1), 0, &p, true);
+        let mut b = start_as(&school, [40; 32], Side::B, Ipv4Addr::new(127, 77, 40, 2), 0, &p, true);
+        assert_eq!((a.up(15).await.0, b.up(5).await.0), (Road::Near, Road::Near));
+        // the user writes it at school
+        school.relay.set_word(WORD);
+        b.link.news();
+        for _ in 0..50 {
+            if home.relay.ready() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(home.relay.good_word().as_deref(), Some(WORD));
+        // one that was there before is found as soon as the two are connected
+        a.link.stop().await;
+        home.relay.set_word("");
+        b.waiting(5).await;
+        let mut a = start_as(&home, [40; 32], Side::A, Ipv4Addr::new(127, 77, 40, 1), 0, &p, true);
+        a.up(15).await;
+        for _ in 0..50 {
+            if home.relay.ready() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(home.relay.good_word().as_deref(), Some(WORD));
     });
 }
 

@@ -7,13 +7,14 @@ use crate::punch::{CandKind, Candidate, PunchState, PunchStats, Puncher, order, 
 use crate::relay::{self, Refused, Server};
 use crate::rendezvous::Rendezvous;
 use crate::stun;
-use crate::tunnel::{ANEW, BYE, Papers, Tunnel, Way, first};
+use crate::tunnel::{ANEW, BYE, Papers, Tunnel, Way, answers, first};
+use crate::ways::{Held, House};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::Notify;
@@ -35,7 +36,14 @@ pub struct Env {
     pub papers: Papers,
     /// One for the whole program.
     pub budget: Arc<Budget>,
+    /// The pauses between the tries to get from the server to a direct way; the last one again and again (`AGAIN`).
+    pub again: &'static [Duration],
+    /// A way that has stood this long will hold (`HELD`).
+    pub held: Duration,
 }
+
+/// The first one soon: over the board the two begin some seconds apart, inside the tunnel at the same moment.
+pub const AGAIN: &[Duration] = &[Duration::from_secs(30), Duration::from_secs(300), Duration::from_secs(1200), Duration::from_secs(3600)];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -54,6 +62,8 @@ pub enum Road {
 pub enum Trouble {
     /// The board cannot be reached: no internet, or it is blocked.
     Board,
+    /// It takes no more notes from this network today.
+    Full,
     /// Nobody answered.
     Nobody,
     /// Both networks let no UDP out, and there was no way over the server.
@@ -98,6 +108,12 @@ pub enum Trouble {
     Many,
 }
 
+impl Trouble {
+    pub(crate) fn of_board(e: &io::Error) -> Trouble {
+        if e.kind() == io::ErrorKind::QuotaExceeded { Trouble::Full } else { Trouble::Board }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum State {
     /// The other side is not there; we listen.
@@ -110,14 +126,14 @@ pub enum State {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Note {
+pub(crate) struct Note {
     v: u8,
     side: Side,
     /// Of this try; 32 hex digits.
-    id: String,
+    pub id: String,
     /// The other side's `id` this one answers; empty: "I am here".
     #[serde(default)]
-    to: String,
+    pub to: String,
     at: Vec<Candidate>,
     #[serde(default)]
     stun: bool,
@@ -125,6 +141,61 @@ struct Note {
     varies: bool,
     #[serde(default)]
     relay: bool,
+    /// The server's word is welcome: the other computer is the user's own as well, and there is none here.
+    #[serde(default)]
+    wants: bool,
+    /// Here it is. (The note is sealed with the pair's secret, like all of them.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    word: Option<String>,
+}
+
+impl Note {
+    /// One the side `own` can do something with.
+    pub fn fair(&self, own: Side) -> bool {
+        self.v == VERSION && self.side != own && self.id.len() == 32 && self.at.len() <= 16
+    }
+}
+
+/// What lies at the pair's place on the board.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Said {
+    Note(Note),
+    /// The server's word alone, for a side that asked for it in its answer. (Versions before do not know this one.)
+    Word { v: u8, side: Side, give: String },
+}
+
+/// The word of the way over the server, between two computers of the same user. Neither gives nor takes it when the user has
+/// not said that here.
+#[derive(Clone)]
+pub(crate) struct Share {
+    relay: Arc<Server>,
+    mine: Arc<AtomicBool>,
+    gift: Gift,
+}
+
+impl Share {
+    pub fn wants(&self) -> bool {
+        self.mine.load(Ordering::SeqCst) && self.relay.wants()
+    }
+
+    pub fn word(&self) -> Option<String> {
+        self.mine.load(Ordering::SeqCst).then(|| self.relay.good_word())?
+    }
+
+    /// It came; whether it was welcome.
+    pub fn take(&self, word: String) -> bool {
+        let welcome = self.wants() && relay::is_word(&word) && !self.relay.has_refused(&word);
+        if welcome {
+            (self.gift)(word);
+        }
+        welcome
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn share_of_nobody(env: &Env) -> Share {
+    Share { relay: env.relay.clone(), mine: Arc::default(), gift: Arc::new(|_| ()) }
 }
 
 const VERSION: u8 = 1;
@@ -137,8 +208,8 @@ const RELAY_WAIT: Duration = Duration::from_secs(20);
 const REMIND: Duration = Duration::from_secs(1800);
 /// After trouble: the pauses before the next try.
 const PAUSES: [Duration; 6] = [Duration::from_secs(2), Duration::from_secs(10), Duration::from_secs(45), Duration::from_secs(180), Duration::from_secs(600), REMIND];
-/// A tunnel that broke sooner than this counts as trouble as well.
-const HELD: Duration = Duration::from_secs(60);
+/// A tunnel that broke sooner than this counts as trouble as well. (Some firewalls let a new way be for half a minute.)
+pub const HELD: Duration = Duration::from_secs(60);
 const DAY: Duration = Duration::from_secs(86_400);
 /// Notes a day at most, all pairs together: the board gives every address 250. By ourselves, as answers, and when the
 /// user asked for it.
@@ -165,49 +236,67 @@ fn micros() -> u64 {
 
 /// What the other side writes, each note once.
 struct Inbox {
-    line: Line<Note>,
+    line: Line<Said>,
     env: Env,
     keys: Arc<Keys>,
+    share: Share,
+    /// The server's word came, and nothing was made of it yet.
+    got: bool,
     seen: VecDeque<String>,
     /// "I am here" that came while we were busy with an earlier one.
     later: Option<(Note, Instant)>,
 }
 
 impl Inbox {
-    fn new(env: &Env, keys: &Arc<Keys>, side: Side) -> Inbox {
-        let k = keys.clone();
-        let line = Line::new(&env.board, &keys.topic, move |text| {
-            let note: Note = serde_json::from_slice(&k.open(text)?).ok()?;
-            (note.v == VERSION && note.side != side && note.id.len() == 32 && note.at.len() <= 16).then_some(note)
+    fn new(m: &Meeting) -> Inbox {
+        let (k, side) = (m.keys.clone(), m.side);
+        let line = Line::new(&m.env.board, &m.keys.topic, move |text| {
+            serde_json::from_slice(&k.open(text)?).ok().filter(|said| match said {
+                Said::Note(n) => n.fair(side),
+                Said::Word { v, side: by, .. } => *v == VERSION && *by != side,
+            })
         });
-        Inbox { line, env: env.clone(), keys: keys.clone(), seen: VecDeque::new(), later: None }
+        Inbox { line, env: m.env.clone(), keys: m.keys.clone(), share: m.share.clone(), got: false, seen: VecDeque::new(), later: None }
     }
 
-    /// The next note not seen before. A new line brings the last two minutes again.
+    /// The next note not seen before. A new line brings the last two minutes again. The server's word is taken in passing.
     async fn next(&mut self) -> (Note, Duration) {
         loop {
-            let (n, age) = self.line.next().await;
+            let (said, age) = self.line.next().await;
+            let n = match said {
+                Said::Note(n) => n,
+                Said::Word { give, .. } => {
+                    self.got |= age < FRESH && self.share.take(give);
+                    continue;
+                }
+            };
             let mark = format!("{}{}", n.id, n.to);
             if !self.seen.contains(&mark) {
                 self.seen.push_back(mark);
                 if self.seen.len() > 64 {
                     self.seen.pop_front();
                 }
+                if let Some(word) = &n.word {
+                    self.got |= age < FRESH && self.share.take(word.clone());
+                }
                 return (n, age);
             }
         }
     }
 
+    fn seal(&self, said: &Said) -> io::Result<String> {
+        Ok(self.keys.seal(&serde_json::to_vec(said)?))
+    }
+
     async fn publish(&self, note: &Note) -> io::Result<()> {
-        let text = self.keys.seal(&serde_json::to_vec(note).map_err(io::Error::other)?);
-        publish(&self.env.board, &self.keys.topic, &text).await
+        publish(&self.env.board, &self.keys.topic, &self.seal(&Said::Note(note.clone()))?).await
     }
 }
 
 // ----------------------------------------------------------------------------------------------- one try
 
 /// A socket and what the world sees of it.
-struct Ears {
+pub(crate) struct Ears {
     socket: UdpSocket,
     at: Vec<Candidate>,
     stun: bool,
@@ -215,7 +304,7 @@ struct Ears {
 }
 
 impl Ears {
-    async fn open(env: &Env) -> io::Result<Ears> {
+    pub async fn open(env: &Env) -> io::Result<Ears> {
         let socket = (env.udp)(env.host, 0)?;
         socket.set_nonblocking(true)?;
         let socket = UdpSocket::from_std(socket)?;
@@ -288,19 +377,52 @@ async fn punch(socket: &UdpSocket, mut p: Puncher) -> (PunchState, PunchStats) {
     }
 }
 
-struct Meeting<'a> {
-    env: &'a Env,
-    keys: &'a Keys,
-    side: Side,
+pub(crate) struct Meeting {
+    pub env: Env,
+    pub keys: Arc<Keys>,
+    pub side: Side,
+    pub share: Share,
 }
 
-impl Meeting<'_> {
+impl Meeting {
+    fn puncher(&self, own: &Note, their: &Note) -> Puncher {
+        Puncher::new(self.keys.probe.clone(), short_nonce(&own.id), short_nonce(&their.id), order(&their.at, &(self.env.locals)()), micros())
+    }
+
+    /// The tunnel through the way that has just opened.
+    async fn through(&self, ears: Ears, peer: SocketAddr, kind: CandKind) -> io::Result<(Tunnel, Road)> {
+        let road = if kind == CandKind::Local { Road::Near } else { Road::Direct };
+        let way = Way { socket: ears.socket.into_std()?, to: peer };
+        Ok((Tunnel::open(way, &self.keys, self.side, &self.env.papers, SHAKE).await?, road))
+    }
+
+    /// Only the direct way; both have the other's note and begin at this moment.
+    pub async fn straight(&self, ears: Ears, own: &Note, their: &Note) -> io::Result<(Tunnel, Road)> {
+        if own.at.is_empty() && their.at.is_empty() {
+            return Err(io::ErrorKind::AddrNotAvailable.into());
+        }
+        match punch(&ears.socket, self.puncher(own, their)).await {
+            (PunchState::Done { peer, kind }, _) => self.through(ears, peer, kind).await,
+            _ => Err(io::ErrorKind::NotConnected.into()),
+        }
+    }
+
     /// Both have the other's note: open the way. The other side may only now be answering our own call, when its note that we
     /// went by was from before: then that answer counts.
     async fn go(&self, inbox: &mut Inbox, ears: Ears, own: &Note, their: Note) -> Result<(Tunnel, Road), Trouble> {
         let mut their = their;
+        // the server's word goes to a computer of the user's that has none, so that both can go there in this very try
+        let mut gave = own.word.is_some();
+        if !gave && their.wants && let Some(give) = self.share.word()
+            && let Ok(text) = inbox.seal(&Said::Word { v: VERSION, side: self.side, give })
+        {
+            let (board, topic) = (self.env.board.clone(), self.keys.topic.clone());
+            self.env.budget.take();
+            gave = true;
+            tokio::spawn(async move { publish(&board, &topic, &text).await });
+        }
         let (state, stats) = loop {
-            let p = Puncher::new(self.keys.probe.clone(), short_nonce(&own.id), short_nonce(&their.id), order(&their.at, &(self.env.locals)()), micros());
+            let p = self.puncher(own, &their);
             let answer = async {
                 loop {
                     let (n, age) = inbox.next().await;
@@ -335,18 +457,15 @@ impl Meeting<'_> {
             Trouble::Blocked
         };
         if let PunchState::Done { peer, kind } = state {
-            let road = if kind == CandKind::Local { Road::Near } else { Road::Direct };
-            match ears.socket.into_std() {
-                Ok(socket) => match Tunnel::open(Way { socket, to: peer }, self.keys, self.side, &self.env.papers, SHAKE).await {
-                    Ok(t) => return Ok((t, road)),
-                    Err(e) => log::info!("link: the direct way broke off: {e}"),
-                },
-                Err(e) => log::info!("link: {e}"),
+            match self.through(ears, peer, kind).await {
+                Ok(way) => return Ok(way),
+                Err(e) => log::info!("link: the direct way broke off: {e}"),
             }
             trouble = Trouble::Tunnel;
         }
-        // (as the notes say it: what one side has got meanwhile, the other does not know yet)
-        match (own.relay && self.env.relay.ready(), their.relay) {
+        // (as the notes say it: what one side has got meanwhile from somewhere else, the other does not know yet)
+        let got = std::mem::take(&mut inbox.got);
+        match ((own.relay || got) && self.env.relay.ready(), their.relay || gave) {
             (true, true) => match self.relay().await {
                 Ok(t) => return Ok((t, Road::Relay)),
                 Err(e) => {
@@ -372,30 +491,31 @@ impl Meeting<'_> {
         let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
         let mut r = relay::enter(&self.env.relay, &self.keys.room, self.side, socket.local_addr()?, self.env.papers.crypto.clone()).await?;
         timeout(RELAY_WAIT, r.other.wait_for(|o| *o)).await.map_err(|_| io::ErrorKind::NotConnected)?.map_err(io::Error::other)?;
-        let mut t = Tunnel::open(Way { socket, to: r.address }, self.keys, self.side, &self.env.papers, SHAKE).await?;
+        let mut t = Tunnel::open(Way { socket, to: r.address }, &self.keys, self.side, &self.env.papers, SHAKE).await?;
         t.keep(r);
         Ok(t)
     }
 
-    fn note(&self, ears: &Ears, id: &str, to: &str) -> Note {
-        Note { v: VERSION, side: self.side, id: id.into(), to: to.into(), at: ears.at.clone(), stun: ears.stun, varies: ears.varies, relay: self.env.relay.ready() }
+    pub fn note(&self, ears: &Ears, id: &str, to: &str) -> Note {
+        Note { v: VERSION, side: self.side, id: id.into(), to: to.into(), at: ears.at.clone(), stun: ears.stun, varies: ears.varies, relay: self.env.relay.ready(), wants: self.share.wants(), word: None }
     }
 
     /// Answers a side that is there now.
     async fn answer(&self, inbox: &mut Inbox, their: Note) -> Result<(Tunnel, Road), Trouble> {
-        let ears = Ears::open(self.env).await.map_err(|_| Trouble::Udp)?;
-        let own = self.note(&ears, &hex(&random::<16>()), &their.id);
+        let ears = Ears::open(&self.env).await.map_err(|_| Trouble::Udp)?;
+        let word = if their.wants { self.share.word() } else { None };
+        let own = Note { word, ..self.note(&ears, &hex(&random::<16>()), &their.id) };
         self.env.budget.take();
-        inbox.publish(&own).await.map_err(|_| Trouble::Board)?;
+        inbox.publish(&own).await.map_err(|e| Trouble::of_board(&e))?;
         self.go(inbox, ears, &own, their).await
     }
 
     /// Says that we are here and waits for an answer. `found`: there is one.
     async fn call(&self, inbox: &mut Inbox, found: &(dyn Fn() + Sync)) -> Result<(Tunnel, Road), Trouble> {
-        let ears = Ears::open(self.env).await.map_err(|_| Trouble::Udp)?;
+        let ears = Ears::open(&self.env).await.map_err(|_| Trouble::Udp)?;
         let own = self.note(&ears, &hex(&random::<16>()), "");
         self.env.budget.take();
-        inbox.publish(&own).await.map_err(|_| Trouble::Board)?;
+        inbox.publish(&own).await.map_err(|e| Trouble::of_board(&e))?;
         let end = Instant::now() + ANSWER_WAIT;
         // both may call at the same moment: then B answers, and A waits for that
         let mut also: Option<Note> = None;
@@ -417,9 +537,10 @@ impl Meeting<'_> {
         match (their, also) {
             (Some(their), _) => self.go(inbox, ears, &own, their).await,
             (None, Some(their)) => {
-                let own = Note { to: their.id.clone(), ..own };
+                let word = if their.wants { self.share.word() } else { None };
+                let own = Note { to: their.id.clone(), word, ..own };
                 self.env.budget.take();
-                inbox.publish(&own).await.map_err(|_| Trouble::Board)?;
+                inbox.publish(&own).await.map_err(|e| Trouble::of_board(&e))?;
                 self.go(inbox, ears, &own, their).await
             }
             (None, None) => Err(Trouble::Nobody),
@@ -506,9 +627,13 @@ impl Drop for Away<'_> {
 /// One pair, for as long as this lives.
 pub struct Link {
     kick: Arc<Notify>,
+    news: Arc<Notify>,
     end: Arc<Notify>,
     work: tokio::task::JoinHandle<()>,
 }
+
+/// What the program does with the server's word when it comes from the other computer.
+pub type Gift = Arc<dyn Fn(String) + Send + Sync>;
 
 pub struct Pair {
     pub secret: Secret,
@@ -517,14 +642,22 @@ pub struct Pair {
     pub own: Ipv4Addr,
     /// The door's port, if it is free.
     pub port: u16,
+    /// The other computer is the user's own as well: the server's word goes there and may come from there.
+    pub mine: Arc<AtomicBool>,
+    pub gift: Gift,
 }
 
 impl Link {
     /// `program`: the port our program listens on. `on` is called with every change.
     pub fn start(on_rt: &tokio::runtime::Handle, env: Env, pair: Pair, program: Arc<AtomicU16>, on: impl Fn(State) + Send + Sync + 'static) -> Link {
-        let (kick, end) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-        let work = on_rt.spawn(run(env, pair, program, Tell(Box::new(on), Mutex::default()), kick.clone(), end.clone()));
-        Link { kick, end, work }
+        let (kick, news, end) = (Arc::new(Notify::new()), Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let work = on_rt.spawn(run(env, pair, program, Tell(Box::new(on), Mutex::default()), (kick.clone(), news.clone(), end.clone())));
+        Link { kick, news, end, work }
+    }
+
+    /// The server's word or `Pair::mine` changed: what follows from it for the other computer.
+    pub fn news(&self) {
+        self.news.notify_one();
     }
 
     /// "Try now".
@@ -575,10 +708,11 @@ async fn open_door(own: Ipv4Addr, port: u16) -> io::Result<(SocketAddrV4, TcpLis
     }
 }
 
-async fn run(env: Env, pair: Pair, program: Arc<AtomicU16>, on: Tell, kick: Arc<Notify>, end: Arc<Notify>) {
-    let keys = Arc::new(Keys::of(&pair.secret));
-    let mut inbox = Inbox::new(&env, &keys, pair.side);
-    let meeting = Meeting { env: &env, keys: &keys, side: pair.side };
+async fn run(env: Env, pair: Pair, program: Arc<AtomicU16>, on: Tell, (kick, news, end): (Arc<Notify>, Arc<Notify>, Arc<Notify>)) {
+    let share = Share { relay: env.relay.clone(), mine: pair.mine, gift: pair.gift };
+    let meeting = Arc::new(Meeting { env: env.clone(), keys: Arc::new(Keys::of(&pair.secret)), side: pair.side, share });
+    let mut inbox = Inbox::new(&meeting);
+    let tries = Arc::new(AtomicUsize::new(0));
     let mut away = Away(&env.budget, false);
     away.set(true);
     let mut answered = Day::default();
@@ -608,6 +742,7 @@ async fn run(env: Env, pair: Pair, program: Arc<AtomicU16>, on: Tell, kick: Arc<
             Ok(Ok(Woken::Changed)) => {
                 inbox.line.renew();
                 (fails, quiet) = (0, 0);
+                tries.store(0, Ordering::SeqCst);
                 // the new network needs a moment
                 sleep(Duration::from_secs(2)).await;
                 None
@@ -620,7 +755,7 @@ async fn run(env: Env, pair: Pair, program: Arc<AtomicU16>, on: Tell, kick: Arc<
         if !room {
             log::warn!("link: enough notes for one day");
             if wish {
-                on.say(State::Failed(Trouble::Board));
+                on.say(State::Failed(Trouble::Full));
             }
             due = Instant::now() + REMIND;
             continue;
@@ -666,7 +801,7 @@ async fn run(env: Env, pair: Pair, program: Arc<AtomicU16>, on: Tell, kick: Arc<
             Ok(d) => d,
             Err(e) => {
                 log::error!("link: no door on {}: {e}", pair.own);
-                tunnel.close().await;
+                tunnel.close(BYE).await;
                 on.say(State::Failed(Trouble::Tunnel));
                 due = Instant::now() + PAUSES[3];
                 continue;
@@ -676,31 +811,45 @@ async fn run(env: Env, pair: Pair, program: Arc<AtomicU16>, on: Tell, kick: Arc<
         quiet = 0;
         inbox.later = None;
         away.set(false);
-        on.say(State::Up { road, door: door.0, delay: tunnel.line.rtt() });
+        let now = Mutex::new(tunnel.line.clone());
+        let up_by = |road, delay| on.say(State::Up { road, door: door.0, delay });
+        up_by(road, tunnel.line.rtt());
+        let mut lines = vec![Held::new(tunnel, road)];
         // a side that has the tunnel does not say "I am here": it has begun anew, and ours leads nowhere
         let anew = async {
             loop {
                 let (n, age) = inbox.next().await;
                 // an old note shown again must not end a tunnel that works
-                if n.to.is_empty() && age < FRESH && up.elapsed() > SETTLED && !tunnel.answers().await {
+                let line = now.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                if n.to.is_empty() && age < FRESH && up.elapsed() > SETTLED && !answers(&line).await {
                     return n;
                 }
             }
         };
-        match first(first(tunnel.carry(door.1, pair.own, program.clone()), anew), end.notified()).await {
+        let house = House { meeting: &meeting, door: &door.1, own: pair.own, program: &program, news: &news, tries: &tries, now: &now, on: &up_by };
+        let over = first(first(house.carry(&mut lines), anew), end.notified()).await;
+        drop(door.1);
+        match over {
             Err(()) => {
-                tunnel.close().await;
+                for h in lines.iter().rev() {
+                    h.tunnel.close(BYE).await;
+                }
                 return;
             }
             Ok(Err(note)) => {
                 log::info!("link: the other side began anew");
-                tunnel.line.close(quinn::VarInt::from_u32(ANEW), b"anew");
+                for h in &lines {
+                    h.tunnel.line.close(quinn::VarInt::from_u32(ANEW), b"");
+                }
                 on.say(State::Waiting);
                 back = Some(note);
             }
             Ok(Ok(why)) => {
                 let bye = matches!(&why, quinn::ConnectionError::ApplicationClosed(c) if c.error_code == quinn::VarInt::from_u32(BYE));
                 log::info!("link: over: {why}");
+                for h in &lines {
+                    h.tunnel.line.close(quinn::VarInt::from_u32(BYE), b"");
+                }
                 on.say(State::Waiting);
                 // the board's line may have died with the tunnel, without a word
                 inbox.line.renew();
@@ -731,7 +880,8 @@ async fn wait_for(inbox: &mut Inbox, due: Instant) -> Woken {
         if let Some((n, _)) = inbox.later.take().filter(|(_, at)| at.elapsed() < FRESH) {
             return Woken::Note(n);
         }
-        if inbox.line.missed.swap(false, Ordering::SeqCst) {
+        // the server's word may have come after our try was over
+        if inbox.line.missed.swap(false, Ordering::SeqCst) || std::mem::take(&mut inbox.got) {
             return Woken::Back;
         }
         let step = TICK.min(due.saturating_duration_since(Instant::now()));
@@ -785,19 +935,45 @@ mod tests {
     }
 
     #[test]
+    fn the_servers_word_is_taken_only_when_it_is_welcome() {
+        let env = crate::testing::env(&crate::rendezvous::Board::default(), "ws://127.0.0.1:9/relay");
+        let came = Arc::new(Mutex::new(Vec::new()));
+        let (gift, relay) = ({ let came = came.clone(); Arc::new(move |w| came.lock().unwrap().push(w)) }, env.relay.clone());
+        let share = Share { relay: relay.clone(), mine: Arc::default(), gift };
+        let (old, new) = ("akt_the-old-one", "akt_the-new-one");
+        relay.set_word("");
+        assert!(!share.take(new.into()) && share.word().is_none(), "not the user's own computer");
+        share.mine.store(true, Ordering::SeqCst);
+        assert!(!share.take("no word".into()));
+        relay.set_word(old);
+        assert!(!share.take(new.into()), "there is one");
+        assert_eq!(share.word().as_deref(), Some(old));
+        // the server has never heard of it: it goes to nobody, a new one is welcome, and the same one is not taken again
+        relay.answered(old, false);
+        assert!(share.word().is_none() && share.wants() && !share.take(old.into()));
+        relay.set_word("");
+        assert!(!share.take(old.into()));
+        assert!(share.take(new.into()));
+        relay.set_shut(true);
+        assert!(!share.take(new.into()), "the user took it away");
+        assert_eq!(*came.lock().unwrap(), [new]);
+    }
+
+    #[test]
     fn a_gap_in_the_line_is_noticed_and_a_stopped_line_ends_soon() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let board = crate::rendezvous::Board::default();
         let env = crate::testing::env(&board, "");
-        let keys = Arc::new(Keys::of(&Secret([7; 32])));
+        let share = share_of_nobody(&env);
+        let meeting = Meeting { env, keys: Arc::new(Keys::of(&Secret([7; 32]))), side: Side::A, share };
         rt.block_on(async {
-            let mut inbox = Inbox::new(&env, &keys, Side::A);
+            let mut inbox = Inbox::new(&meeting);
             assert!(timeout(Duration::from_millis(300), wait_for(&mut inbox, Instant::now() + DAY)).await.is_err());
             inbox.line.missed.store(true, Ordering::SeqCst);
             assert!(matches!(wait_for(&mut inbox, Instant::now() + DAY).await, Woken::Back));
             assert!(matches!(wait_for(&mut inbox, Instant::now()).await, Woken::Due));
             // a call that came while we were busy is answered at once, an old one is not
-            let note = |id: &str| Note { v: VERSION, side: Side::B, id: id.into(), to: String::new(), at: vec![], stun: false, varies: false, relay: false };
+            let note = |id: &str| Note { v: VERSION, side: Side::B, id: id.into(), to: String::new(), at: vec![], stun: false, varies: false, relay: false, wants: false, word: None };
             inbox.later = Some((note("new"), Instant::now()));
             assert!(matches!(wait_for(&mut inbox, Instant::now() + DAY).await, Woken::Note(n) if n.id == "new"));
             inbox.later = Instant::now().checked_sub(FRESH).map(|at| (note("old"), at));
